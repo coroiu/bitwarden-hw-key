@@ -3989,7 +3989,6 @@ dependencies = [
  "bitwarden-vault",
  "chrono",
  "ciborium",
- "crc",
  "device-link",
  "http-body-util",
  "push-protocol",
