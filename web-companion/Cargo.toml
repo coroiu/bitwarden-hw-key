@@ -158,6 +158,17 @@ reqwest = { version = "0.13", default-features = false, features = ["json"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 
 [dev-dependencies]
+# WS6a (ai-bitwarden-hw-key-2ox.8): the bhk-core-FREE half of `serial-sync`
+# (WS3a) -- `SerialSyncReceiver`/`encode_reply`/`SyncReply`, split out
+# specifically so this crate could depend on the REAL device-side sync
+# state machine without dragging in `bhk-core` (embedded-graphics/
+# u8g2-fonts -- a web server has no business linking a render stack).
+# Dev-only: only `tests/serial_sync_e2e.rs`'s host-duplex device-simulator
+# harness constructs a `SerialSyncReceiver`; nothing shipped in the actual
+# `web-companion` server needs it. Deliberately NOT a dependency on
+# `serial-sync` itself (which adds `bhk-core` back) -- see
+# `serial-sync-core/Cargo.toml` for the full split rationale.
+serial-sync-core = { path = "../serial-sync-core" }
 # In-process router testing (tower::ServiceExt::oneshot) without binding a
 # real socket — see the `tests` module in src/main.rs.
 http-body-util = "0.1"
