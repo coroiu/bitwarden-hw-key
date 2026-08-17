@@ -33,9 +33,17 @@
 
 use std::fmt;
 use std::sync::Once;
+use std::time::{Duration, Instant};
 
+use device_link::{
+    encode_chunks, encode_frame, DeviceDescriptor as LinkDeviceDescriptor,
+    MessageType, SyncBegin, SyncEnd, SyncNack,
+};
 use push_protocol::{SyncRequest, SyncResponse};
 use serde::Serialize;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Mutex;
+use tokio_serial::{SerialPortBuilderExt, SerialPortInfo, SerialPortType, SerialStream};
 
 /// Installs the process-wide rustls `CryptoProvider` exactly once. See the
 /// `rustls` dependency comment in `Cargo.toml` for the full "why": reqwest
@@ -65,14 +73,18 @@ pub const DEFAULT_EMULATOR_URL: &str = "http://127.0.0.1:8080";
 const EMULATOR_DEVICE_ID: &str = "emulator";
 
 /// Distinguishes the physical/logical medium a `DeviceTransport` talks
-/// over. Only `Emulator` exists today -- BLE/USB are Phase 2 additions (the
-/// T-Embed hardware migration). `#[non_exhaustive]` so adding those variants
-/// later isn't a breaking change for any match arm outside this crate.
+/// over. `Emulator` is Phase 1 (HTTP+CBOR to the desktop emulator);
+/// `UsbSerial` is Phase 2 (WS4, `ai-bitwarden-hw-key-2ox.4`) -- the
+/// USB-Serial/JTAG link to a physical T-Embed, framed via `device_link`. BLE
+/// is a still-unimplemented future addition. `#[non_exhaustive]` so adding
+/// that variant later isn't a breaking change for any match arm outside
+/// this crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum DeviceKind {
     Emulator,
+    UsbSerial,
 }
 
 /// Browser-facing device descriptor. No credential data of any kind -- safe
@@ -244,6 +256,374 @@ impl TransportProvider for EmulatorTransportProvider {
     }
 }
 
+// ---------------------------------------------------------------------
+// USB-serial transport (WS4, `ai-bitwarden-hw-key-2ox.4`)
+// ---------------------------------------------------------------------
+//
+// `DeviceTransport`/`TransportProvider` pair that talks to a physical
+// T-Embed over its USB-Serial/JTAG port, framing every message with
+// `device_link` (WS1, merged). This crate does not touch the firmware side
+// (WS2/WS3) at all -- it only opens a host OS serial port and speaks the
+// same wire protocol `device_link`'s doctest documents.
+//
+// True end-to-end (a real T-Embed, or WS6's PTY device-simulator) is out of
+// scope here; see the `usb_serial` test submodule below for what IS proven
+// on this host, with no hardware: the wire-encoding logic
+// (`encode_push_frames`) and the generic frame-reading loop (`read_until`)
+// against an in-memory `tokio::io::duplex` stream standing in for a real
+// serial port.
+
+/// USB VID for Espressif Systems (assigned by usb.org).
+const ESPRESSIF_USB_VID: u16 = 0x303A;
+
+/// USB PID for the ESP32-S3's built-in USB-Serial/JTAG controller -- what
+/// the T-Embed CC1101 (and plain T-Embed) expose over their USB-C port. See
+/// `device_link`'s crate docs for the link this filters for.
+const USB_SERIAL_JTAG_PID: u16 = 0x1001;
+
+/// Baud rate passed to `tokio_serial::new`. USB-Serial/JTAG is a native USB
+/// virtual serial port -- there is no real baud negotiation over USB, but
+/// `tokio_serial`'s builder API requires *a* value. Picked a conventional
+/// number purely so connection logs/tooling don't show something stranger
+/// like `0`.
+const USB_SERIAL_BAUD_RATE: u32 = 115_200;
+
+/// Wire chunk size for `SyncChunk` frames. Comfortably under
+/// `device_link::MAX_PAYLOAD_LEN` (8 KiB) to leave framing headroom, and
+/// small enough that the firmware's USB-CDC receive path (embedded,
+/// memory-constrained) never needs to hold more than one chunk in flight.
+/// 1 KiB is a balance point: large enough to keep the per-credential-set
+/// frame count low, small enough to stay well clear of any embedded RX
+/// buffer limit.
+const SYNC_CHUNK_LEN: usize = 1024;
+
+/// How long `UsbSerialTransportProvider::connect`'s Ping/Pong handshake
+/// waits for a `Pong` before giving up. A Ping/Pong round trip only proves
+/// the link layer is alive and does no real work on the device side, so
+/// this is short.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long `UsbSerialTransport::push` waits for a `SyncAck`/`SyncNack`
+/// after writing the full `SyncBegin`/`SyncChunk*`/`SyncEnd` sequence.
+/// Longer than `HANDSHAKE_TIMEOUT` because the device may need to decode
+/// CBOR, persist to NVS, and update its UI before replying.
+const PUSH_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// CRC32 (CRC-32/ISO-HDLC) of the whole CBOR `SyncRequest` blob, for
+/// `device_link::SyncEnd::crc32_of_whole_blob`. `device_link::frame`'s own
+/// per-frame CRC32 helper is `pub(crate)` to that crate (an internal framing
+/// detail, not meant for callers building payload CONTENTS), so this
+/// computes the whole-blob CRC itself, using the identical algorithm
+/// (CRC-32/ISO-HDLC) `device_link` uses internally -- the two can never
+/// disagree about which CRC32 variant is in play.
+fn crc32_of(blob: &[u8]) -> u32 {
+    use crc::{Crc, CRC_32_ISO_HDLC};
+    const CRC: Crc<u32> = Crc::<u32>::new(&CRC_32_ISO_HDLC);
+    CRC.checksum(blob)
+}
+
+/// Pure filter: narrows a raw serial-port enumeration (as returned by
+/// `tokio_serial::available_ports`) down to ports that look like an
+/// Espressif USB-Serial/JTAG controller (see `ESPRESSIF_USB_VID`/
+/// `USB_SERIAL_JTAG_PID`). Factored out of
+/// `UsbSerialTransportProvider::list_targets`/`connect` so it is
+/// unit-testable without any real hardware or OS-level port enumeration --
+/// see the `usb_serial` test submodule.
+///
+/// The returned `DeviceDescriptor::id` is the OS port name (e.g.
+/// `/dev/cu.usbmodemXXXX`, `COM3`) -- the same string `connect` receives
+/// back and must be able to open.
+fn usb_serial_targets(ports: &[SerialPortInfo]) -> Vec<DeviceDescriptor> {
+    ports
+        .iter()
+        .filter_map(|port| {
+            let SerialPortType::UsbPort(usb) = &port.port_type else {
+                return None;
+            };
+            if usb.vid != ESPRESSIF_USB_VID || usb.pid != USB_SERIAL_JTAG_PID {
+                return None;
+            }
+            let name = usb
+                .product
+                .clone()
+                .unwrap_or_else(|| "T-Embed (USB Serial/JTAG)".to_string());
+            Some(DeviceDescriptor {
+                id: port.port_name.clone(),
+                name,
+                kind: DeviceKind::UsbSerial,
+            })
+        })
+        .collect()
+}
+
+/// Builds the wire bytes for one `push`: `SyncBegin`, then chunked
+/// `SyncChunk` frames carrying the CBOR `SyncRequest` blob, then `SyncEnd`
+/// (with the whole-blob CRC32). Pure (no I/O) so it's directly unit
+/// testable -- see `usb_serial::push_frames_roundtrip_through_decoder_and_reassembler`.
+///
+/// # Errors
+///
+/// Returns `TransportError::Protocol` if `request` cannot be CBOR-encoded,
+/// if the blob is too large to fit `total_bytes`/`item_count`'s `u32`
+/// fields (would require an unrealistic ~4 billion bytes or credentials),
+/// or if `device_link` itself rejects the framing (shouldn't happen given
+/// `SYNC_CHUNK_LEN`'s clamp, but propagated rather than unwrapped).
+fn encode_push_frames(request: &SyncRequest, chunk_len: usize) -> Result<Vec<u8>, TransportError> {
+    let blob = device_link::to_cbor(request)
+        .map_err(|err| TransportError::Protocol(format!("failed to encode SyncRequest: {err}")))?;
+
+    let total_bytes = u32::try_from(blob.len())
+        .map_err(|_| TransportError::Protocol("sync blob too large to encode".to_string()))?;
+    let item_count = u32::try_from(request.credentials.len())
+        .map_err(|_| TransportError::Protocol("too many credentials to encode".to_string()))?;
+
+    let begin_payload = device_link::to_cbor(&SyncBegin { total_bytes, item_count })
+        .map_err(|err| TransportError::Protocol(format!("failed to encode SyncBegin: {err}")))?;
+    let mut wire = encode_frame(MessageType::SyncBegin, 0, &begin_payload)
+        .map_err(|err| TransportError::Protocol(format!("failed to frame SyncBegin: {err}")))?;
+
+    for chunk_frame in encode_chunks(MessageType::SyncChunk, &blob, chunk_len)
+        .map_err(|err| TransportError::Protocol(format!("failed to chunk sync blob: {err}")))?
+    {
+        wire.extend_from_slice(&chunk_frame);
+    }
+
+    let end_payload = device_link::to_cbor(&SyncEnd { crc32_of_whole_blob: crc32_of(&blob) })
+        .map_err(|err| TransportError::Protocol(format!("failed to encode SyncEnd: {err}")))?;
+    let end_frame = encode_frame(MessageType::SyncEnd, 0, &end_payload)
+        .map_err(|err| TransportError::Protocol(format!("failed to frame SyncEnd: {err}")))?;
+    wire.extend_from_slice(&end_frame);
+
+    Ok(wire)
+}
+
+/// Reads frames from `port` until `handle` returns `Some(value)` for one of
+/// them, or `overall_timeout` elapses since the call started.
+///
+/// Every decoded frame is checked against two universal cases before being
+/// handed to `handle`:
+/// - `MessageType::Log`: forwarded to `tracing::info!` (never to `handle`)
+///   -- the firmware may emit diagnostic log lines at any point, and they
+///   are never the reply a caller is waiting for.
+/// - `MessageType::SyncNack`: mapped straight to
+///   `TransportError::Protocol` with the device's own message -- a device
+///   that has decided to reject a sync should never be mistaken for one
+///   that simply hasn't replied yet.
+///
+/// Frame-level decode errors (CRC mismatch, unknown type, magic-word resync
+/// noise) are logged at `debug` and skipped, not treated as fatal --
+/// `device_link::decoder::Decoder` already knows how to resync past those;
+/// see its module docs.
+///
+/// Generic over `R: AsyncRead` (not tied to `SerialStream`) specifically so
+/// tests can drive this against an in-memory `tokio::io::duplex` half
+/// instead of a real serial port -- see the `usb_serial` test submodule.
+///
+/// # Errors
+///
+/// Returns `TransportError::Unreachable` if `overall_timeout` elapses, the
+/// underlying read errors, or the port reports EOF (0 bytes read) before
+/// `handle` is satisfied. Returns `TransportError::Protocol` if a
+/// `SyncNack` frame arrives, or if a structured payload `handle` itself
+/// tries to decode is malformed.
+async fn read_until<R, T, F>(
+    port: &mut R,
+    overall_timeout: Duration,
+    mut handle: F,
+) -> Result<T, TransportError>
+where
+    R: AsyncRead + Unpin,
+    F: FnMut(&device_link::Frame) -> Result<Option<T>, TransportError>,
+{
+    let deadline = Instant::now() + overall_timeout;
+    let mut decoder = device_link::Decoder::new();
+    let mut buf = [0u8; 1024];
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(TransportError::Unreachable(
+                "timed out waiting for device reply".to_string(),
+            ));
+        }
+
+        let read = tokio::time::timeout(remaining, port.read(&mut buf))
+            .await
+            .map_err(|_elapsed| {
+                TransportError::Unreachable("timed out waiting for device reply".to_string())
+            })?
+            .map_err(|err| TransportError::Unreachable(format!("serial read error: {err}")))?;
+
+        if read == 0 {
+            return Err(TransportError::Unreachable(
+                "device closed the connection".to_string(),
+            ));
+        }
+
+        decoder.feed(&buf[..read]);
+        while let Some(result) = decoder.poll() {
+            match result {
+                Ok(frame) => {
+                    if frame.msg_type == MessageType::Log {
+                        if let Ok(text) = std::str::from_utf8(&frame.payload) {
+                            tracing::info!(target: "device", "{text}");
+                        }
+                        continue;
+                    }
+                    if frame.msg_type == MessageType::SyncNack {
+                        let nack: SyncNack = device_link::from_cbor(&frame.payload).map_err(
+                            |err| TransportError::Protocol(format!("bad SyncNack payload: {err}")),
+                        )?;
+                        return Err(TransportError::Protocol(nack.message));
+                    }
+                    if let Some(value) = handle(&frame)? {
+                        return Ok(value);
+                    }
+                }
+                Err(decode_err) => {
+                    tracing::debug!(
+                        "frame decode error while waiting for device reply: {decode_err:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// `DeviceTransport` that talks to a physical T-Embed over USB-Serial/JTAG,
+/// framing every message with `device_link`. Holds the open `SerialStream`
+/// behind a `tokio::sync::Mutex` because `DeviceTransport::push` takes
+/// `&self` (shared, not exclusive) yet reading/writing a serial port needs
+/// `&mut` access -- the same shape `HttpEmulatorTransport` sidesteps by
+/// holding a cheaply-cloneable `reqwest::Client` instead.
+pub struct UsbSerialTransport {
+    port: Mutex<SerialStream>,
+    descriptor: DeviceDescriptor,
+}
+
+impl UsbSerialTransport {
+    /// Sends a `Ping` over `port` and waits for a `Pong` (bounded by
+    /// `HANDSHAKE_TIMEOUT`), mapping the device's own
+    /// `device_link::DeviceDescriptor` into the browser-facing
+    /// `DeviceDescriptor` (`id` is the OS port name the caller already
+    /// resolved, not anything the device reports about itself).
+    ///
+    /// # Errors
+    ///
+    /// Returns `TransportError::Unreachable` if the `Ping` can't be
+    /// written, or no `Pong` arrives before the handshake times out /the
+    /// port disconnects. Returns `TransportError::Protocol` if a `Pong`
+    /// arrives but its payload isn't a valid `device_link::DeviceDescriptor`.
+    async fn handshake(
+        mut port: SerialStream,
+        id: String,
+    ) -> Result<Box<dyn DeviceTransport>, TransportError> {
+        let ping = encode_frame(MessageType::Ping, 0, &[])
+            .map_err(|err| TransportError::Protocol(format!("failed to encode Ping: {err}")))?;
+        port.write_all(&ping)
+            .await
+            .map_err(|err| TransportError::Unreachable(format!("failed to write Ping: {err}")))?;
+
+        let link_descriptor: LinkDeviceDescriptor =
+            read_until(&mut port, HANDSHAKE_TIMEOUT, |frame| {
+                if frame.msg_type == MessageType::Pong {
+                    let descriptor = device_link::from_cbor(&frame.payload).map_err(|err| {
+                        TransportError::Protocol(format!("bad Pong payload: {err}"))
+                    })?;
+                    Ok(Some(descriptor))
+                } else {
+                    Ok(None)
+                }
+            })
+            .await?;
+
+        let descriptor = DeviceDescriptor {
+            id,
+            name: link_descriptor.name,
+            kind: DeviceKind::UsbSerial,
+        };
+        Ok(Box::new(UsbSerialTransport {
+            port: Mutex::new(port),
+            descriptor,
+        }))
+    }
+}
+
+#[async_trait::async_trait]
+impl DeviceTransport for UsbSerialTransport {
+    async fn push(&self, request: &SyncRequest) -> Result<SyncResponse, TransportError> {
+        let wire = encode_push_frames(request, SYNC_CHUNK_LEN)?;
+
+        let mut port = self.port.lock().await;
+        port.write_all(&wire).await.map_err(|err| {
+            TransportError::Unreachable(format!("failed to write sync frames: {err}"))
+        })?;
+
+        read_until(&mut *port, PUSH_REPLY_TIMEOUT, |frame| {
+            if frame.msg_type == MessageType::SyncAck {
+                let response = device_link::from_cbor(&frame.payload).map_err(|err| {
+                    TransportError::Protocol(format!("bad SyncAck payload: {err}"))
+                })?;
+                Ok(Some(response))
+            } else {
+                Ok(None)
+            }
+        })
+        .await
+    }
+
+    fn descriptor(&self) -> DeviceDescriptor {
+        self.descriptor.clone()
+    }
+}
+
+/// `TransportProvider` for physical T-Embed devices reachable over
+/// USB-Serial/JTAG. Unlike `EmulatorTransportProvider` (one fixed target),
+/// this scans the host's serial ports fresh on every `list_targets`/
+/// `connect` call -- a T-Embed can be plugged in or unplugged between
+/// browser polls, and there is no cheaper "last known scan" to cache
+/// (`tokio_serial::available_ports` is a fast local OS call, not a network
+/// round trip).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UsbSerialTransportProvider;
+
+impl UsbSerialTransportProvider {
+    #[must_use]
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[async_trait::async_trait]
+impl TransportProvider for UsbSerialTransportProvider {
+    fn list_targets(&self) -> Vec<DeviceDescriptor> {
+        match tokio_serial::available_ports() {
+            Ok(ports) => usb_serial_targets(&ports),
+            Err(err) => {
+                tracing::debug!("failed to enumerate serial ports: {err}");
+                Vec::new()
+            }
+        }
+    }
+
+    async fn connect(&self, id: &str) -> Result<Box<dyn DeviceTransport>, TransportError> {
+        let ports = tokio_serial::available_ports().map_err(|err| {
+            TransportError::Unreachable(format!("failed to enumerate serial ports: {err}"))
+        })?;
+        if !usb_serial_targets(&ports).iter().any(|d| d.id == id) {
+            return Err(TransportError::UnknownDevice(id.to_string()));
+        }
+
+        let port = tokio_serial::new(id, USB_SERIAL_BAUD_RATE)
+            .open_native_async()
+            .map_err(|err| {
+                TransportError::Unreachable(format!("failed to open serial port {id}: {err}"))
+            })?;
+
+        UsbSerialTransport::handshake(port, id.to_string()).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;
@@ -327,5 +707,276 @@ mod tests {
         let result = transport.push(&sample_sync_request()).await;
 
         assert!(matches!(result, Err(TransportError::Unreachable(_))));
+    }
+
+    /// Tests for the USB-serial transport (WS4). None of these touch real
+    /// hardware or an OS serial port:
+    ///
+    /// - `encode_push_frames`/`crc32_of`/`usb_serial_targets` are pure
+    ///   functions, tested directly.
+    /// - `read_until` (the handshake/reply-read loop) is generic over any
+    ///   `AsyncRead`, so it's tested against an in-memory
+    ///   `tokio::io::duplex` half standing in for a serial port.
+    /// - `UsbSerialTransportProvider::connect` against a real (but
+    ///   guaranteed-absent-in-CI) fake port id, proving the
+    ///   `UnknownDevice` mapping without needing a device plugged in.
+    ///
+    /// True end-to-end against a real T-Embed or a PTY-backed device
+    /// simulator is WS6's job, not this bead's -- see the bead's
+    /// completion report for what remains explicitly unverified.
+    mod usb_serial {
+        use tokio::io::AsyncWriteExt;
+        use tokio_serial::UsbPortInfo;
+
+        use super::*;
+
+        fn sample_link_descriptor() -> LinkDeviceDescriptor {
+            LinkDeviceDescriptor {
+                name: "T-Embed CC1101".to_string(),
+                fw_version: "0.1.0".to_string(),
+                panel_w: 320,
+                panel_h: 170,
+            }
+        }
+
+        #[test]
+        fn usb_serial_targets_includes_espressif_vid_pid_matches() {
+            let ports = vec![SerialPortInfo {
+                port_name: "/dev/cu.usbmodem1101".to_string(),
+                port_type: SerialPortType::UsbPort(UsbPortInfo {
+                    vid: ESPRESSIF_USB_VID,
+                    pid: USB_SERIAL_JTAG_PID,
+                    serial_number: None,
+                    manufacturer: Some("Espressif".to_string()),
+                    product: Some("USB JTAG/serial debug unit".to_string()),
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    interface: None,
+                }),
+            }];
+
+            let targets = usb_serial_targets(&ports);
+
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].id, "/dev/cu.usbmodem1101");
+            assert_eq!(targets[0].name, "USB JTAG/serial debug unit");
+            assert_eq!(targets[0].kind, DeviceKind::UsbSerial);
+        }
+
+        #[test]
+        fn usb_serial_targets_excludes_non_espressif_and_non_usb_ports() {
+            let ports = vec![
+                SerialPortInfo {
+                    port_name: "/dev/cu.usbserial-other".to_string(),
+                    port_type: SerialPortType::UsbPort(UsbPortInfo {
+                        vid: 0x1234,
+                        pid: 0x5678,
+                        serial_number: None,
+                        manufacturer: None,
+                        product: None,
+                        #[cfg(any(target_os = "linux", target_os = "android"))]
+                        interface: None,
+                    }),
+                },
+                SerialPortInfo {
+                    port_name: "/dev/cu.Bluetooth-Incoming-Port".to_string(),
+                    port_type: SerialPortType::Unknown,
+                },
+            ];
+
+            let targets = usb_serial_targets(&ports);
+
+            assert!(targets.is_empty());
+        }
+
+        #[test]
+        fn push_frames_roundtrip_through_decoder_and_reassembler() {
+            let request = sample_sync_request();
+
+            // Deliberately tiny chunk size so a small test blob still
+            // produces multiple SyncChunk frames, exercising the MORE-flag
+            // linking, not just the single-chunk case.
+            let wire = encode_push_frames(&request, 8).expect("encode should succeed");
+
+            let mut decoder = device_link::Decoder::new();
+            decoder.feed(&wire);
+
+            let mut begin = None;
+            let mut end = None;
+            let mut reassembler = device_link::Reassembler::new();
+            while let Some(result) = decoder.poll() {
+                let frame = result.expect("every frame in `wire` should be well-formed");
+                match frame.msg_type {
+                    MessageType::SyncBegin => {
+                        begin = Some(
+                            device_link::from_cbor::<SyncBegin>(&frame.payload)
+                                .expect("SyncBegin payload should decode"),
+                        );
+                    }
+                    MessageType::SyncChunk => reassembler.push(&frame.payload, frame.more()),
+                    MessageType::SyncEnd => {
+                        end = Some(
+                            device_link::from_cbor::<SyncEnd>(&frame.payload)
+                                .expect("SyncEnd payload should decode"),
+                        );
+                    }
+                    other => panic!("unexpected frame type in push wire bytes: {other:?}"),
+                }
+            }
+
+            let blob = reassembler
+                .finish()
+                .expect("reassembler should see a terminal (non-MORE) SyncChunk frame");
+            let decoded: SyncRequest =
+                device_link::from_cbor(&blob).expect("reassembled blob should decode as SyncRequest");
+
+            assert_eq!(decoded.credentials.len(), request.credentials.len());
+            assert_eq!(decoded.credentials[0].id, request.credentials[0].id);
+            assert_eq!(decoded.credentials[0].password, request.credentials[0].password);
+
+            let begin = begin.expect("SyncBegin frame should have been present");
+            assert_eq!(begin.total_bytes as usize, blob.len());
+            assert_eq!(begin.item_count as usize, request.credentials.len());
+
+            let end = end.expect("SyncEnd frame should have been present");
+            assert_eq!(end.crc32_of_whole_blob, crc32_of(&blob));
+        }
+
+        #[tokio::test]
+        async fn read_until_finds_pong_and_maps_to_device_descriptor() {
+            let (mut client, mut server) = tokio::io::duplex(4096);
+            let link_descriptor = sample_link_descriptor();
+            let pong_payload = device_link::to_cbor(&link_descriptor).unwrap();
+            let pong = encode_frame(MessageType::Pong, 0, &pong_payload).unwrap();
+            server.write_all(&pong).await.unwrap();
+
+            let decoded: LinkDeviceDescriptor =
+                read_until(&mut client, Duration::from_secs(1), |frame| {
+                    if frame.msg_type == MessageType::Pong {
+                        Ok(Some(device_link::from_cbor(&frame.payload).unwrap()))
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .await
+                .expect("should find the Pong frame");
+
+            assert_eq!(decoded, link_descriptor);
+        }
+
+        #[tokio::test]
+        async fn read_until_forwards_log_frames_and_keeps_reading() {
+            let (mut client, mut server) = tokio::io::duplex(4096);
+            let log = encode_frame(MessageType::Log, 0, b"booting up").unwrap();
+            let link_descriptor = sample_link_descriptor();
+            let pong_payload = device_link::to_cbor(&link_descriptor).unwrap();
+            let pong = encode_frame(MessageType::Pong, 0, &pong_payload).unwrap();
+
+            let mut wire = log;
+            wire.extend_from_slice(&pong);
+            server.write_all(&wire).await.unwrap();
+
+            let decoded: LinkDeviceDescriptor =
+                read_until(&mut client, Duration::from_secs(1), |frame| {
+                    if frame.msg_type == MessageType::Pong {
+                        Ok(Some(device_link::from_cbor(&frame.payload).unwrap()))
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .await
+                .expect("Log frame should be skipped, not fatal");
+
+            assert_eq!(decoded, link_descriptor);
+        }
+
+        #[tokio::test]
+        async fn read_until_sync_nack_maps_to_protocol_error() {
+            let (mut client, mut server) = tokio::io::duplex(4096);
+            let nack = SyncNack {
+                code: 7,
+                message: "vault too large for device storage".to_string(),
+            };
+            let nack_payload = device_link::to_cbor(&nack).unwrap();
+            let frame = encode_frame(MessageType::SyncNack, 0, &nack_payload).unwrap();
+            server.write_all(&frame).await.unwrap();
+
+            let result: Result<SyncResponse, TransportError> =
+                read_until(&mut client, Duration::from_secs(1), |frame| {
+                    if frame.msg_type == MessageType::SyncAck {
+                        Ok(Some(device_link::from_cbor(&frame.payload).unwrap()))
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .await;
+
+            match result {
+                Err(TransportError::Protocol(msg)) => {
+                    assert!(msg.contains("vault too large for device storage"));
+                }
+                other => panic!("expected TransportError::Protocol, got {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn read_until_disconnect_before_reply_is_unreachable() {
+            let (mut client, server) = tokio::io::duplex(4096);
+            drop(server); // EOF as soon as `client` tries to read.
+
+            let result: Result<LinkDeviceDescriptor, TransportError> =
+                read_until(&mut client, Duration::from_secs(1), |frame| {
+                    if frame.msg_type == MessageType::Pong {
+                        Ok(Some(device_link::from_cbor(&frame.payload).unwrap()))
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .await;
+
+            assert!(matches!(result, Err(TransportError::Unreachable(_))));
+        }
+
+        #[tokio::test]
+        async fn read_until_garbage_with_no_valid_frame_times_out_as_unreachable() {
+            let (mut client, mut server) = tokio::io::duplex(4096);
+            server.write_all(b"not a real frame at all").await.unwrap();
+            // Deliberately NOT dropping `server` here: this exercises the
+            // timeout path (bytes arrive but never form a valid frame),
+            // distinct from the immediate-EOF case above.
+
+            let result: Result<LinkDeviceDescriptor, TransportError> =
+                read_until(&mut client, Duration::from_millis(100), |frame| {
+                    if frame.msg_type == MessageType::Pong {
+                        Ok(Some(device_link::from_cbor(&frame.payload).unwrap()))
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .await;
+
+            assert!(matches!(result, Err(TransportError::Unreachable(_))));
+        }
+
+        #[tokio::test]
+        async fn connect_to_unknown_id_is_a_clean_error() {
+            // No real device is plugged in during this test run, so this
+            // id cannot match anything `tokio_serial::available_ports`
+            // returns on any host -- proving the `UnknownDevice` mapping
+            // without needing hardware.
+            let provider = UsbSerialTransportProvider::new();
+            let result = provider.connect("definitely-not-a-real-serial-port").await;
+
+            assert!(matches!(result, Err(TransportError::UnknownDevice(_))));
+        }
+
+        #[test]
+        fn usb_serial_provider_list_targets_does_not_panic_with_no_device_attached() {
+            // No assertion on contents (this host may or may not have
+            // unrelated serial ports attached) -- just proves list_targets
+            // never panics/errors out when nothing Espressif-shaped is
+            // present.
+            let provider = UsbSerialTransportProvider::new();
+            let _ = provider.list_targets();
+        }
     }
 }

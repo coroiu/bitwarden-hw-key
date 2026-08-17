@@ -8,7 +8,10 @@ use push_protocol::Credential;
 use tokio::sync::Mutex;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::transport::{DeviceDescriptor, EmulatorTransportProvider, TransportError, TransportProvider};
+use crate::transport::{
+    DeviceDescriptor, EmulatorTransportProvider, TransportError, TransportProvider,
+    UsbSerialTransportProvider,
+};
 
 /// Email + master password stashed server-side across a `POST
 /// /api/auth/login` -> `POST /api/auth/2fa` round trip (see
@@ -119,9 +122,10 @@ pub fn build_client() -> Client {
 /// Unions every registered `TransportProvider`'s view of the world into one
 /// surface `crate::transport_routes` reads from. Phase 1
 /// (ai-bitwarden-hw-key-eml.5) registers exactly one provider (the desktop
-/// emulator over HTTP, see `with_emulator`); BLE/USB providers are Phase 2
-/// (the T-Embed hardware migration) and would simply be additional entries
-/// in `providers`.
+/// emulator over HTTP, see `with_emulator`); Phase 2 (WS4,
+/// `ai-bitwarden-hw-key-2ox.4`) adds `UsbSerialTransportProvider` as a
+/// second, additional entry (see `with_emulator_and_usb_serial`) -- BLE
+/// would simply be a third.
 ///
 /// `Arc<dyn TransportProvider>` clones cheaply, so `Vec` of them derives
 /// `Clone` for free -- `AppState` clones a `TransportRegistry` on every
@@ -144,6 +148,20 @@ impl TransportRegistry {
     #[must_use]
     pub fn with_emulator(base_url: String) -> Self {
         Self::new(vec![Arc::new(EmulatorTransportProvider::new(base_url))])
+    }
+
+    /// Wiring used by `main.rs` (WS4, `ai-bitwarden-hw-key-2ox.4`): the
+    /// Phase-1 emulator provider PLUS the USB-serial provider for physical
+    /// T-Embed devices, unioned the same way `list_all_targets`/`connect`
+    /// treat any set of providers. Purely additive over `with_emulator` --
+    /// existing callers of `with_emulator` (see `main.rs`'s doc history and
+    /// this crate's tests) are untouched.
+    #[must_use]
+    pub fn with_emulator_and_usb_serial(base_url: String) -> Self {
+        Self::new(vec![
+            Arc::new(EmulatorTransportProvider::new(base_url)),
+            Arc::new(UsbSerialTransportProvider::new()),
+        ])
     }
 
     /// Union of every registered provider's `list_targets()`.
