@@ -26,6 +26,39 @@
 //! average of render/flush durations for exactly the frames that *do*
 //! take this path — see [`FrameTiming`].
 //!
+//! # Idle/wake (epic `ai-bitwarden-hw-key-dje`)
+//!
+//! `run` owns a second, small state machine — `Active`/`Asleep` — layered
+//! on top of the above. It is entirely local to this loop: `App` and
+//! `Navigator`/`NavIntent` know nothing about it, per the presentation-
+//! surface ADR's "core stays platform-free" rule (`DisplaySurface::
+//! set_power` is the seam, added in `ai-bitwarden-hw-key-dje.1`).
+//!
+//! ```text
+//! if idle_timeout is None: never sleeps (the screensaver-disabled seam).
+//! intents = input.poll()                 // every iteration, asleep or not
+//! if intents non-empty:
+//!     last_input = now
+//!     if Asleep: set_power(On); Active; app.mark_dirty(); DROP intents
+//!     else:      app.handle_input(intents)
+//! else if Active && now - last_input >= idle_timeout:
+//!     set_power(Off); Asleep
+//! app.step(sync)                          // always, even while Asleep
+//! if app.dirty() && Active: render + flush // blanked while Asleep
+//! ```
+//!
+//! Two decisions worth calling out because they are easy to get backwards:
+//!
+//! - The wake-triggering input is **never** forwarded to `app.handle_input`
+//!   — the first input after `Asleep` only wakes the display; navigation
+//!   resumes on the *next* poll. This is why waking still calls
+//!   `app.mark_dirty()` directly: the framebuffer's content never changed
+//!   while blanked, but the display needs a fresh flush once it's back on.
+//! - A sync landing while `Asleep` does **not** wake the display (only
+//!   user input does) — `app.step` still runs and may set `dirty`, but the
+//!   render+flush gate stays closed, so the app is left dirty and blanked;
+//!   the next real wake renders that pending change immediately.
+//!
 //! # Why `should_continue` instead of an unconditional `loop`
 //!
 //! A bare infinite loop is exactly right for the real-target firmware
@@ -51,7 +84,7 @@
 use std::time::Duration;
 
 use crate::app::App;
-use crate::platform::{Clock, DisplaySurface, InputSource, Platform};
+use crate::platform::{Clock, DisplayPower, DisplaySurface, InputSource, Platform};
 use crate::sync_source::SyncSource;
 
 /// Rolling-average frame-timing accumulator, active only behind the
@@ -72,8 +105,9 @@ struct FrameTiming {
     count: u32,
 }
 
-/// Rate-limits `DisplaySurface::flush` failure logging so a
-/// persistently-failing display doesn't spam the log at frame rate.
+/// Rate-limits `DisplaySurface` failure logging (both `flush` and
+/// `set_power`) so a persistently-failing display doesn't spam the log at
+/// frame rate.
 ///
 /// Bead ai-bitwarden-hw-key-mqk: a DMA misconfiguration once made
 /// `flush` fail on *every single frame*, and because `run`'s loop
@@ -89,9 +123,17 @@ struct FrameTiming {
 /// that (so a *persistent* failure keeps showing up over serial without
 /// drowning normal operation in per-frame noise), resetting on the next
 /// success so a later failure logs fresh again.
-#[derive(Default)]
+///
+/// Bead ai-bitwarden-hw-key-dje.2 reuses this exact pattern (rather than
+/// silently discarding the `Result`, which is the class of bug the mqk
+/// fix above exists to prevent) for `DisplaySurface::set_power` failures
+/// — `run` holds a second, independently-labeled instance for that.
 struct FlushErrorTracker {
     consecutive_errors: u32,
+    /// Identifies which `DisplaySurface` method this instance is tracking,
+    /// for the log line only (e.g. `"DisplaySurface::flush"` vs.
+    /// `"DisplaySurface::set_power"`).
+    label: &'static str,
 }
 
 impl FlushErrorTracker {
@@ -102,23 +144,35 @@ impl FlushErrorTracker {
     /// enough to look like per-frame spam.
     const REPEAT_INTERVAL: u32 = 150;
 
-    /// Records a failed `flush` and logs a warning if this is the first
+    const fn new(label: &'static str) -> Self {
+        Self { consecutive_errors: 0, label }
+    }
+
+    /// Records a failed call and logs a warning if this is the first
     /// failure since the last success, or every `REPEAT_INTERVAL`th one
     /// after that.
     fn on_err(&mut self, error: &impl core::fmt::Debug) {
         self.consecutive_errors += 1;
         if self.consecutive_errors == 1 || self.consecutive_errors % Self::REPEAT_INTERVAL == 0 {
-            log::warn!("DisplaySurface::flush failed ({} consecutive): {error:?}", self.consecutive_errors);
+            log::warn!("{} failed ({} consecutive): {error:?}", self.label, self.consecutive_errors);
         }
     }
 
-    /// Records a successful `flush`, resetting the consecutive-error
-    /// count so a later failure is treated as a fresh "just started
-    /// failing" event (and logged immediately) rather than a
-    /// continuation of an old, already-resolved one.
+    /// Records a successful call, resetting the consecutive-error count
+    /// so a later failure is treated as a fresh "just started failing"
+    /// event (and logged immediately) rather than a continuation of an
+    /// old, already-resolved one.
     fn on_ok(&mut self) {
         self.consecutive_errors = 0;
     }
+}
+
+/// The idle/wake state machine's two states (see the module doc). Local to
+/// `run` — never exposed to `App`/`Navigator`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PowerState {
+    Active,
+    Asleep,
 }
 
 #[cfg(feature = "frame-timing")]
@@ -168,11 +222,21 @@ impl FrameTiming {
 /// `St7789SurfaceError` derives `Debug`; the emulator surfaces use
 /// `Infallible`, which is `Debug`), so this is not expected to be a
 /// breaking bound for any real caller.
+///
+/// `idle_timeout` is the idle-screensaver seam (epic
+/// `ai-bitwarden-hw-key-dje`): `None` disables it entirely (the display
+/// is never told to power off), matching today's behavior exactly; `Some`
+/// blanks the display via `DisplaySurface::set_power` after that much
+/// wall-clock time with no polled input, and restores it on the next
+/// input (see the module doc for the full state machine). Firmware and
+/// the emulator both pass `Some(bhk_core::power::DEFAULT_IDLE_TIMEOUT)`;
+/// only this function's own tests exercise `None`.
 pub fn run<P: Platform, S: SyncSource>(
     platform: &mut P,
     app: &mut App,
     sync: &mut S,
     frame_budget: Duration,
+    idle_timeout: Option<Duration>,
     mut should_continue: impl FnMut() -> bool,
 ) where
     S::Error: std::fmt::Display,
@@ -180,16 +244,57 @@ pub fn run<P: Platform, S: SyncSource>(
 {
     #[cfg(feature = "frame-timing")]
     let mut frame_timing = FrameTiming::new();
-    let mut flush_errors = FlushErrorTracker::default();
+    let mut flush_errors = FlushErrorTracker::new("DisplaySurface::flush");
+    let mut power_errors = FlushErrorTracker::new("DisplaySurface::set_power");
+
+    let mut power_state = PowerState::Active;
+    let mut last_input = platform.clock().now();
 
     while should_continue() {
         let frame_start = platform.clock().now();
 
         let intents = platform.input().poll();
-        app.handle_input(intents);
+        if !intents.is_empty() {
+            last_input = frame_start;
+            match power_state {
+                PowerState::Asleep => {
+                    // The wake-triggering input only wakes the display —
+                    // it is deliberately never forwarded to
+                    // `app.handle_input` (see the module doc). `App`
+                    // never learns it was asleep; `mark_dirty` forces the
+                    // fresh flush the just-woken display needs even
+                    // though nothing on screen actually changed.
+                    match platform.display().set_power(DisplayPower::On) {
+                        Ok(()) => power_errors.on_ok(),
+                        Err(error) => power_errors.on_err(&error),
+                    }
+                    power_state = PowerState::Active;
+                    app.mark_dirty();
+                }
+                PowerState::Active => app.handle_input(intents),
+            }
+        } else if let Some(idle_timeout) = idle_timeout {
+            if power_state == PowerState::Active && frame_start.saturating_duration_since(last_input) >= idle_timeout {
+                match platform.display().set_power(DisplayPower::Off) {
+                    Ok(()) => power_errors.on_ok(),
+                    Err(error) => power_errors.on_err(&error),
+                }
+                power_state = PowerState::Asleep;
+            }
+        }
+
+        // Runs every iteration, asleep or not: a sync landing while
+        // blanked does not wake the display (only user input does, per
+        // the branch above), but it must still be reflected once the
+        // display wakes — see the render+flush gate just below.
         app.step(sync);
 
-        if app.dirty() {
+        // Blanked while `Asleep`: skip render+flush entirely rather than
+        // rendering into a framebuffer nothing will show. `app.dirty()`
+        // deliberately stays untouched by this gate (not cleared, not
+        // read via `render()`) — a sync-driven dirty flag survives
+        // blanked frames so the next real wake renders it immediately.
+        if app.dirty() && power_state == PowerState::Active {
             #[cfg(feature = "frame-timing")]
             let render_start = platform.clock().now();
 
@@ -376,6 +481,37 @@ mod tests {
         }
     }
 
+    /// A `SyncSource` that always reports the same snapshot it was
+    /// constructed with -- unlike `EmptySyncSource`, for idle/wake tests
+    /// that need `App::step`'s per-iteration sync to be a genuine no-op
+    /// (an always-empty sync would otherwise wipe out real seeded items on
+    /// the very first iteration). Mirrors
+    /// `emulator/tests/headless_http_drive.rs`'s identically-named/-purposed
+    /// helper.
+    struct FixedSyncSource(Vec<VaultItem>);
+    impl SyncSource for FixedSyncSource {
+        type Error = Infallible;
+        fn sync(&mut self) -> Result<Vec<VaultItem>, Self::Error> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// A `SyncSource` that hands out one snapshot per `sync()` call from a
+    /// scripted queue, then keeps repeating whatever snapshot was last in
+    /// the queue once exhausted (never falling back to empty) -- so a
+    /// longer-than-scripted run doesn't spuriously introduce an unrelated
+    /// "vault emptied" dirty transition. Used by the "sync landing while
+    /// asleep" test below to prove a sync-driven change alone never wakes
+    /// the display.
+    struct ScriptedSyncSource(std::collections::VecDeque<Vec<VaultItem>>);
+    impl SyncSource for ScriptedSyncSource {
+        type Error = Infallible;
+        fn sync(&mut self) -> Result<Vec<VaultItem>, Self::Error> {
+            let next = if self.0.len() > 1 { self.0.pop_front() } else { self.0.front().cloned() };
+            Ok(next.unwrap_or_default())
+        }
+    }
+
     #[test]
     fn a_persistently_failing_flush_does_not_panic_and_the_loop_keeps_running() {
         // Bead ai-bitwarden-hw-key-mqk's actual failure mode: a display
@@ -404,7 +540,7 @@ mod tests {
         // IS the assertion: `run` took the `Err` branch (not `Ok`)
         // `ITERATIONS` times in a row and kept going regardless, per the
         // presentation-surface ADR's "loop stays infallible" contract.
-        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), || {
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, || {
             iterations += 1;
             iterations <= ITERATIONS
         });
@@ -425,7 +561,7 @@ mod tests {
         let mut sync = EmptySyncSource;
 
         let mut iterations = 0;
-        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), || {
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, || {
             iterations += 1;
             iterations <= 3
         });
@@ -453,7 +589,7 @@ mod tests {
         let mut sync = EmptySyncSource;
 
         let mut iterations = 0;
-        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), || {
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, || {
             iterations += 1;
             iterations <= 3
         });
@@ -461,5 +597,278 @@ mod tests {
         // Frame 1: fresh app, dirty -> flush. Frame 2: `Next` intent ->
         // dirty -> flush. Frame 3: no new input -> not dirty -> no flush.
         assert_eq!(*flush_count.borrow(), 2);
+    }
+
+    // --- Idle/wake (bead ai-bitwarden-hw-key-dje.2) ---
+    //
+    // `StubClock` above returns real `Instant::now()`, which is useless for
+    // deterministically crossing an idle timeout in a fast unit test --
+    // hence `ControllableClock`, whose `now()` is scriptable from the test
+    // body (typically from inside the `should_continue` closure, so the
+    // clock advances exactly once per iteration, under the test's full
+    // control). `RecordingDisplay` mirrors `StubDisplay` but records every
+    // `set_power` call (and, like `StubDisplay`, every `flush`) so the
+    // acceptance tests below can assert on the exact sequence of power
+    // transitions `run` requested.
+
+    /// A `Clock` whose `now()` is a plain `Rc<RefCell<Instant>>` the test
+    /// advances explicitly with [`ControllableClock::advance`] -- unlike
+    /// `StubClock`, time here only ever moves when the test says so.
+    #[derive(Clone)]
+    struct ControllableClock(Rc<RefCell<Instant>>);
+
+    impl ControllableClock {
+        fn new() -> Self {
+            Self(Rc::new(RefCell::new(Instant::now())))
+        }
+
+        fn advance(&self, duration: Duration) {
+            let mut now = self.0.borrow_mut();
+            *now += duration;
+        }
+    }
+
+    impl Clock for ControllableClock {
+        fn now(&self) -> Instant {
+            *self.0.borrow()
+        }
+    }
+
+    /// A `DisplaySurface` that records every `set_power` call (in order)
+    /// and counts `flush` calls, via shared handles so a test can inspect
+    /// both after `platform` has been moved into `run`.
+    #[derive(Default)]
+    struct RecordingDisplay {
+        power_calls: Rc<RefCell<Vec<crate::platform::DisplayPower>>>,
+        flush_count: Rc<RefCell<u32>>,
+    }
+
+    impl DisplaySurface for RecordingDisplay {
+        type Error = Infallible;
+        fn flush(&mut self, _framebuffer: &FrameBuffer565) -> Result<(), Self::Error> {
+            *self.flush_count.borrow_mut() += 1;
+            Ok(())
+        }
+        fn set_power(&mut self, power: crate::platform::DisplayPower) -> Result<(), Self::Error> {
+            self.power_calls.borrow_mut().push(power);
+            Ok(())
+        }
+    }
+
+    struct RecordingPlatform {
+        display: RecordingDisplay,
+        input: QueuedInput,
+        clock: ControllableClock,
+        storage: StubStorage,
+    }
+    impl Platform for RecordingPlatform {
+        type Display = RecordingDisplay;
+        type Input = QueuedInput;
+        type Clock = ControllableClock;
+        type Storage = StubStorage;
+
+        fn display(&mut self) -> &mut Self::Display {
+            &mut self.display
+        }
+        fn input(&mut self) -> &mut Self::Input {
+            &mut self.input
+        }
+        fn clock(&self) -> &Self::Clock {
+            &self.clock
+        }
+        fn storage(&mut self) -> &mut Self::Storage {
+            &mut self.storage
+        }
+    }
+
+    /// Everything [`recording_platform`] builds: the platform itself plus
+    /// the shared handles a test needs to inspect it after it has been
+    /// moved into `run` (`power_calls`, `flush_count`), and the
+    /// `ControllableClock` handle used to advance time from the test's
+    /// `should_continue` closure. A named struct rather than a tuple purely
+    /// for readability at each call site (`setup.power_calls` reads better
+    /// than a positional `.2`).
+    struct RecordingSetup {
+        platform: RecordingPlatform,
+        clock: ControllableClock,
+        power_calls: Rc<RefCell<Vec<crate::platform::DisplayPower>>>,
+        flush_count: Rc<RefCell<u32>>,
+    }
+
+    /// `inputs` is the exact per-iteration `NavIntent` script `QueuedInput`
+    /// will hand back, one `Vec` per `poll()` call.
+    fn recording_platform(inputs: Vec<Vec<NavIntent>>) -> RecordingSetup {
+        let clock = ControllableClock::new();
+        let power_calls = Rc::new(RefCell::new(Vec::new()));
+        let flush_count = Rc::new(RefCell::new(0));
+        let platform = RecordingPlatform {
+            display: RecordingDisplay { power_calls: Rc::clone(&power_calls), flush_count: Rc::clone(&flush_count) },
+            input: QueuedInput(inputs),
+            clock: clock.clone(),
+            storage: StubStorage,
+        };
+        RecordingSetup { platform, clock, power_calls, flush_count }
+    }
+
+    #[test]
+    fn no_input_past_the_idle_timeout_blanks_the_display_exactly_once_and_stops_flushing() {
+        let idle_timeout = Duration::from_secs(120);
+        // Never any input at all -- every poll returns empty.
+        let RecordingSetup { mut platform, clock, power_calls, flush_count } = recording_platform(vec![Vec::new(); 3]);
+        let mut app = App::new(320, 170, Vec::new());
+        let mut sync = EmptySyncSource;
+
+        let mut iterations = 0;
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), Some(idle_timeout), || {
+            iterations += 1;
+            // Jump the clock past the timeout right before the *second*
+            // iteration's frame_start is read, so iteration 1 sees
+            // elapsed == 0 (no sleep yet) and iteration 2 sees elapsed >=
+            // idle_timeout (sleep triggers).
+            if iterations == 2 {
+                clock.advance(idle_timeout + Duration::from_millis(1));
+            }
+            iterations <= 3
+        });
+
+        assert_eq!(*power_calls.borrow(), vec![crate::platform::DisplayPower::Off], "exactly one Off, never repeated once already asleep");
+        // Only iteration 1's fresh-`App` render actually flushed;
+        // iterations 2 and 3 are blanked (asleep) so their render+flush
+        // gate never opens, whether or not anything would have been dirty.
+        assert_eq!(*flush_count.borrow(), 1, "no flush happened once asleep");
+    }
+
+    #[test]
+    fn waking_input_is_swallowed_but_the_next_input_reaches_the_app() {
+        let idle_timeout = Duration::from_secs(120);
+        let items = vec![
+            VaultItem { id: Uuid::new_v4(), name: "a".into(), username: "a".into(), password: String::new(), uri: None, notes: None },
+            VaultItem { id: Uuid::new_v4(), name: "b".into(), username: "b".into(), password: String::new(), uri: None, notes: None },
+        ];
+
+        // Iteration 1: no input (fresh render). Iteration 2: no input, but
+        // the clock jumps past the timeout first -> Off. Iteration 3: a
+        // `Next` intent arrives while Asleep -> should wake (On) and be
+        // dropped, NOT reach `app.handle_input`.
+        let RecordingSetup { mut platform, clock, power_calls, flush_count: _ } = recording_platform(vec![Vec::new(), Vec::new(), vec![NavIntent::Next]]);
+        let mut app = App::new(320, 170, items.clone());
+        // `EmptySyncSource` would be wrong here: `app.step` runs every
+        // iteration regardless of idle/wake state, and an always-empty
+        // sync would wipe `items` back out on the very first iteration
+        // (a real "vault emptied" change), leaving nothing at row 0 to
+        // assert on. `FixedSyncSource` reports the same unchanged
+        // snapshot every call, so every render below is driven purely by
+        // `NavIntent`s.
+        let mut sync = FixedSyncSource(items);
+
+        let mut iterations = 0;
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), Some(idle_timeout), || {
+            iterations += 1;
+            if iterations == 2 {
+                clock.advance(idle_timeout + Duration::from_millis(1));
+            }
+            iterations <= 3
+        });
+
+        assert_eq!(*power_calls.borrow(), vec![crate::platform::DisplayPower::Off, crate::platform::DisplayPower::On], "the waking input must trigger exactly one On, after the earlier Off");
+
+        // Row 0's selection-highlight pixel: still selected proves the
+        // `Next` that woke the display was NOT forwarded to the
+        // navigator -- if it had been, row 0 would no longer be selected
+        // (mirrors `App`'s own
+        // `handle_input_marks_dirty_and_moving_selection_changes_the_rendered_framebuffer`
+        // test).
+        let row0_still_selected = app.render().pixel(embedded_graphics::prelude::Point::new(250, 18));
+        assert_eq!(
+            row0_still_selected,
+            crate::render::theme::palette::SURFACE_ELEVATED,
+            "the wake-triggering intent must be dropped, not delivered to the app"
+        );
+
+        // A second `run` call (fresh Active/Asleep state, which is exactly
+        // where the first call left off -- see the comment below) with one
+        // more `Next` proves input delivery still works normally once
+        // Active: this time the intent reaches `app.handle_input` and
+        // moves the selection.
+        //
+        // `run`'s idle/wake state (`power_state`/`last_input`) is local to
+        // each call, not persisted across separate `run` invocations --
+        // that's fine here (and not a claim about cross-call persistence
+        // in general): the first call already transitioned back to
+        // `Active` on its last iteration before returning, so this second
+        // call's fresh `Active` start matches reality exactly. This is
+        // the same "call `run` more than once on the same `App`/`Platform`
+        // to get an inspection point mid-scenario" technique
+        // `emulator/tests/headless_http_drive.rs` already uses.
+        let RecordingSetup { mut platform, clock: _, power_calls: power_calls2, flush_count: _ } = recording_platform(vec![vec![NavIntent::Next]]);
+        // Reuse the same `App` (navigator/selection state carries over);
+        // only the platform is fresh, matching call 1's already-awake
+        // ending state. Shadows the outer `platform`/`clock` bindings from
+        // call 1 (already consumed by that `run` call above) rather than
+        // introducing `platform2`/`clock2` names.
+        let mut iterations2 = 0;
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), Some(idle_timeout), || {
+            iterations2 += 1;
+            iterations2 <= 1
+        });
+
+        assert!(power_calls2.borrow().is_empty(), "already-Active state must not call set_power again just because a fresh `run` call started");
+        let row0_after_second_next = app.render().pixel(embedded_graphics::prelude::Point::new(250, 18));
+        assert_ne!(
+            row0_after_second_next,
+            crate::render::theme::palette::SURFACE_ELEVATED,
+            "a Next while Active must reach the app and move the selection"
+        );
+    }
+
+    #[test]
+    fn a_sync_landing_while_asleep_does_not_wake_the_display_and_stays_blanked_but_dirty() {
+        let idle_timeout = Duration::from_secs(120);
+
+        // No input, ever -- only the sync source changes.
+        let RecordingSetup { mut platform, clock, power_calls, flush_count } = recording_platform(vec![Vec::new(); 4]);
+        let mut app = App::new(320, 170, Vec::new());
+        let item = VaultItem { id: Uuid::new_v4(), name: "a".into(), username: "a".into(), password: String::new(), uri: None, notes: None };
+        // Iteration 1: unchanged (empty -> empty). Iteration 2: still
+        // unchanged, but the clock jumps past the timeout first -> Off.
+        // Iteration 3+: the vault gains an item -> `App::step` marks
+        // dirty, but the display is already Asleep. Iteration 4 repeats
+        // the same one-item snapshot (via `ScriptedSyncSource`'s
+        // exhausted-script fallback) so nothing flips back to "emptied"
+        // and reintroduces a second, unrelated dirty transition.
+        let mut sync = ScriptedSyncSource(std::collections::VecDeque::from(vec![Vec::new(), Vec::new(), vec![item]]));
+
+        let mut iterations = 0;
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), Some(idle_timeout), || {
+            iterations += 1;
+            if iterations == 2 {
+                clock.advance(idle_timeout + Duration::from_millis(1));
+            }
+            iterations <= 4
+        });
+
+        assert_eq!(*power_calls.borrow(), vec![crate::platform::DisplayPower::Off], "a sync change must never itself call set_power(On) -- only user input wakes");
+        assert_eq!(*flush_count.borrow(), 1, "no flush happened once asleep, even though the sync change marked the app dirty");
+        assert!(app.dirty(), "the sync-driven dirty flag must survive being blanked, so the next real wake renders it");
+    }
+
+    #[test]
+    fn idle_timeout_none_never_sleeps_no_matter_how_much_time_passes() {
+        // Ten iterations, each jumping the clock forward by a full
+        // `DEFAULT_IDLE_TIMEOUT`-sized step (well past any timeout that
+        // would matter) -- with `idle_timeout: None`, none of that may
+        // ever result in a `set_power` call.
+        let RecordingSetup { mut platform, clock, power_calls, flush_count: _ } = recording_platform(vec![Vec::new(); 10]);
+        let mut app = App::new(320, 170, Vec::new());
+        let mut sync = EmptySyncSource;
+
+        let mut iterations = 0;
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, || {
+            iterations += 1;
+            clock.advance(Duration::from_secs(120));
+            iterations <= 10
+        });
+
+        assert!(power_calls.borrow().is_empty(), "idle_timeout: None must disable the screensaver entirely");
     }
 }

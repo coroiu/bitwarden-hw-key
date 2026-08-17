@@ -182,7 +182,7 @@ fn main() -> Result<(), EspError> {
     let mut app = App::new(u32::from(DISPLAY_WIDTH), u32::from(DISPLAY_HEIGHT), initial_items);
 
     log::info!("Entering main loop");
-    run(&mut platform, &mut app, &mut sync, FRAME_BUDGET, || true);
+    run(&mut platform, &mut app, &mut sync, FRAME_BUDGET, Some(bhk_core::DEFAULT_IDLE_TIMEOUT), || true);
 
     Ok(())
 }

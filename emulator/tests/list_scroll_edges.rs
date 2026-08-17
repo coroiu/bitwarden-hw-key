@@ -82,7 +82,11 @@ fn render_after(app: &mut App, sync: &mut FixedSyncSource, queued: Vec<Vec<NavIn
     let mut platform = HostPlatform::new(surface, QueuedInput(queued), storage);
 
     let mut iterations = 0;
-    run(&mut platform, app, sync, std::time::Duration::from_millis(0), || {
+    // `idle_timeout: None` -- this test is about scroll/selection behavior,
+    // not the idle-screensaver seam (bead ai-bitwarden-hw-key-dje.2); a
+    // handful of zero-frame-budget iterations wouldn't cross a real
+    // timeout anyway, but `None` says so explicitly.
+    run(&mut platform, app, sync, std::time::Duration::from_millis(0), None, || {
         iterations += 1;
         iterations <= frames
     });
