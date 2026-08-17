@@ -1,6 +1,6 @@
 # Project Progress
 
-**Last Updated**: 2026-08-17 (M0 on-hardware validation complete; M1.5 Phase 1 complete; M1.5 Phase 2 first implementation merges; M1 detail-view polish merged; dje screensaver epic launched)
+**Last Updated**: 2026-08-17 (M0 on-hardware validation complete; M1.5 Phase 1 complete; M1.5 Phase 2 host-verifiable slice complete with WS6a merged; M1 detail-view polish merged; dje screensaver WS1+WS2 delivered and hardware-validated)
 
 ## Current Status (2026-08-17)
 
@@ -117,9 +117,11 @@ Two architectural decisions formalize Phase 2 scope and close design uncertainty
 - **WS1** (device-link crate, merged to main): Design and implement binary framing, message types, CBOR encoding/decoding, streaming reassembly.
 - **WS2-WS6** (scoped, hardware-gated): Firmware USB-Serial-JTAG driver, device-side message receiver, sync state machine, on-device storage integration, web-companion host-side USB client, verify-seam integration.
 
-**Follow-up beads (open):**
-- `ai-bitwarden-hw-key-8kx`: Credential detail-view scroll (deferred from M0 closure).
-- `ai-bitwarden-hw-key-2ed`, `2ox`, `nrv`, `dje`, `ekd`: M1.5 Phase 2 workstreams (transport, firmware handler, web-companion client).
+**Follow-up beads:**
+- `ai-bitwarden-hw-key-8kx`: Credential detail-view scroll (MERGED earlier 2026-08-17).
+- `ai-bitwarden-hw-key-2ox` (epic): M1.5 Phase 2 transport workstreams (host-side WS1/WS3a/WS4/WS6a MERGED; hardware-gated WS2/WS3b/WS6b remain).
+- `ai-bitwarden-hw-key-dje` (epic): Idle screensaver (WS1/WS2 MERGED and hardware-validated; optional WS3 open).
+- `ai-bitwarden-hw-key-2ed`, `nrv`, `ekd`: Other M1.5 Phase 2 and follow-up work.
 
 **M2 Output Direction Decided (2026-08-17):**
 M2 output direction decided = BLE HID (avoids the irreversible USB eFuse burn; makes Phase 2 USB-serial sync durable). Rationale in ADR and roadmap.md M2 section.
@@ -141,6 +143,12 @@ M2 output direction decided = BLE HID (avoids the irreversible USB eFuse burn; m
 - `DeviceKind::UsbSerial` wired additively into `TransportRegistry` (emulator HTTP path remains intact)
 - CI green, clippy clean, code-reviewed. Host-verified via in-test device simulation; true end-to-end sync deferred to WS6a.
 
+**WS6a (2ox.8, MERGED)** — Host duplex end-to-end serial-sync proof
+- Split `serial-sync` into pure `serial-sync-core` (bhk-core-free `SerialSyncReceiver`, unmodified) + `serial-sync` (wraps `SyncSource` + re-exports)
+- Added web-companion host duplex harness (`tests/serial_sync_e2e.rs`): proves FULL push protocol end-to-end on the host — real `UsbSerialTransport` ↔ real `SerialSyncReceiver` over `tokio::io::duplex`, covering happy path AND size-cap rejection
+- No board required, no stubs. `cargo tree` confirms web-companion stays free of bhk-core/embedded-graphics. bhk_core untouched.
+- **Net result:** WS1 + WS4 + WS3a + WS6a all merged → entire USB-serial vault-sync protocol is host-proven end-to-end.
+
 **Phase 2 Workstreams: Re-Sliced Plan (Ada design, 2026-08-17)**
 
 WS3 and WS6 have been re-sliced into host-first (mergeable now) and hardware-gated (pending board) blocks:
@@ -148,7 +156,7 @@ WS3 and WS6 have been re-sliced into host-first (mergeable now) and hardware-gat
 - **WS2** (2ox.2): Firmware USB-Serial-JTAG byte driver — HELD pending hardware. Must confirm the load-bearing USB-Serial-JTAG assumption on the real board before more firmware work builds on it.
 - **WS3a** (2ox.7): MERGED (serial-sync crate, above)
 - **WS3b** (2ox.3): Firmware RX-thread + main.rs device-link wiring — HARDWARE-GATED, depends on WS2 + WS3a
-- **WS6a** (2ox.8): Host duplex device-simulator harness proving WS4 + serial-sync end-to-end via tokio::io::duplex (NOT a PTY) — depends on WS3a. **Open snag**: serial-sync depends on bhk-core (pulls embedded-graphics), so an in-process duplex harness inside web-companion's nested workspace would break the crate pollution boundary. WS6a will resolve via split-receiver crate / stub / separate-process approach.
+- **WS6a** (2ox.8): MERGED (host duplex device-simulator harness, above). Resolved crate-pollution snag by splitting `serial-sync` into bhk-core-free `serial-sync-core` (pure `SerialSyncReceiver`) + `serial-sync` wrapper.
 - **WS6b** (2ox.6): On-hardware acceptance testing only
 
 ### M1 Device Display: Scroll Polish (2026-08-17)
@@ -158,20 +166,33 @@ WS3 and WS6 have been re-sliced into host-first (mergeable now) and hardware-gat
 - Fixes the pin-to-bottom scroll defect (credential detail no longer jams at bottom when focus moves)
 - 114 bhk-core tests, clippy clean, zoomed-PNG visual verification passed
 
-### Idle Screensaver Epic Launched (dje, 2026-08-17)
+### Idle Screensaver Epic: WS1+WS2 DELIVERED & HARDWARE-VALIDATED (dje, 2026-08-17)
 
-Promoted `dje` from backlog to a full epic with three hardware-aware workstreams (Fern UX design):
+**dje.1 (WS1, MERGED)** — Host `DisplayPower` seam + trait
+- `DisplayPower{On,Off}` enum + required `set_power` method on `DisplaySurface` trait (implemented on all 6 run-mode surface impls)
+- `App::mark_dirty` wired to wake flow
+- `DEFAULT_IDLE_TIMEOUT` = 120 seconds
+- Emulator blanks to black; firmware backlight-only (GPIO21); headless no-op
+- xtensa build verified
 
-**Design Rationale:**
-- **DisplayPower seam**: New `DisplayPower{On,Off}` enum + required `set_power` method on `DisplaySurface` trait (all run-mode surface impls)
-- **Idle state machine**: Integrated into `run()` with `idle_timeout: Option<Duration>` (None = disabled, wired to nrv settings seam). First-input-wakes-only semantics (no input events leak to App/NavIntent). `DEFAULT_IDLE_TIMEOUT` = 120 seconds.
-- **Per-mode mirroring**: Emulator blank-to-black; firmware ST7789 0x10 (Sleep In) + backlight GPIO21 off; headless no-op.
-- **Sync does NOT wake**: Only user input wakes the display. Sync events from the companion app are queued but do not trigger wake during idle.
+**dje.2 (WS2, MERGED)** — Idle/wake state machine in run-loop + host acceptance
+- Integrated into `run()`: `idle_timeout: Option<Duration>` (None = disabled)
+- State machine: Active/Asleep states, `set_power(Off)` after idle timeout, `set_power(On) + mark_dirty + drop-first-input` on wake
+- First-input-wakes-only semantics: input events do not leak to App/NavIntent while asleep
+- Sync does NOT wake: sync events queued but do not trigger wake during idle
+- Wired through firmware + all emulator call sites
+- App/Navigator/NavIntent unchanged
+- Host 155 tests green, xtensa builds, headless idle→blank→wake e2e test verified
 
-**Workstreams:**
-- **dje.1** (WS1): Host `DisplayPower` seam and trait — IN PROGRESS
-- **dje.2** (WS2): Idle/wake state machine in run-loop + host acceptance tests — depends on dje.1
-- **dje.3** (WS3): Firmware ST7789 deep-power sleep (0x10/0x11 commands) — HARDWARE-GATED, depends on dje.1
+**HARDWARE-VALIDATED (2026-08-17)** — Real T-Embed CC1101 board
+- Flashed firmware to physical device and confirmed working on-device: display blanks after 120s idle, wakes and renders correctly on any encoder/button input
+- Backlight-off screensaver delivered on real hardware
+- Note: orchestrator-side `espflash` flash attempts failed with `connection_failed` repeatedly; flash succeeded when Andreas ran the identical command from his shell. Root cause UNVERIFIED (not a download-mode issue; sandbox theory unconfirmed since tool-side flashing has worked before). Left unexplained pending recurrence.
+
+**dje.3 (WS3)** — Firmware ST7789 panel sleep-in — OPTIONAL, NOT STARTED
+- ST7789 0x10/0x11 (Sleep In/Sleep Out) for deeper power beyond backlight-off
+- Hardware-gated, depends on dje.1 foundation
+- dje epic remains OPEN for WS3
 
 ### Board Hygiene (2026-08-17)
 
@@ -289,17 +310,17 @@ Next: W2-W7 (foundation implementation) proceed in parallel; W8 (spike) runs ind
 
 ### M1.5 Phase 2 (Device Transport: USB Serial, Real T-Embed)
 
-**Host-first (unblocked, ready now):**
-- **WS6a** (2ox.8): Resolve the web-companion crate-pollution snag and implement host duplex device-simulator harness proving WS4 + serial-sync end-to-end via tokio::io::duplex. Approach: split-receiver crate / stub / separate-process to keep bhk-core dependency out of web-companion workspace.
+**Host-side COMPLETE:** WS1, WS3a, WS4, and WS6a all merged. USB-serial vault-sync protocol proven end-to-end on the host.
 
 **Hardware-gated (pending physical T-Embed validation):**
-- **WS2** (2ox.2): Firmware USB-Serial-JTAG byte driver. Must be validated on real board before proceeding.
+- **WS2** (2ox.2): Firmware USB-Serial-JTAG byte driver (ROM CDC). Must confirm the load-bearing USB-Serial-JTAG assumption on the real board first before more firmware work builds on it.
 - **WS3b** (2ox.3): Firmware device-link message receiver + sync state machine + main.rs wiring. Depends on WS2.
 - **WS6b** (2ox.6): On-hardware acceptance testing.
 
 ### dje Screensaver Epic (Idle Timeout)
 
-Proceed with design-to-implementation sequence: dje.1 (host DisplayPower seam) -> dje.2 (idle/wake state machine + host acceptance) -> dje.3 (firmware deep-power sleep, hardware-gated).
+**WS1+WS2 delivered and hardware-validated.** Optional follow-up:
+- **WS3** (dje.3): Firmware ST7789 panel sleep-in (0x10/0x11) for deeper power beyond backlight-off. Hardware-gated, not started.
 
 ## Blockers
 None currently identified
