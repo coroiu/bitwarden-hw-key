@@ -24,7 +24,7 @@
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
-use bhk_core::platform::{DisplaySurface, FrameBuffer565};
+use bhk_core::platform::{DisplayPower, DisplaySurface, FrameBuffer565};
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::RgbColor;
 use embedded_graphics::Pixel;
@@ -37,9 +37,21 @@ struct CapturedFrame {
     pixels: Vec<Rgb565>,
 }
 
-#[derive(Default)]
 pub struct HeadlessSurface {
     last_frame: Option<CapturedFrame>,
+    /// Idle-screensaver display power state (epic `ai-bitwarden-hw-key-dje`).
+    /// Defaults to `true` (on) so existing callers that never touch
+    /// `set_power` see unchanged behavior. `flush` keeps recording the real
+    /// frame regardless of this flag -- only `encode_png`'s *output*
+    /// changes when powered off, mirroring how a real display keeps
+    /// receiving pixel data over SPI even with its backlight off.
+    powered_on: bool,
+}
+
+impl Default for HeadlessSurface {
+    fn default() -> Self {
+        Self { last_frame: None, powered_on: true }
+    }
 }
 
 impl HeadlessSurface {
@@ -49,7 +61,11 @@ impl HeadlessSurface {
     }
 
     /// Encodes the most recently flushed framebuffer as a PNG, returning
-    /// `None` if `flush` has never been called.
+    /// `None` if `flush` has never been called. If the surface is
+    /// currently powered off (see [`DisplaySurface::set_power`]), returns
+    /// an all-black image of the correct dimensions instead of the real
+    /// frame -- headless must observe the same blanking a real display
+    /// would show, not silently keep exposing the last real pixels.
     ///
     /// # Panics
     ///
@@ -61,12 +77,16 @@ impl HeadlessSurface {
         let frame = self.last_frame.as_ref()?;
         let mut image = image::RgbImage::new(frame.width, frame.height);
 
-        for (index, color) in frame.pixels.iter().enumerate() {
-            let index = index as u32;
-            let x = index % frame.width;
-            let y = index / frame.width;
-            image.put_pixel(x, y, image::Rgb([color.r() << 3, color.g() << 2, color.b() << 3]));
+        if self.powered_on {
+            for (index, color) in frame.pixels.iter().enumerate() {
+                let index = index as u32;
+                let x = index % frame.width;
+                let y = index / frame.width;
+                image.put_pixel(x, y, image::Rgb([color.r() << 3, color.g() << 2, color.b() << 3]));
+            }
         }
+        // else: `image::RgbImage::new` already zero-fills every pixel to
+        // black, so leaving the loop above unrun is the all-black image.
 
         let mut buffer = Vec::new();
         image
@@ -100,6 +120,11 @@ impl DisplaySurface for HeadlessSurface {
         let height = framebuffer.height();
         let pixels: Vec<Rgb565> = framebuffer.pixels().map(|Pixel(_, color)| color).collect();
         self.last_frame = Some(CapturedFrame { width, height, pixels });
+        Ok(())
+    }
+
+    fn set_power(&mut self, power: DisplayPower) -> Result<(), Self::Error> {
+        self.powered_on = power == DisplayPower::On;
         Ok(())
     }
 }
@@ -137,6 +162,10 @@ impl DisplaySurface for SharedHeadlessSurface {
 
     fn flush(&mut self, framebuffer: &FrameBuffer565) -> Result<(), Self::Error> {
         self.0.lock().unwrap().flush(framebuffer)
+    }
+
+    fn set_power(&mut self, power: DisplayPower) -> Result<(), Self::Error> {
+        self.0.lock().unwrap().set_power(power)
     }
 }
 
