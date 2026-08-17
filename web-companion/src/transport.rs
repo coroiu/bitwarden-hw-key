@@ -826,12 +826,15 @@ mod tests {
             let blob = reassembler
                 .finish()
                 .expect("reassembler should see a terminal (non-MORE) SyncChunk frame");
-            let decoded: SyncRequest =
+            let reassembled_request: SyncRequest =
                 device_link::from_cbor(&blob).expect("reassembled blob should decode as SyncRequest");
 
-            assert_eq!(decoded.credentials.len(), request.credentials.len());
-            assert_eq!(decoded.credentials[0].id, request.credentials[0].id);
-            assert_eq!(decoded.credentials[0].password, request.credentials[0].password);
+            assert_eq!(reassembled_request.credentials.len(), request.credentials.len());
+            assert_eq!(reassembled_request.credentials[0].id, request.credentials[0].id);
+            assert_eq!(
+                reassembled_request.credentials[0].password,
+                request.credentials[0].password
+            );
 
             let begin = begin.expect("SyncBegin frame should have been present");
             assert_eq!(begin.total_bytes as usize, blob.len());
