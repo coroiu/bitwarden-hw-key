@@ -165,7 +165,10 @@ fn injecting_a_navintent_over_http_moves_the_selection_and_is_observable_in_the_
     // --- Frame 1: render the initial state (no input yet) and observe it
     // via a real HTTP screenshot request. ---
     let mut iterations = 0;
-    run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), || {
+    // `idle_timeout: None` -- this test is about NavIntent delivery over
+    // HTTP (bead ai-bitwarden-hw-key-0w5/W7), not the idle-screensaver
+    // seam (bead ai-bitwarden-hw-key-dje.2).
+    run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, || {
         iterations += 1;
         iterations <= 1
     });
@@ -185,7 +188,7 @@ fn injecting_a_navintent_over_http_moves_the_selection_and_is_observable_in_the_
     // moves its selection, and the app re-renders -- no changes to
     // `bhk_core::run::run` itself were needed for any of this. ---
     let mut iterations = 0;
-    run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), || {
+    run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, || {
         iterations += 1;
         iterations <= 1
     });

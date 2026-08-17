@@ -155,7 +155,7 @@ fn run_headless(
         // Bounded run for automated/agent verification: N frames, then dump
         // and exit.
         let mut frame = 0u32;
-        run(&mut platform, app, sync_source, FRAME_BUDGET, || {
+        run(&mut platform, app, sync_source, FRAME_BUDGET, Some(bhk_core::DEFAULT_IDLE_TIMEOUT), || {
             frame += 1;
             frame <= args.frames
         });
@@ -163,7 +163,9 @@ fn run_headless(
         println!("Wrote headless screenshot to {path} ({WIDTH}x{HEIGHT}, {} frame(s))", args.frames);
     } else {
         println!("Headless mode running. Drive it over HTTP: POST /api/input (NavIntent JSON), GET /api/screenshot (PNG).");
-        run(&mut platform, app, sync_source, FRAME_BUDGET, || !shutdown_signal.load(Ordering::Relaxed));
+        run(&mut platform, app, sync_source, FRAME_BUDGET, Some(bhk_core::DEFAULT_IDLE_TIMEOUT), || {
+            !shutdown_signal.load(Ordering::Relaxed)
+        });
     }
 }
 
@@ -193,7 +195,7 @@ fn run_windowed(
     println!("Emulator started!");
 
     let window_for_should_continue = Rc::clone(&window);
-    run(&mut platform, app, sync_source, FRAME_BUDGET, || {
+    run(&mut platform, app, sync_source, FRAME_BUDGET, Some(bhk_core::DEFAULT_IDLE_TIMEOUT), || {
         window_for_should_continue.borrow().is_open() && !shutdown_signal.load(Ordering::Relaxed)
     });
 }
