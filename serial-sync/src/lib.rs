@@ -10,23 +10,39 @@
 //! [`SerialSyncReceiver`] into the firmware's RX thread and feeds it real
 //! bytes off the wire; that wiring is explicitly out of scope here.
 //!
+//! `WS6a` (`ai-bitwarden-hw-key-2ox.8`) split the pure state machine out of
+//! this crate into the sibling `serial-sync-core` crate, because this
+//! crate's `bhk-core` dependency (needed for [`SerialSyncSource`] below)
+//! transitively pulls in embedded-graphics/u8g2-fonts -- something
+//! `web-companion` (a web server, `WS6a`'s host-duplex harness) must never
+//! link. [`SerialSyncReceiver`], [`SyncReply`], and [`encode_reply`] now
+//! live in `serial-sync-core` and are re-exported here unchanged, so
+//! existing callers naming `serial_sync::SerialSyncReceiver` etc. keep
+//! compiling; `web-companion` depends on `serial-sync-core` directly
+//! instead, skipping this crate (and its `bhk-core` dependency) entirely.
+//! See `serial-sync-core/src/lib.rs` and `Cargo.toml` for the split's full
+//! rationale.
+//!
 //! # Architecture
 //!
-//! - [`SerialSyncReceiver`]: a pure, synchronous, byte-fed state machine.
-//!   No I/O, no async. It owns a `device_link::Decoder` +
-//!   `device_link::chunk::Reassembler` and the `Idle`/`Receiving` protocol
-//!   state, and never reads a clock itself -- every "now" it reasons about
-//!   (for timeout detection) is passed in by the caller to
-//!   [`SerialSyncReceiver::feed`], so timeout behavior is deterministic and
-//!   testable without any real wall-clock waiting.
-//! - [`SyncReply`] / [`encode_reply`]: the receiver's replies (`Ack`/
-//!   `Nack`/`Pong`) and the one shared helper for framing them via
-//!   `device_link::encode_frame`, so firmware (WS3) and any host-side test
-//!   harness (WS6/WS6a) can never drift on how a reply is put on the wire.
+//! - [`SerialSyncReceiver`] (from `serial-sync-core`): a pure,
+//!   synchronous, byte-fed state machine. No I/O, no async. It owns a
+//!   `device_link::Decoder` + `device_link::chunk::Reassembler` and the
+//!   `Idle`/`Receiving` protocol state, and never reads a clock itself --
+//!   every "now" it reasons about (for timeout detection) is passed in by
+//!   the caller to [`SerialSyncReceiver::feed`], so timeout behavior is
+//!   deterministic and testable without any real wall-clock waiting.
+//! - [`SyncReply`] / [`encode_reply`] (from `serial-sync-core`): the
+//!   receiver's replies (`Ack`/`Nack`/`Pong`) and the one shared helper for
+//!   framing them via `device_link::encode_frame`, so firmware (WS3) and
+//!   any host-side test harness (WS6/WS6a) can never drift on how a reply
+//!   is put on the wire.
 //! - [`SerialSyncSource`]: a `bhk_core::SyncSource` implementation, a
 //!   structural clone of `emulator::desktop::PushSyncSource`. Reads
 //!   whatever the receiver most recently swapped into the shared vault
 //!   handle and maps `push_protocol::Credential -> bhk_core::VaultItem`.
+//!   This is the one piece that stays in THIS crate rather than
+//!   `serial-sync-core`, precisely because it needs `bhk-core`.
 //!
 //! A [`SerialSyncReceiver`] and the [`SerialSyncSource`] built from
 //! [`SerialSyncReceiver::vault_ref`] share one `Arc<Mutex<Vec<Credential>>>`
@@ -47,8 +63,7 @@
 //! vault -- so a bad or interrupted sync can never clobber the last good
 //! one.
 
-mod receiver;
 mod source;
 
-pub use receiver::{encode_reply, SerialSyncReceiver, SyncReply, DEFAULT_MAX_SYNC_BLOB_LEN, DEFAULT_SYNC_TIMEOUT};
+pub use serial_sync_core::{encode_reply, SerialSyncReceiver, SyncReply, DEFAULT_MAX_SYNC_BLOB_LEN, DEFAULT_SYNC_TIMEOUT};
 pub use source::SerialSyncSource;

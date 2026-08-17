@@ -1,0 +1,59 @@
+[package]
+name = "serial-sync-core"
+version = "0.1.0"
+authors = ["Andreas Coroiu <andreas.coroiu@gmail.com>"]
+edition = "2021"
+rust-version = "1.77"
+
+# The bhk-core-FREE half of the (former) `serial-sync` crate, split out for
+# WS6a (ai-bitwarden-hw-key-2ox.8) per the orchestrator's 2026-08-17
+# resolution of a dependency-pollution snag: `serial-sync` (WS3a,
+# ai-bitwarden-hw-key-2ox.7) depended on `bhk-core` (for `SerialSyncSource`,
+# the `bhk_core::SyncSource` impl), which transitively pulls in
+# embedded-graphics/embedded-graphics-framebuf/u8g2-fonts. WS6a's harness
+# lives in `web-companion` (a web server), which must never link that render
+# stack -- the exact boundary `device-link`'s and `push-protocol`'s own
+# Cargo.toml comments already establish and enforce for this codebase.
+#
+# `SerialSyncReceiver`, `encode_reply`, `SyncReply`, and the size-cap/timeout
+# consts never actually needed `bhk-core` in the first place: the receiver
+# is a pure `device_link`-framed, `push_protocol`-typed state machine with
+# no knowledge of `bhk_core::VaultItem`/`SyncSource` at all (verified by
+# inspection before this split: `receiver.rs` only ever imported
+# `device_link`/`push_protocol` items). Moving it here -- instead of forcing
+# `serial-sync` itself dependency-light -- means `SerialSyncSource` (which
+# DOES need `bhk-core`, to implement `bhk_core::SyncSource`) can stay put in
+# `serial-sync`, which now depends on this crate + `bhk-core`.
+#
+# `web-companion` (and, per this crate's own root doc comment, any future
+# WS6/agent-verify-seam or WS3b firmware consumer that only needs the pure
+# receiver) depends on `serial-sync-core` ONLY -- never on `serial-sync`
+# directly, since that would drag `bhk-core` back in through the front
+# door.
+#
+# Path deps, same dependency-lightness principle `device-link`/
+# `push-protocol` already establish for this exact reason:
+# - device-link: frame/message codec + chunk reassembly (WS1, merged) --
+#   this crate owns a `device_link::Decoder` + `device_link::chunk::
+#   Reassembler` and speaks `device_link::MessageType`/CBOR payloads.
+# - push-protocol: `Credential`/`SyncRequest`/`SyncResponse`, reused
+#   verbatim (already re-exported by `device-link`, named directly here
+#   too since this crate constructs/matches on them by name).
+#
+# Deliberately NO path dep on bhk-core. See `serial-sync/Cargo.toml` for
+# where `bhk-core` (and `SerialSyncSource`) now lives instead.
+#
+# See: .planning/decisions (M1.5 Phase 2 device-link framing, per Ada's
+# design) and .planning/decisions/2026-08-11-sync-direction-companion-push.md.
+
+[dependencies]
+device-link = { path = "../device-link" }
+push-protocol = { path = "../push-protocol" }
+
+[dev-dependencies]
+# Only for unit tests, which construct `push_protocol::Credential` fixtures
+# directly and need to name `Uuid` themselves (it's a field type on
+# `Credential`, not re-exported by `push-protocol`). Version pinned to match
+# `push-protocol`'s/`device-link`'s own dependency so Cargo resolves a
+# single copy.
+uuid = { version = "1.8.0", features = ["v4"] }
