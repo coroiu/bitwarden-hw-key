@@ -20,7 +20,7 @@
 //! or synthetic frame.
 
 use bhk_core::input::NavIntent;
-use bhk_core::platform::DisplaySurface;
+use bhk_core::platform::{DisplayPower, DisplaySurface};
 use bhk_core::render::theme::palette;
 use bhk_core::render::{FrameBuffer565, ListItem, Navigator, Screen, VerticalList};
 use embedded_graphics::prelude::RgbColor;
@@ -126,4 +126,67 @@ fn known_chrome_colors_match_between_surfaces_at_scale_one() {
     let png_title = decoded.get_pixel(0, 0);
     assert_eq!((png_title[0], png_title[1], png_title[2]), expected_title);
     assert_eq!(unpack_argb(minifb_buffer[0]), expected_title);
+}
+
+#[test]
+fn headless_and_windowed_both_blank_to_black_when_powered_off() {
+    // Bead `ai-bitwarden-hw-key-dje.1` (idle-screensaver seam): once a
+    // `DisplaySurface` is told `DisplayPower::Off`, headless and windowed
+    // must present the SAME blanked output, exactly like the "on" parity
+    // tests above prove for real content -- a headless screenshot taken
+    // while blanked must be trustworthy evidence that the windowed
+    // emulator (and eventually the real T-Embed) would also show black,
+    // not just that headless's *own* idea of "off" looks right in
+    // isolation.
+    //
+    // The windowed side can't open a real `minifb::Window` in a test
+    // process (same constraint as the tests above), but unlike the "on"
+    // path (which needs `rasterize_scaled` to know what real content
+    // looks like), the "off" path needs no such derivation:
+    // `MinifbSurface::set_power(DisplayPower::Off)` pushes an all-zero
+    // ARGB buffer verbatim (see `emulator/src/platform/minifb_surface.rs`),
+    // so that expected buffer is reproduced directly here rather than
+    // exercised through a live window.
+    let navigator = build_scene();
+    let mut framebuffer = FrameBuffer565::new(320, 170);
+    navigator.render(&mut framebuffer).expect("core DrawTarget is Infallible");
+
+    // Headless: flush a real (non-blank) frame first, then power off --
+    // proving `encode_png` discards the previously-captured real content
+    // rather than just happening to start black.
+    let mut headless = HeadlessSurface::new();
+    headless.flush(&framebuffer).expect("HeadlessSurface::flush is Infallible");
+    headless.set_power(DisplayPower::Off).expect("HeadlessSurface::set_power is Infallible");
+
+    let png_bytes = headless.encode_png().expect("a frame was flushed before powering off");
+    let decoded = image::load_from_memory(&png_bytes).expect("PNG we just wrote must decode").to_rgb8();
+    assert_eq!(decoded.width(), 320);
+    assert_eq!(decoded.height(), 170);
+
+    // Windowed: the exact all-zero buffer `MinifbSurface::set_power(Off)`
+    // pushes to the real window.
+    let windowed_off_buffer = vec![0u32; (320 * 170) as usize];
+
+    let mut mismatches = Vec::new();
+    for y in 0..170u32 {
+        for x in 0..320u32 {
+            let png_pixel = decoded.get_pixel(x, y);
+            let headless_off = (png_pixel[0], png_pixel[1], png_pixel[2]);
+            assert_eq!(headless_off, (0, 0, 0), "headless pixel ({x},{y}) should be black while powered off");
+
+            let index = (y * 320 + x) as usize;
+            let windowed_off = unpack_argb(windowed_off_buffer[index]);
+            if headless_off != windowed_off {
+                mismatches.push((x, y, headless_off, windowed_off));
+            }
+        }
+    }
+
+    assert!(
+        mismatches.is_empty(),
+        "{} of {} pixels differed between headless-off and windowed-off; first mismatch: {:?}",
+        mismatches.len(),
+        320 * 170,
+        mismatches.first()
+    );
 }

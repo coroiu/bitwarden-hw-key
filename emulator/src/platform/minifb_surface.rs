@@ -36,7 +36,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use bhk_core::platform::{DisplaySurface, FrameBuffer565};
+use bhk_core::platform::{DisplayPower, DisplaySurface, FrameBuffer565};
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::RgbColor;
 use embedded_graphics::Pixel;
@@ -80,6 +80,18 @@ pub struct MinifbSurface {
     height: u32,
     scale: u32,
     argb_buffer: Vec<u32>,
+    /// Idle-screensaver display power state (epic `ai-bitwarden-hw-key-dje`).
+    /// Defaults to `true` (on). Unlike `HeadlessSurface` (which
+    /// reconstructs the blanked output on demand in `encode_png`), going
+    /// `Off` here actively pushes one zeroed buffer to the live
+    /// `minifb::Window` (see `set_power`) since there's no "encode on
+    /// demand" step to intercept -- the window paints immediately. This
+    /// flag itself is only bookkeeping (tests/introspection); it does not
+    /// gate `flush`, which the future run loop
+    /// (`ai-bitwarden-hw-key-dje.2`) is expected to simply stop calling
+    /// while off, restoring the picture via `set_power(On)` plus one
+    /// forced render on wake (`App::mark_dirty`).
+    powered_on: bool,
 }
 
 impl MinifbSurface {
@@ -90,7 +102,15 @@ impl MinifbSurface {
     pub fn new(window: Rc<RefCell<Window>>, width: u32, height: u32, scale: u32) -> Self {
         assert!(scale >= 1, "scale must be at least 1");
         let buffer_len = (width * scale * height * scale) as usize;
-        Self { window, width, height, scale, argb_buffer: vec![0; buffer_len] }
+        Self { window, width, height, scale, argb_buffer: vec![0; buffer_len], powered_on: true }
+    }
+
+    /// Whether the last `set_power` call left this surface on. Exposed for
+    /// tests/introspection (the run loop, `ai-bitwarden-hw-key-dje.2`, is
+    /// expected to track its own idle state rather than poll this).
+    #[must_use]
+    pub fn is_powered_on(&self) -> bool {
+        self.powered_on
     }
 }
 
@@ -106,6 +126,32 @@ impl DisplaySurface for MinifbSurface {
         let window_width = (self.width * self.scale) as usize;
         let window_height = (self.height * self.scale) as usize;
         self.window.borrow_mut().update_with_buffer(&self.argb_buffer, window_width, window_height)
+    }
+
+    /// `Off` pushes a single zeroed (all-black) buffer to the window so it
+    /// visibly goes black and stays black (nothing else touches the
+    /// window again until the next `flush`/`set_power` call) -- matching
+    /// `HeadlessSurface::encode_png`'s all-black-when-off behavior for
+    /// parity. `On` only clears the flag: it deliberately does NOT
+    /// re-push `self.argb_buffer` (which still holds the last real
+    /// frame's pixels, since `flush` was never told to touch it while
+    /// off) -- restoring the actual picture is the run loop's job
+    /// (`ai-bitwarden-hw-key-dje.2`), via a forced `App::mark_dirty` +
+    /// `flush` on wake, not this seam.
+    fn set_power(&mut self, power: DisplayPower) -> Result<(), Self::Error> {
+        match power {
+            DisplayPower::Off => {
+                let window_width = (self.width * self.scale) as usize;
+                let window_height = (self.height * self.scale) as usize;
+                let blank = vec![0u32; self.argb_buffer.len()];
+                self.window.borrow_mut().update_with_buffer(&blank, window_width, window_height)?;
+                self.powered_on = false;
+            }
+            DisplayPower::On => {
+                self.powered_on = true;
+            }
+        }
+        Ok(())
     }
 }
 

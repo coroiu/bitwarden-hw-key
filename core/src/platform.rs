@@ -18,6 +18,17 @@ use std::time::Instant;
 
 pub use crate::render::FrameBuffer565;
 
+/// Requested display power state, for the idle-screensaver seam (epic
+/// `ai-bitwarden-hw-key-dje`). `Off` means "blank the display to save
+/// power / avoid burn-in while idle"; `On` means "restore normal output".
+/// This bead only wires the seam and its implementations — no run-loop
+/// caller exists yet (that's `ai-bitwarden-hw-key-dje.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayPower {
+    On,
+    Off,
+}
+
 /// Transfers the shared framebuffer to a physical or virtual display.
 /// Implementations: headless (PNG capture), windowed (minifb), real-target
 /// (ST7789 over SPI).
@@ -29,6 +40,20 @@ pub trait DisplaySurface {
     /// Returns `Self::Error` if the framebuffer could not be transferred to
     /// the underlying display (e.g. an SPI write failure on real hardware).
     fn flush(&mut self, framebuffer: &FrameBuffer565) -> Result<(), Self::Error>;
+
+    /// Requests a display power transition (blank on idle / restore on
+    /// wake). Same error-absorption contract as [`DisplaySurface::flush`]:
+    /// a device-specific failure (e.g. an SPI write error toggling a
+    /// backlight-control pin) surfaces as `Self::Error` here; the future
+    /// run-loop caller (`ai-bitwarden-hw-key-dje.2`) is responsible for
+    /// absorbing it rather than propagating it into the platform-free
+    /// core, mirroring how `run` already handles `flush` failures.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Self::Error` if the power transition could not be applied
+    /// to the underlying display.
+    fn set_power(&mut self, power: DisplayPower) -> Result<(), Self::Error>;
 }
 
 /// Polls for input, already resolved to the semantic `NavIntent` level

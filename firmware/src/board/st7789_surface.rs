@@ -94,7 +94,7 @@
 //! up on real hardware but not in `cargo build`** — hardware-verify
 //! with a human watching the actual panel, not just that this compiles
 //! and boots.
-use bhk_core::platform::{DisplaySurface, FrameBuffer565};
+use bhk_core::platform::{DisplayPower, DisplaySurface, FrameBuffer565};
 use embedded_hal::digital::OutputPin;
 use embedded_hal::spi::SpiDevice;
 use esp_idf_hal::delay::Delay;
@@ -339,6 +339,8 @@ pub enum St7789SurfaceError {
     /// `core/src/render/framebuffer.rs`), so this is a real possibility,
     /// not just defensive paranoia, if a caller wires up the wrong size.
     FramebufferSizeMismatch { expected: (u32, u32), actual: (u32, u32) },
+    /// Toggling the backlight GPIO (`set_power`) failed.
+    Backlight(EspError),
 }
 
 /// `DisplaySurface` for the T-Embed's ST7789, driven over SPI2.
@@ -551,6 +553,21 @@ impl DisplaySurface for St7789Surface {
         // `Spi`'s inherent `write()` would silently return the wrong
         // error type.
         SpiDevice::write(&mut self.spi, &self.frame_bytes).map_err(InterfaceError::Spi).map_err(St7789SurfaceError::Spi)
+    }
+
+    /// **Backlight-only** this bead (`ai-bitwarden-hw-key-dje.1`): `Off`
+    /// drives the backlight GPIO (GPIO21, active-high per
+    /// `board_config.rs`) low, `On` drives it high. The ST7789 controller
+    /// itself is never told to sleep here — putting the panel into (and
+    /// waking it from) `DCS` sleep mode is a separate workstream
+    /// (`ai-bitwarden-hw-key-dje.3`); this bead only wires the seam and
+    /// the cheapest possible "blank the display" behavior.
+    fn set_power(&mut self, power: DisplayPower) -> Result<(), Self::Error> {
+        match power {
+            DisplayPower::Off => self.backlight.set_low(),
+            DisplayPower::On => self.backlight.set_high(),
+        }
+        .map_err(St7789SurfaceError::Backlight)
     }
 }
 

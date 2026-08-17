@@ -250,6 +250,9 @@ mod tests {
             *self.flush_count.borrow_mut() += 1;
             Ok(())
         }
+        fn set_power(&mut self, _power: crate::platform::DisplayPower) -> Result<(), Self::Error> {
+            Ok(())
+        }
     }
 
     /// Error type for [`FailingStubDisplay`]. `Debug`-only (no
@@ -267,6 +270,12 @@ mod tests {
     impl DisplaySurface for FailingStubDisplay {
         type Error = StubFlushError;
         fn flush(&mut self, _framebuffer: &FrameBuffer565) -> Result<(), Self::Error> {
+            Err(StubFlushError)
+        }
+        // Mirrors `flush`'s always-fails behavior, per the bead's
+        // instruction to keep this stub's `set_power` consistent with
+        // its `flush` failure mode.
+        fn set_power(&mut self, _power: crate::platform::DisplayPower) -> Result<(), Self::Error> {
             Err(StubFlushError)
         }
     }

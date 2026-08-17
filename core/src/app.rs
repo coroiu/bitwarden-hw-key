@@ -158,6 +158,16 @@ impl App {
         self.dirty
     }
 
+    /// Forces the next [`App::render`] to redraw, without any actual
+    /// screen-state change. Platform-free: this is plumbing for the
+    /// idle-screensaver run loop (`ai-bitwarden-hw-key-dje.2`) to force a
+    /// repaint on wake (the framebuffer's *content* never changed while
+    /// the display was off, but the display itself needs a fresh flush
+    /// once it's powered back on).
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
     /// Renders the current screen into the app's framebuffer and clears
     /// the dirty flag, returning the freshly rendered framebuffer for the
     /// caller to hand to a `DisplaySurface::flush`.
@@ -220,6 +230,16 @@ mod tests {
         assert!(app.dirty());
         app.render();
         assert!(!app.dirty());
+    }
+
+    #[test]
+    fn mark_dirty_sets_the_flag_even_with_no_screen_state_change() {
+        let mut app = App::new(320, 170, vec![item("GitHub")]);
+        app.render();
+        assert!(!app.dirty());
+
+        app.mark_dirty();
+        assert!(app.dirty(), "mark_dirty should force the flag on");
     }
 
     #[test]
