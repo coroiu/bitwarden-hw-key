@@ -41,7 +41,7 @@ use device_link::{
 };
 use push_protocol::{SyncRequest, SyncResponse};
 use serde::Serialize;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex;
 use tokio_serial::{SerialPortBuilderExt, SerialPortInfo, SerialPortType, SerialStream};
 
@@ -310,16 +310,16 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const PUSH_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// CRC32 (CRC-32/ISO-HDLC) of the whole CBOR `SyncRequest` blob, for
-/// `device_link::SyncEnd::crc32_of_whole_blob`. `device_link::frame`'s own
-/// per-frame CRC32 helper is `pub(crate)` to that crate (an internal framing
-/// detail, not meant for callers building payload CONTENTS), so this
-/// computes the whole-blob CRC itself, using the identical algorithm
-/// (CRC-32/ISO-HDLC) `device_link` uses internally -- the two can never
-/// disagree about which CRC32 variant is in play.
+/// `device_link::SyncEnd::crc32_of_whole_blob`. Was a hand-rolled
+/// `crc::Crc::<u32>::new(&CRC_32_ISO_HDLC)` call (this crate's own `crc` dep,
+/// separate from `device_link`'s internal per-frame CRC32, which is
+/// `pub(crate)` to that crate). Now delegates to `device_link::crc32`
+/// (ai-bitwarden-hw-key-2ox.7 / `WS3a`), which exposes exactly the same
+/// whole-blob CRC32 at the crate root so this and the `serial-sync`
+/// receiver's `SyncEnd` verification can never silently disagree about
+/// which CRC32 variant is in play.
 fn crc32_of(blob: &[u8]) -> u32 {
-    use crc::{Crc, CRC_32_ISO_HDLC};
-    const CRC: Crc<u32> = Crc::<u32>::new(&CRC_32_ISO_HDLC);
-    CRC.checksum(blob)
+    device_link::crc32(blob)
 }
 
 /// Pure filter: narrows a raw serial-port enumeration (as returned by
@@ -490,18 +490,54 @@ where
     }
 }
 
-/// `DeviceTransport` that talks to a physical T-Embed over USB-Serial/JTAG,
-/// framing every message with `device_link`. Holds the open `SerialStream`
-/// behind a `tokio::sync::Mutex` because `DeviceTransport::push` takes
-/// `&self` (shared, not exclusive) yet reading/writing a serial port needs
-/// `&mut` access -- the same shape `HttpEmulatorTransport` sidesteps by
-/// holding a cheaply-cloneable `reqwest::Client` instead.
-pub struct UsbSerialTransport {
-    port: Mutex<SerialStream>,
+/// `DeviceTransport` that talks to a T-Embed over USB-Serial/JTAG, framing
+/// every message with `device_link`. Holds the open stream behind a
+/// `tokio::sync::Mutex` because `DeviceTransport::push` takes `&self`
+/// (shared, not exclusive) yet reading/writing a serial port needs `&mut`
+/// access -- the same shape `HttpEmulatorTransport` sidesteps by holding a
+/// cheaply-cloneable `reqwest::Client` instead.
+///
+/// Generic over the stream type `S` (defaulting to the real
+/// `tokio_serial::SerialStream` so every pre-existing signature naming
+/// `UsbSerialTransport` unqualified -- `Box<dyn DeviceTransport>` from
+/// `handshake`/`connect`, doc comments, etc. -- keeps compiling unchanged).
+/// `ai-bitwarden-hw-key-2ox.7` (`WS3a`) added this generic parameter plus
+/// [`UsbSerialTransport::from_stream`] purely as a seam: `WS6a`'s host duplex
+/// device-simulator harness needs to construct a transport over an
+/// in-memory `tokio::io::duplex` half (paired with a `serial_sync`
+/// receiver on the other end) without going through real OS serial-port
+/// enumeration. The `connect`/`push` behavior against a real port is
+/// unchanged.
+pub struct UsbSerialTransport<S = SerialStream> {
+    port: Mutex<S>,
     descriptor: DeviceDescriptor,
 }
 
-impl UsbSerialTransport {
+impl<S> UsbSerialTransport<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    /// Constructs a transport directly over an already-open stream,
+    /// bypassing the VID/PID port enumeration (`UsbSerialTransportProvider::
+    /// connect`) *and* the `Ping`/`Pong` handshake (`Self::handshake`) --
+    /// this is a raw construction seam, not a policy decision that a real
+    /// connection is alive. Callers that want the handshake proof can still
+    /// run their own `Ping`/`Pong` exchange over `stream` before or after
+    /// calling this, if a given test needs it.
+    ///
+    /// Added for `ai-bitwarden-hw-key-2ox.7` (`WS3a`) as the prerequisite for
+    /// `WS6a`'s host duplex device-simulator harness: it pairs a
+    /// `tokio::io::duplex` with a `serial_sync::SerialSyncReceiver` on the
+    /// other end to exercise a full push round trip with no real hardware
+    /// and no real port.
+    #[must_use]
+    pub fn from_stream(stream: S, descriptor: DeviceDescriptor) -> Self {
+        Self {
+            port: Mutex::new(stream),
+            descriptor,
+        }
+    }
+
     /// Sends a `Ping` over `port` and waits for a `Pong` (bounded by
     /// `HANDSHAKE_TIMEOUT`), mapping the device's own
     /// `device_link::DeviceDescriptor` into the browser-facing
@@ -514,10 +550,7 @@ impl UsbSerialTransport {
     /// written, or no `Pong` arrives before the handshake times out /the
     /// port disconnects. Returns `TransportError::Protocol` if a `Pong`
     /// arrives but its payload isn't a valid `device_link::DeviceDescriptor`.
-    async fn handshake(
-        mut port: SerialStream,
-        id: String,
-    ) -> Result<Box<dyn DeviceTransport>, TransportError> {
+    async fn handshake(mut port: S, id: String) -> Result<Box<dyn DeviceTransport>, TransportError> {
         let ping = encode_frame(MessageType::Ping, 0, &[])
             .map_err(|err| TransportError::Protocol(format!("failed to encode Ping: {err}")))?;
         port.write_all(&ping)
@@ -550,7 +583,10 @@ impl UsbSerialTransport {
 }
 
 #[async_trait::async_trait]
-impl DeviceTransport for UsbSerialTransport {
+impl<S> DeviceTransport for UsbSerialTransport<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     async fn push(&self, request: &SyncRequest) -> Result<SyncResponse, TransportError> {
         let wire = encode_push_frames(request, SYNC_CHUNK_LEN)?;
 
@@ -970,6 +1006,40 @@ mod tests {
             let result = provider.connect("definitely-not-a-real-serial-port").await;
 
             assert!(matches!(result, Err(TransportError::UnknownDevice(_))));
+        }
+
+        /// Proves the `from_stream` seam (WS3a): a transport can be built
+        /// directly over an in-memory duplex half and used exactly like a
+        /// real-port transport, with no VID/PID enumeration and no
+        /// `Ping`/`Pong` handshake. This is exactly the shape `WS6a`'s host
+        /// duplex device-simulator harness needs -- the other duplex half
+        /// stands in for a real T-Embed. The canned `SyncAck` here proves
+        /// only that `from_stream` wires the transport up correctly, not
+        /// any receiver-side logic (that's `serial-sync`'s job, tested
+        /// there).
+        #[tokio::test]
+        async fn from_stream_transport_pushes_over_an_in_memory_duplex_without_real_hardware() {
+            let (client, mut server) = tokio::io::duplex(8192);
+            let descriptor = DeviceDescriptor {
+                id: "sim".to_string(),
+                name: "Simulated T-Embed".to_string(),
+                kind: DeviceKind::UsbSerial,
+            };
+            let transport = UsbSerialTransport::from_stream(client, descriptor.clone());
+
+            let ack = SyncResponse { status: "ok".to_string(), synced: 1, total_bytes: 42 };
+            let ack_payload = device_link::to_cbor(&ack).unwrap();
+            let ack_frame = encode_frame(MessageType::SyncAck, 0, &ack_payload).unwrap();
+            server.write_all(&ack_frame).await.unwrap();
+
+            let response = transport
+                .push(&sample_sync_request())
+                .await
+                .expect("push should succeed against the canned SyncAck");
+            assert_eq!(response.status, "ok");
+            assert_eq!(response.synced, 1);
+
+            assert_eq!(transport.descriptor().id, descriptor.id);
         }
 
         #[test]

@@ -10,9 +10,9 @@
 // the wire-format fields is never a real truncation risk here.
 #![allow(clippy::cast_possible_truncation)]
 
-use crc::{Crc, CRC_32_ISO_HDLC};
 use device_link::{
     chunk::{encode_chunks, Reassembler},
+    crc32,
     decoder::Decoder,
     frame::encode_frame,
     message::{from_cbor, to_cbor, SyncBegin, SyncEnd},
@@ -20,9 +20,12 @@ use device_link::{
 };
 use uuid::Uuid;
 
+// Was a locally hand-rolled `crc::Crc::<u32>::new(&CRC_32_ISO_HDLC)` helper;
+// now delegates to `device_link::crc32` (ai-bitwarden-hw-key-2ox.7 / WS3a) so
+// this test can never silently drift from what the crate it's testing
+// actually computes.
 fn whole_blob_crc32(blob: &[u8]) -> u32 {
-    const CRC: Crc<u32> = Crc::<u32>::new(&CRC_32_ISO_HDLC);
-    CRC.checksum(blob)
+    crc32(blob)
 }
 
 #[test]

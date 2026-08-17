@@ -46,13 +46,12 @@ tokio-serial = "5.4"
 # to log a `SyncRequest`/credential/password (see module security posture).
 tracing = "0.1"
 
-# CRC32 (CRC-32/ISO-HDLC) of the whole CBOR `SyncRequest` blob, for
-# `device_link::SyncEnd::crc32_of_whole_blob`
-# (`crate::transport::UsbSerialTransport::push`). `device_link::frame`'s own
-# per-frame CRC32 helper is `pub(crate)` (framing-internal, not meant for
-# callers), so this crate computes the whole-blob CRC itself using the same
-# algorithm/version device-link uses internally, so the two never disagree.
-crc = "3.4"
+# NOTE (ai-bitwarden-hw-key-2ox.7 / WS3a): a direct `crc = "3.4"` dependency
+# used to live here for `crate::transport::crc32_of`'s whole-blob CRC32.
+# That function now delegates to `device_link::crc32` (device-link already
+# depends on `crc` for its own internal per-frame CRC32), so this crate no
+# longer needs its own copy of the `crc` crate -- see `transport.rs`'s
+# `crc32_of` doc comment.
 
 tokio = { version = "1", features = [
     "rt-multi-thread",
