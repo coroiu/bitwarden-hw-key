@@ -3189,6 +3189,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "serial-sync-core"
+version = "0.1.0"
+dependencies = [
+ "device-link",
+ "push-protocol",
+]
+
+[[package]]
 name = "serialport"
 version = "4.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3996,6 +4004,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "serial-sync-core",
  "tokio",
  "tokio-serial",
  "tower 0.4.13",
