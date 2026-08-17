@@ -24,7 +24,48 @@ members = ["."]
 # ai-bitwarden-hw-key-eml.1 report for the pollution check.
 push-protocol = { path = "../push-protocol" }
 
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs"] }
+# Cross-workspace path dep into the sibling host<->T-Embed framing crate
+# (root workspace member, WS1 of ai-bitwarden-hw-key-2ox, merged). Same
+# pollution-check rationale as push-protocol above: device-link's own
+# Cargo.toml documents that its dependency set (serde/ciborium/crc +
+# push-protocol) is deliberately small so it builds unmodified on this
+# nested host workspace too. Used by `crate::transport::UsbSerialTransport`
+# (WS4) to encode/decode the USB-serial wire protocol.
+device-link = { path = "../device-link" }
+
+# WS4 (ai-bitwarden-hw-key-2ox.4): opens a real OS serial port and exposes it
+# as a tokio `AsyncRead`/`AsyncWrite` (`SerialStream`) for
+# `crate::transport::UsbSerialTransport`. Also re-exports `serialport`'s
+# `available_ports`/`SerialPortInfo`/`SerialPortType`/`UsbPortInfo`, used by
+# `crate::transport::usb_serial_targets` to filter by USB VID/PID.
+tokio-serial = "5.4"
+
+# Structured logging sink for frames the device sends unsolicited during a
+# handshake/push (`MessageType::Log`) -- see
+# `crate::transport::UsbSerialTransport`'s read loop. Deliberately NOT used
+# to log a `SyncRequest`/credential/password (see module security posture).
+tracing = "0.1"
+
+# CRC32 (CRC-32/ISO-HDLC) of the whole CBOR `SyncRequest` blob, for
+# `device_link::SyncEnd::crc32_of_whole_blob`
+# (`crate::transport::UsbSerialTransport::push`). `device_link::frame`'s own
+# per-frame CRC32 helper is `pub(crate)` (framing-internal, not meant for
+# callers), so this crate computes the whole-blob CRC itself using the same
+# algorithm/version device-link uses internally, so the two never disagree.
+crc = "3.4"
+
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "fs",
+    # `AsyncReadExt`/`AsyncWriteExt` on `tokio_serial::SerialStream`
+    # (`crate::transport::UsbSerialTransport`'s read/write loop, WS4).
+    "io-util",
+    # `tokio::time::timeout` for the Ping/Pong handshake and sync-reply
+    # read deadlines (`crate::transport::UsbSerialTransport`, WS4).
+    "time",
+] }
 # "serde" so `Uuid` (used directly in the `/api/vault/list` metadata DTO,
 # ai-bitwarden-hw-key-eml.4) can derive through `Serialize`. Already enabled
 # transitively via push-protocol's `uuid` feature set (same resolved crate

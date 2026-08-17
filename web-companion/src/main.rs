@@ -30,7 +30,11 @@ use web_companion::{build_app, emulator_url};
 async fn main() {
     let state = AppState {
         session: Arc::new(Mutex::new(Session::LoggedOut)),
-        transports: TransportRegistry::with_emulator(emulator_url()),
+        // WS4 (ai-bitwarden-hw-key-2ox.4): also registers
+        // `UsbSerialTransportProvider` so `GET /api/devices` surfaces a
+        // physical T-Embed's USB-Serial/JTAG port alongside the desktop
+        // emulator, without dropping the emulator path.
+        transports: TransportRegistry::with_emulator_and_usb_serial(emulator_url()),
         api_token: generate_api_token(),
         vault_credentials: VaultCredentialStore::default(),
     };
