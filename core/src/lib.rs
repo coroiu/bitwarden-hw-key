@@ -45,6 +45,10 @@
 //! - [`run::run`]: the unified, `Platform`-generic main loop (W7, this
 //!   bead) that drives an `App` — the one loop shared by all three run
 //!   modes (headless, windowed, real-target).
+//! - [`power::DEFAULT_IDLE_TIMEOUT`] (epic `ai-bitwarden-hw-key-dje`,
+//!   workstream 1): the idle-screensaver timeout constant. Defined here
+//!   only — no idle-tracking or `DisplaySurface::set_power` wiring in
+//!   `run` yet (that's workstream 2).
 //!
 //! The old GUI rendering engines (`gui`/`simple_gui`) that used to live,
 //! duplicated, in `firmware` and `emulator` are retired as of this bead —
@@ -58,6 +62,7 @@ pub mod credential_detail_view;
 pub mod credential_list_view;
 pub mod input;
 pub mod platform;
+pub mod power;
 pub mod render;
 pub mod run;
 pub mod sync_source;
@@ -68,6 +73,7 @@ pub use app::App;
 pub use credential_detail_view::CredentialDetailView;
 pub use credential_list_view::CredentialListView;
 pub use input::NavIntent;
+pub use power::DEFAULT_IDLE_TIMEOUT;
 pub use run::run;
 pub use sync_source::SyncSource;
 pub use vault_item::VaultItem;
