@@ -1,0 +1,61 @@
+[package]
+name = "serial-sync"
+version = "0.1.0"
+authors = ["Andreas Coroiu <andreas.coroiu@gmail.com>"]
+edition = "2021"
+rust-version = "1.77"
+
+# Transport-agnostic serial-sync layer for the host<->T-Embed USB-Serial/JTAG
+# link (M1.5 Phase 2, ai-bitwarden-hw-key-2ox). This is WS3a
+# (ai-bitwarden-hw-key-2ox.7), the architect-approved (Ada, 2026-08-17)
+# re-slice of WS3: the pure `SerialSyncReceiver` state machine +
+# `SerialSyncSource` NOW, fully host-unit-testable and with ZERO dependency
+# on WS2 (the firmware USB-Serial/JTAG byte driver). WS3
+# (ai-bitwarden-hw-key-2ox.3) wires this crate into the firmware's RX
+# thread + `main.rs` once WS2 lands; that wiring is NOT this crate's job.
+#
+# Dependency-light and deliberately dual-target-clean by construction: only
+# path deps into other portable crates already proven to build on both the
+# xtensa firmware target and (for `device-link`/`push-protocol`)
+# web-companion's nested host workspace. No I/O, no async, no transport
+# (USB, serial, TCP) of its own -- `SerialSyncReceiver::feed` is pure,
+# synchronous, and byte-fed; callers own the actual byte stream. No
+# `std::time::Instant::now()` call anywhere in this crate: every "now" the
+# receiver reasons about is passed in by the caller (see
+# `receiver::SerialSyncReceiver::feed`), so timeout behavior is deterministic
+# and host-testable without real wall-clock waits.
+#
+# Path deps:
+# - device-link: frame/message codec + chunk reassembly (WS1, merged) --
+#   this crate owns a `device_link::Decoder` + `device_link::chunk::
+#   Reassembler` and speaks `device_link::MessageType`/CBOR payloads.
+# - push-protocol: `Credential`/`SyncRequest`/`SyncResponse`, reused
+#   verbatim (re-exported by `device-link` already, but named directly here
+#   since this crate builds `push_protocol::Credential -> bhk_core::
+#   VaultItem` view-model conversions of its own, mirroring
+#   `emulator::credentials`).
+# - bhk-core: `SyncSource`/`VaultItem`, for `SerialSyncSource`. Note this is
+#   a DELIBERATE divergence from `device-link`'s own Cargo.toml, which
+#   explains at length why *that* crate avoids a `bhk-core` dependency
+#   (embedded-graphics/u8g2-fonts bloat, no business being linked into a
+#   web server). `serial-sync` has no such constraint: it is firmware- and
+#   emulator-side only (never linked into web-companion), so depending on
+#   `bhk-core` for the real `SyncSource` trait/`VaultItem` type -- instead
+#   of re-deriving a parallel wire type the way `device_link::WireIntent`
+#   does for `NavIntent` -- is the direct, non-speculative choice here.
+#
+# See: .planning/decisions (M1.5 Phase 2 device-link framing, per Ada's
+# design) and .planning/decisions/2026-08-11-sync-direction-companion-push.md.
+
+[dependencies]
+device-link = { path = "../device-link" }
+push-protocol = { path = "../push-protocol" }
+bhk-core = { path = "../core" }
+
+[dev-dependencies]
+# Only for unit tests, which construct `push_protocol::Credential` fixtures
+# directly and need to name `Uuid` themselves (it's a field type on
+# `Credential`, not re-exported by `push-protocol`). Version pinned to match
+# `push-protocol`'s/`device-link`'s own dependency so Cargo resolves a
+# single copy.
+uuid = { version = "1.8.0", features = ["v4"] }

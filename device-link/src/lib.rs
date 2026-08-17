@@ -87,3 +87,46 @@ pub use message::{
 // comment and `Cargo.toml` for why this crate has no `bhk-core` dependency
 // at all.
 pub use push_protocol::{Credential, SyncRequest, SyncResponse};
+
+/// Whole-blob CRC32 (CRC-32/ISO-HDLC), for producing/verifying
+/// [`message::SyncEnd::crc32_of_whole_blob`]. Distinct from `frame`'s own
+/// per-frame CRC32 (which covers only the fixed header fields + one frame's
+/// payload, and is `pub(crate)` -- an internal framing detail, not meant
+/// for callers building payload *contents*): this one runs over an
+/// arbitrary byte slice, typically the fully-reassembled `SyncChunk` blob.
+///
+/// Exposed at the crate root (ai-bitwarden-hw-key-2ox.7 / `WS3a`) so every
+/// producer and verifier of a whole-blob CRC32 -- web-companion's
+/// `crc32_of` (WS4) and the host-testable `serial-sync` receiver (`WS3a`) --
+/// shares exactly one implementation instead of each hand-rolling the same
+/// `crc::Crc<u32>::new(&CRC_32_ISO_HDLC)` call, which would risk the two
+/// ends of the link silently disagreeing about which CRC32 variant is in
+/// play. No new dependency: reuses the `crc` crate already pulled in for
+/// `frame`'s per-frame CRC32.
+#[must_use]
+pub fn crc32(bytes: &[u8]) -> u32 {
+    use crc::{Crc, CRC_32_ISO_HDLC};
+    const CRC: Crc<u32> = Crc::<u32>::new(&CRC_32_ISO_HDLC);
+    CRC.checksum(bytes)
+}
+
+#[cfg(test)]
+mod crc32_tests {
+    use super::crc32;
+
+    #[test]
+    fn crc32_matches_the_crc_crate_directly() {
+        use crc::{Crc, CRC_32_ISO_HDLC};
+        const CRC: Crc<u32> = Crc::<u32>::new(&CRC_32_ISO_HDLC);
+        let bytes = b"the quick brown fox";
+        assert_eq!(crc32(bytes), CRC.checksum(bytes));
+    }
+
+    #[test]
+    fn crc32_of_empty_slice_is_stable() {
+        // Not a magic value check -- just proves this doesn't panic and is
+        // deterministic, since an empty `SyncRequest` blob is a legitimate
+        // (if unusual) input.
+        assert_eq!(crc32(&[]), crc32(&[]));
+    }
+}
