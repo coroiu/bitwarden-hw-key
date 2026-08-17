@@ -2,7 +2,7 @@
 
 High-level vision and milestones for the Bitwarden Hardware Key proof-of-concept.
 
-**Last Updated**: 2026-08-17 (M1.5 Phase 2 design + first implementation merges: WS3a + WS4 host-first merged, WS6a ready; dje screensaver epic launched; M2 output direction = BLE HID)
+**Last Updated**: 2026-08-17 (M1.5 Phase 2 host-verifiable slice complete: WS3a + WS4 + WS6a merged; dje WS1+WS2 delivered and hardware-validated; M2 output direction = BLE HID)
 
 ## Project Vision
 
