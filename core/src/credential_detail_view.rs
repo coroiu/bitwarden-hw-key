@@ -111,19 +111,70 @@ fn field_height(label_font: &FontRenderer, value_font: &FontRenderer) -> u32 {
     (FIELD_PADDING + line_height(label_font) + LABEL_VALUE_GAP + line_height(value_font) + FIELD_PADDING) as u32
 }
 
-/// Scroll offset (in pixels) that keeps the `focused`-th row — given each
-/// row's `heights` — within `[scroll, scroll + viewport_height)`.
-/// Bottom-anchored, same convention as `list.rs`'s
-/// `scroll_offset_for_selection`, generalized from that function's fixed
-/// `ROW_HEIGHT` to per-row variable heights (this view's rows aren't all
-/// the same height — see `field_height`'s doc comment).
-fn scroll_offset_for_focus(heights: &[u32], focused: usize, viewport_height: u32) -> u32 {
+/// Reconciles the detail view's scroll **pixel offset** against a newly
+/// focused field's row — the pixel-range analogue of `list.rs`'s
+/// `reconcile_top_index` (bead `ai-bitwarden-hw-key-47g`), replacing the
+/// retired `scroll_offset_for_focus` (see its old doc comment's git
+/// history for why this file used to pin the focused row to the
+/// viewport's bottom edge on every render — a `focused`-only pure
+/// function had no way to know the view *hadn't* scrolled off past that
+/// row, only where it currently is).
+///
+/// Pixel-based (not row-index-based like `reconcile_top_index`) because
+/// this view's rows are variable height — see `field_height`'s doc
+/// comment on why a single `ROW_HEIGHT` constant doesn't work here.
+///
+/// # Why this runs at render time, not in `on_intent`
+///
+/// Same reasoning as `reconcile_top_index`: `on_intent` never sees
+/// `viewport_height` (that's a `Widget::render`-time input, never passed
+/// to `on_intent`), so this is called from `render_fields`, fed whatever
+/// `scroll` was persisted from the *previous* render. The rule below is
+/// an idempotent clamp, so re-running it every render is exactly as
+/// correct as running it once per intent would be, just simpler.
+///
+/// # The rule
+///
+/// - No rows, or the whole stack already fits (`total_height <=
+///   viewport_height`): scroll is always `0`.
+/// - `prev_scroll` is first clamped to `max_scroll` (`total_height -
+///   viewport_height`) — handles the field stack having shrunk since the
+///   last render (e.g. a live sync dropping the uri/notes rows), so a
+///   stale scroll can't leave blank space below the last row.
+/// - If the focused field's top is above the current window
+///   (`field_top < scroll`): scroll up exactly enough to make it the
+///   *first* visible pixel row.
+/// - If the focused field's bottom is below the current window
+///   (`field_bottom > scroll + viewport_height`): scroll down exactly
+///   enough to make it the *last* visible pixel row.
+/// - Otherwise (the field is already fully within `[scroll, scroll +
+///   viewport_height)`): **`scroll` is left unchanged.** This is the
+///   actual fix — the old formula recomputed a fresh bottom-anchored
+///   scroll position from `focused` alone on every call, so moving focus
+///   *up* onto a field that was already fully visible re-pinned it to
+///   the viewport's bottom edge anyway (the same defect bead 47g fixed
+///   for the list, here in pixel space).
+#[must_use]
+fn reconcile_scroll_px(prev_scroll: u32, heights: &[u32], focused: usize, viewport_height: u32) -> u32 {
     let total_height: u32 = heights.iter().sum();
     if viewport_height == 0 || total_height <= viewport_height {
         return 0;
     }
-    let focused_bottom: u32 = heights[..=focused].iter().sum();
-    focused_bottom.saturating_sub(viewport_height)
+    let max_scroll = total_height - viewport_height;
+    let mut scroll = prev_scroll.min(max_scroll);
+
+    let field_top: u32 = heights[..focused].iter().sum();
+    let field_bottom = field_top + heights[focused];
+
+    if field_top < scroll {
+        scroll = field_top;
+    } else if field_bottom > scroll + viewport_height {
+        scroll = field_bottom - viewport_height;
+    }
+    // else: the focused field is already fully visible -- leave `scroll`
+    // unchanged. THE FIX.
+
+    scroll.min(max_scroll)
 }
 
 /// One of a credential's detail fields. Display-only ordering/shape; not
@@ -196,6 +247,14 @@ pub struct CredentialDetailView {
     /// store mutation can land between any two renders without an
     /// intervening `on_intent` call.
     focused_field: Cell<usize>,
+    /// The scroll offset (in pixels) currently at the top of the field
+    /// viewport — the persistent scroll state bead `ai-bitwarden-hw-key-8kx`
+    /// adds so auto-scroll only happens at the viewport edges, not on
+    /// every focus move. `Cell` for the same reason `focused_field` is:
+    /// reconciled inside `render_fields` (`&self`) via
+    /// [`reconcile_scroll_px`] — see that function's doc comment for why
+    /// this reconciliation belongs in `render`, not `on_intent`.
+    scroll_px: Cell<u32>,
     secret: SecretField,
     /// Whether this widget currently holds the screen's top-level focus.
     /// Always `true` in practice once the screen is pushed (this is the
@@ -213,6 +272,7 @@ impl CredentialDetailView {
             store,
             id,
             focused_field: Cell::new(0),
+            scroll_px: Cell::new(0),
             secret: SecretField::new(),
             focused: false,
         }
@@ -286,14 +346,24 @@ impl CredentialDetailView {
         let label_font = font::label();
         let heights: Vec<u32> = fields.iter().map(|field| field_height(&label_font, &field.value_font())).collect();
 
-        // Auto-scroll so the focused field's row is fully visible — the
-        // same requirement `list.rs`'s `scroll_offset_for_selection` meets
-        // for the credential list, needed here too because four stacked
-        // fields (label + value each) routinely don't all fit the content
-        // area at once (e.g. USERNAME/PASSWORD/WEBSITE/NOTES on a 320x170
-        // panel): without this, navigating focus onto NOTES could leave it
-        // permanently off-screen with no way to see what's focused.
-        let scroll = focused_index.map_or(0, |index| scroll_offset_for_focus(&heights, index, area.size.height));
+        // "Only scroll at the viewport edges" (bead 47g's rule, pixel-range
+        // variant here per bead 8kx) -- see `reconcile_scroll_px`'s doc
+        // comment for the full rule and why this reconciliation happens
+        // here, in `render`, rather than in `on_intent` (which has no
+        // viewport dimensions to work with). Needed at all because four
+        // stacked fields (label + value each) routinely don't all fit the
+        // content area at once (e.g. USERNAME/PASSWORD/WEBSITE/NOTES on a
+        // 320x170 panel): without this, navigating focus onto NOTES could
+        // leave it permanently off-screen with no way to see what's
+        // focused.
+        let scroll = match focused_index {
+            Some(index) => {
+                let scroll = reconcile_scroll_px(self.scroll_px.get(), &heights, index, area.size.height);
+                self.scroll_px.set(scroll);
+                scroll
+            }
+            None => 0,
+        };
 
         // Clip once to `area` (not per-row): a row scrolled partially
         // above/below the content area must still have its visible slice
@@ -498,7 +568,7 @@ impl Widget for CredentialDetailView {
 mod tests {
     use super::*;
     use crate::render::Screen;
-    use embedded_graphics::prelude::OriginDimensions;
+    use embedded_graphics::prelude::{OriginDimensions, RgbColor};
 
     fn item(name: &str) -> VaultItem {
         VaultItem {
@@ -647,6 +717,204 @@ mod tests {
         assert!(any_label_ink, "field labels should render in the muted label color");
         let any_value_ink = fb.pixels().any(|p| p.1 == palette::TEXT_PRIMARY);
         assert!(any_value_ink, "field values should render in the primary text color");
+    }
+
+    mod reconcile_scroll_px_tests {
+        use super::super::reconcile_scroll_px;
+
+        // Mirrors `render/list.rs`'s `reconcile_top_index_tests`, in
+        // pixel space: each trace checked directly against the pure
+        // function rather than through the widget, so the exact rule is
+        // pinned down unambiguously.
+
+        #[test]
+        fn scrolls_down_the_minimum_to_reveal_a_field_below_the_viewport() {
+            // Four 20px-tall rows, a 50px viewport (2.5 rows visible).
+            // Focusing row 3 (bottom [60, 80)) from scroll=0 must scroll
+            // down exactly enough to make its bottom the viewport's
+            // bottom edge: 80 - 50 = 30.
+            let heights = [20, 20, 20, 20];
+            assert_eq!(reconcile_scroll_px(0, &heights, 3, 50), 30);
+        }
+
+        #[test]
+        fn scrolls_up_the_minimum_to_reveal_a_field_above_the_viewport() {
+            // Continuing from scroll=30 (window [30, 80)): focusing row 0
+            // (top=0, above the window) scrolls up so it becomes the
+            // first visible pixel row.
+            let heights = [20, 20, 20, 20];
+            assert_eq!(reconcile_scroll_px(30, &heights, 0, 50), 0);
+        }
+
+        #[test]
+        fn leaves_scroll_unchanged_when_the_focused_field_is_already_fully_visible() {
+            // THE FIX: with scroll=20 (window [20, 70)), focusing row 1
+            // ([20, 40), fully inside) or row 2 ([40, 60), fully inside)
+            // must never change scroll -- this is exactly what the old
+            // bottom-anchored formula got wrong (it re-pinned to the
+            // viewport bottom on every focus move regardless of whether
+            // the row was already visible).
+            let heights = [20, 20, 20, 20];
+            assert_eq!(reconcile_scroll_px(20, &heights, 1, 50), 20);
+            assert_eq!(reconcile_scroll_px(20, &heights, 2, 50), 20);
+        }
+
+        #[test]
+        fn a_shrinking_field_stack_clamps_scroll_so_there_is_no_blank_space_below_the_last_row() {
+            // The field stack shrank to 2 rows (e.g. a live sync dropping
+            // uri/notes) while scroll was still 30 from a taller stack --
+            // max_scroll is now 40-30=10, so scroll must clamp down to
+            // 10, not leave the viewport rendering blank space below the
+            // last row.
+            let heights = [20, 20];
+            assert_eq!(reconcile_scroll_px(30, &heights, 1, 30), 10);
+        }
+
+        #[test]
+        fn zero_or_fitting_total_height_always_reports_scroll_zero() {
+            let heights = [20, 20];
+            assert_eq!(reconcile_scroll_px(30, &heights, 1, 100), 0); // total (40) fits in viewport (100)
+            assert_eq!(reconcile_scroll_px(30, &heights, 1, 0), 0); // zero viewport
+        }
+
+        #[test]
+        fn regression_8kx_moving_below_the_window_then_back_up_one_row_leaves_scroll_unchanged() {
+            // The exact detail-view analogue of bead 47g's list bug
+            // (bead 8kx), reproduced against the pure function directly:
+            // focus advances far enough that the window has to scroll,
+            // then focus moves back up ONE row that is still inside that
+            // window -- scroll must stay exactly where it was, not
+            // recompute a fresh bottom-anchored position from the new
+            // `focused` alone.
+            let heights = [20, 20, 20, 20, 20]; // 5 rows, 100px total
+            let viewport = 50;
+
+            let mut scroll = 0;
+            for focused in 0..=3 {
+                scroll = reconcile_scroll_px(scroll, &heights, focused, viewport);
+            }
+            assert_eq!(scroll, 30, "sanity check: the window should have scrolled to keep row 3 ([60,80)) visible");
+
+            let scroll_before_prev = scroll;
+            let scroll_after_prev = reconcile_scroll_px(scroll, &heights, 2, viewport);
+            assert_eq!(
+                scroll_after_prev, scroll_before_prev,
+                "moving back into an already-visible row must not scroll the view"
+            );
+        }
+    }
+
+    #[test]
+    fn moving_focus_up_to_an_already_visible_field_does_not_re_pin_scroll_to_the_bottom() {
+        // Widget-level version of the `reconcile_scroll_px_tests`
+        // regression above: drives the real `CredentialDetailView`
+        // through focus moves and renders, inspecting the persisted
+        // `scroll_px` Cell directly (same technique the existing tests
+        // use for `view.secret`'s private state).
+        let full = full_item("GitHub");
+        let id = full.id;
+        let store = store_with(vec![full]);
+        let mut view = CredentialDetailView::new(store, id);
+        view.on_focus(FocusEvent::Gained);
+
+        let short_area = Rectangle::new(Point::new(0, 0), Size::new(320, 90));
+        let mut fb = FrameBuffer565::new(320, 170);
+
+        // Username -> Password -> Website -> Notes: each Next re-renders,
+        // reconciling scroll forward as focus reaches the bottom.
+        view.on_intent(NavIntent::Next);
+        view.render(short_area, &mut fb).unwrap();
+        view.on_intent(NavIntent::Next);
+        view.render(short_area, &mut fb).unwrap();
+        view.on_intent(NavIntent::Next);
+        view.render(short_area, &mut fb).unwrap();
+        assert_eq!(view.resolve_focus(4), Some(3)); // Notes
+
+        let scroll_at_notes = view.scroll_px.get();
+        assert!(scroll_at_notes > 0, "scrolling onto Notes in a short viewport must scroll down");
+
+        // Move back up ONE field, to Website -- if Website is still
+        // fully visible in the current window, scroll must NOT jump back
+        // to a bottom-anchored position (the bug this bead fixes).
+        view.on_intent(NavIntent::Prev);
+        view.render(short_area, &mut fb).unwrap();
+        assert_eq!(view.resolve_focus(4), Some(2)); // Website
+
+        let scroll_at_website = view.scroll_px.get();
+        assert!(
+            scroll_at_website <= scroll_at_notes,
+            "moving focus up must never increase scroll (old bug re-pinned to the bottom on every move)"
+        );
+    }
+
+    /// Dumps `fb` to a PNG (3x nearest-neighbor zoom, same technique
+    /// `core/tests/render_png_dump.rs` uses for the list) in the OS temp
+    /// dir, for visual inspection. Not cleaned up by the caller.
+    fn dump_png(fb: &FrameBuffer565, suffix: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("bhk-core-8kx-detail-scroll-{suffix}.png"));
+        let zoom = 3_u32;
+        let mut image = image::RgbImage::new(fb.width() * zoom, fb.height() * zoom);
+        for pixel in fb.pixels() {
+            let color = pixel.1;
+            let rgb = image::Rgb([color.r() << 3, color.g() << 2, color.b() << 3]);
+            #[allow(clippy::cast_sign_loss)]
+            let (x0, y0) = (pixel.0.x as u32 * zoom, pixel.0.y as u32 * zoom);
+            for dy in 0..zoom {
+                for dx in 0..zoom {
+                    image.put_pixel(x0 + dx, y0 + dy, rgb);
+                }
+            }
+        }
+        image.save(&path).expect("failed to encode/write PNG");
+        path
+    }
+
+    /// Visual verification companion to the pixel-check test above:
+    /// dumps a real PNG of the exact same repro -- focus scrolled down to
+    /// Notes, then moved back up to Website -- so the fix can be
+    /// eyeballed, not just asserted on.
+    #[test]
+    fn visual_dump_moving_focus_up_shows_the_field_revealed_in_place() {
+        let full = full_item("GitHub");
+        let id = full.id;
+        let store = store_with(vec![full]);
+        let mut view = CredentialDetailView::new(store, id);
+        view.on_focus(FocusEvent::Gained);
+
+        let short_area = Rectangle::new(Point::new(0, 0), Size::new(320, 90));
+
+        // `scratch` drives the incremental focus/scroll reconciliation
+        // (rendering once per intent, exactly as `App`'s real per-frame
+        // loop does) but its pixels are thrown away: this raw
+        // widget-level `render` call -- unlike production's
+        // `Navigator::render`, which clears to `palette::BACKGROUND`
+        // every frame -- doesn't clear on its own, so reusing one buffer
+        // across renders leaves stale pixels behind. Each PNG snapshot
+        // below re-renders the already-settled state once more into a
+        // fresh buffer (idempotent -- same focus/scroll in, same layout
+        // out) purely to get a clean frame to dump.
+        let mut scratch = FrameBuffer565::new(320, 170);
+        view.on_intent(NavIntent::Next);
+        view.render(short_area, &mut scratch).unwrap();
+        view.on_intent(NavIntent::Next);
+        view.render(short_area, &mut scratch).unwrap();
+        view.on_intent(NavIntent::Next);
+        view.render(short_area, &mut scratch).unwrap();
+        assert_eq!(view.resolve_focus(4), Some(3)); // Notes, scrolled to the bottom
+
+        let mut fb_notes = FrameBuffer565::new(320, 170);
+        view.render(short_area, &mut fb_notes).unwrap();
+        let path_notes = dump_png(&fb_notes, "1-notes-focused");
+
+        view.on_intent(NavIntent::Prev);
+        view.render(short_area, &mut scratch).unwrap();
+        assert_eq!(view.resolve_focus(4), Some(2)); // Website, moved back up
+
+        let mut fb_website = FrameBuffer565::new(320, 170);
+        view.render(short_area, &mut fb_website).unwrap();
+        let path_website = dump_png(&fb_website, "2-website-focused");
+
+        eprintln!("wrote {} and {}", path_notes.display(), path_website.display());
     }
 
     #[test]
