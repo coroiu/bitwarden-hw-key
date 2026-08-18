@@ -351,10 +351,12 @@ impl InputSource for RotaryEncoderInput {
 
         // Debug aid for on-hardware verification (bead ekd): confirms the
         // encoder->NavIntent path is alive over serial, independent of
-        // whatever the screen shows. Not feature-gated (unlike
-        // `main`'s `demo-seed`) since it's not fake data, just a log
-        // line -- cheap enough to leave in permanently, but revisit if it
-        // turns out to spam the log once real usage starts.
+        // whatever the screen shows. Gated behind the `encoder-trace`
+        // feature (bead ai-bitwarden-hw-key-17r): a vigorous/fast spin
+        // emits one log line per accumulated tick, which floods the log.
+        // Off by default; enable with `--features encoder-trace` when
+        // debugging encoder issues on hardware.
+        #[cfg(feature = "encoder-trace")]
         for intent in &intents {
             log::info!("RotaryEncoderInput: emitting {intent:?}");
         }

@@ -26,6 +26,16 @@ embassy = [
   "esp-idf-svc/critical-section",
   "esp-idf-svc/embassy-time-driver",
 ]
+# OFF by default (bead ai-bitwarden-hw-key-17r): gates the per-detent
+# `RotaryEncoderInput::poll` debug log line (see
+# `src/board/rotary_input.rs`). That line logs one line per accumulated
+# tick, so a vigorous/fast encoder spin floods the log -- real spam,
+# confirmed in-code as a pre-existing TODO. Not the cause of the
+# stack-overflow crash (that was a stale 3.5KB main-task stack from a
+# stale `sdkconfig.h`, fixed by forcing an esp-idf-sys reconfigure), but
+# worth gating off by default now that it's been flagged. Enable with
+# `--features encoder-trace` when debugging encoder issues on hardware.
+encoder-trace = []
 # TEMPORARY hardware-test aid (bead ai-bitwarden-hw-key-ekd), OFF by
 # default: seeds a handful of placeholder `VaultItem`s in `main.rs` so
 # the credential list is navigable on real hardware for verifying the
