@@ -207,6 +207,18 @@ pub mod icon {
     /// right/up-pointing carets respectively, with `0x6C`
     /// (camera-slr) and `0x71` (cart) as sane neighbors either side.
     pub const CARET_RIGHT: char = '\u{6F}';
+    /// A Bluetooth glyph — the Home menu's "Pair device" row icon (bead
+    /// `ai-bitwarden-hw-key-ti1` v2). Probed during bead
+    /// `ai-bitwarden-hw-key-mwg` via a throwaway grid probe
+    /// (`core/examples/icon_probe_home.rs`, deleted after use per the
+    /// `caret_probe.rs` precedent) and logged there as rendering cleanly
+    /// at `icon_2x`; re-confirmed at `icon_4x` (this bead's chip size) via
+    /// `core/examples/home_menu_probe.rs`'s zoomed PNG output.
+    pub const BLUETOOTH: char = '\u{5E}';
+    /// A cog/gear glyph — the Home menu's "Settings" row icon (bead
+    /// `ai-bitwarden-hw-key-ti1` v2). Probed alongside [`BLUETOOTH`]; see
+    /// its doc comment.
+    pub const COG: char = '\u{81}';
 }
 
 /// Corner radius, in pixels, [`draw_chip`] draws its background with.
@@ -279,6 +291,74 @@ where
         VerticalPosition::Top,
         HorizontalAlignment::Left,
         FontColor::Transparent(palette::TEXT_PRIMARY),
+        target,
+    );
+
+    Ok(())
+}
+
+/// Draws an `open_iconic` glyph centered in `rect`, with **no** background
+/// fill (bead `ai-bitwarden-hw-key-ti1` v2) — the Home menu's
+/// differentiator from [`draw_chip`]'s filled letter chip: same chip
+/// slot, but "icon, no blue background" instead of "no chip at all".
+///
+/// Uses [`font::icon_4x`] (`~32px`, close to a row's `chip_size()`,
+/// currently `34px`) and the same ink-bounding-box centering [`draw_chip`]
+/// uses for its letter glyph, for the same reason: naive
+/// `VerticalPosition::Center`/`HorizontalAlignment::Center` centers on the
+/// font's line metrics, not this specific glyph's ink, which can read as
+/// visibly off-center inside a small fixed-size slot.
+///
+/// Renders in [`palette::BRAND_BRIGHT`] (not [`palette::TEXT_PRIMARY`],
+/// [`draw_chip`]'s letter color) — matching [`super::message::MessageView`]'s
+/// default icon color and the selection accent bar's color, so an
+/// unfilled icon still reads as a deliberate brand-colored mark rather
+/// than plain body text.
+///
+/// Falls back to drawing nothing (no icon, no background) if `icon` has
+/// no glyph in [`font::icon_4x`] — mirrors [`draw_chip`]'s no-ink
+/// fallback; every codepoint this bead actually calls this with
+/// ([`icon::SHIELD`], [`icon::BLUETOOTH`], [`icon::COG`]) has been probed
+/// to render cleanly, so this path is a defensive no-panic guard, not an
+/// expected case.
+///
+/// # Errors
+///
+/// Returns `Infallible`'s uninhabited variant in practice — see
+/// [`super::widget::Widget::render`]'s doc comment for why the `Result`
+/// return exists at all.
+pub fn draw_icon_chip<D>(target: &mut D, rect: Rectangle, icon: char) -> Result<(), Infallible>
+where
+    D: DrawTarget<Color = Rgb565, Error = Infallible>,
+{
+    let glyph_font: FontRenderer = font::icon_4x();
+    let mut buf = [0_u8; 4];
+    let text: &str = icon.encode_utf8(&mut buf);
+
+    let ink_bbox = glyph_font
+        .get_rendered_dimensions_aligned(
+            text,
+            Point::zero(),
+            VerticalPosition::Top,
+            HorizontalAlignment::Left,
+        )
+        .unwrap_or(None);
+
+    let render_pos = match ink_bbox {
+        Some(ink) => {
+            let ink_center = ink.center();
+            let target_center = rect.center();
+            Point::new(target_center.x - ink_center.x, target_center.y - ink_center.y)
+        }
+        None => return Ok(()),
+    };
+
+    let _ = glyph_font.render_aligned(
+        text,
+        render_pos,
+        VerticalPosition::Top,
+        HorizontalAlignment::Left,
+        FontColor::Transparent(palette::BRAND_BRIGHT),
         target,
     );
 

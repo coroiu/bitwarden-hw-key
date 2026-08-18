@@ -66,7 +66,7 @@ use embedded_graphics::{
 use uuid::Uuid;
 
 use crate::input::NavIntent;
-use crate::render::list::{draw_row, reconcile_top_index};
+use crate::render::list::{draw_row, reconcile_top_index, RowChip};
 use crate::render::theme::{icon, palette};
 use crate::render::{Action, ChromeContribution, ChromeStatus, FocusEvent, FrameBuffer565, MessageView, Widget, ROW_HEIGHT};
 use crate::vault_item::VaultItem;
@@ -290,6 +290,7 @@ impl CredentialListView {
                     Some(item.username.as_str()),
                     row_selected,
                     !row_selected,
+                    RowChip::Letter, // CredentialListView keeps its blue lettered chips (bead ai-bitwarden-hw-key-ti1: Home gets icon chips instead)
                 )?;
             }
         }

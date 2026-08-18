@@ -36,6 +36,7 @@ use embedded_graphics::prelude::Size;
 use embedded_graphics::primitives::Rectangle;
 
 use crate::input::NavIntent;
+use crate::render::theme::icon;
 use crate::render::{Action, FocusEvent, FrameBuffer565, ListItem, VerticalList, Widget};
 use crate::vault_store::{SyncStatus, VaultStore};
 
@@ -86,22 +87,31 @@ impl HomeMenu {
     }
 
     /// The three fixed rows, with the Vault row's sublabel resolved live.
-    /// Letter chips (V/P/S, via `VerticalList`'s existing per-row chip
-    /// drawing) rather than the shield/wireless/cog icon chips Uma's UX
-    /// spec preferred — see `crate::app::home_screen`'s doc comment for
-    /// why (the icon fallback this bead's design explicitly pre-approves).
+    ///
+    /// Icon chips (shield/Bluetooth/cog, `ListItem::with_icon`), not the
+    /// letter chips (V/P/S) `CredentialListView` uses: bead
+    /// `ai-bitwarden-hw-key-mwg` originally shipped letter chips as a v1
+    /// fallback (icon chips were Uma's actual UX spec — see the codepoints
+    /// probed and logged in that bead's LEARNED comment). Andreas's
+    /// follow-up feedback (bead `ai-bitwarden-hw-key-ti1`) first asked to
+    /// drop the chip entirely, then revised to this: keep the chip slot,
+    /// but swap the letter-on-blue-background chip for a background-less
+    /// icon glyph — "icon, no blue background" is what differentiates Home
+    /// from the Vault list, not "no chip at all".
     fn items(&self) -> Vec<ListItem> {
         vec![
-            ListItem::new("Vault").with_sublabel(self.vault_sublabel()),
-            ListItem::new("Pair device").with_sublabel("coming soon"),
-            ListItem::new("Settings").with_sublabel("coming soon"),
+            ListItem::new("Vault").with_sublabel(self.vault_sublabel()).with_icon(icon::SHIELD),
+            ListItem::new("Pair device").with_sublabel("coming soon").with_icon(icon::BLUETOOTH),
+            ListItem::new("Settings").with_sublabel("coming soon").with_icon(icon::COG),
         ]
     }
 
     /// Builds a fresh `VerticalList` from live data, carrying forward this
     /// widget's persisted `selected`/`focused` state and wiring activation
     /// through to `self.on_activate_index` — see the module doc for why
-    /// this is rebuilt on every call rather than cached.
+    /// this is rebuilt on every call rather than cached. Each item's
+    /// `with_icon` (set in [`Self::items`]) is what makes `draw_row` use
+    /// `RowChip::Icon` instead of `CredentialListView`'s `RowChip::Letter`.
     fn build_list(&self) -> VerticalList {
         let callback = Rc::clone(&self.on_activate_index);
         VerticalList::new(self.items())
