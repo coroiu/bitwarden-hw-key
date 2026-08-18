@@ -201,28 +201,51 @@ impl SyncSource for DemoSeedSyncSource {
 /// discipline regardless of what happens to log inside `feed` later).
 #[cfg(all(not(feature = "remote-verify"), not(any(feature = "usb-link-echo", feature = "demo-seed"))))]
 fn serial_sync_rx_loop(mut receiver: SerialSyncReceiver, link: framed_log::SharedUsbLink) -> ! {
-    let mut buf = [0u8; 512];
+    // 2048, not 512 (ai-bitwarden-hw-key-1u9): matches
+    // `board::usb_serial_link::RX_BUFFER_SIZE`'s reasoning -- a single
+    // `read_nonblocking` this large can drain a whole `SyncChunk` in one
+    // go instead of needing several 10ms ticks to catch up with a burst
+    // multi-KB sync push.
+    let mut buf = [0u8; 2048];
     loop {
-        let read_result = {
-            let mut guard = link.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.read_nonblocking(&mut buf)
-        };
-        let bytes: &[u8] = match &read_result {
-            Ok(n) => &buf[..*n],
-            Err(e) => {
-                log::error!("serial-sync RX: read_nonblocking failed: {e:?}");
-                &[]
-            }
-        };
-
-        for reply in receiver.feed(bytes, Instant::now()) {
-            let frame = encode_reply(&reply);
-            let write_result = {
+        // Inner loop: drain the USB-Serial-JTAG driver's RX ring buffer
+        // completely before sleeping, instead of one `read_nonblocking`
+        // per 10ms tick regardless of how much is queued. Investigating
+        // ai-bitwarden-hw-key-1u9 found that a single-read-per-tick cadence
+        // can't keep up with an unpaced multi-KB host write_all at USB
+        // speeds even with a larger ring buffer -- draining fully each
+        // time this thread gets to run closes that gap. `receiver.feed` is
+        // still called at least once per outer tick even when nothing was
+        // read (bytes = `&[]`), preserving the original per-tick stalled-
+        // transfer timeout check (`SerialSyncReceiver::tick`, invoked
+        // inside `feed`) exactly as before this change.
+        loop {
+            let read_result = {
                 let mut guard = link.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.write(&frame)
+                guard.read_nonblocking(&mut buf)
             };
-            if let Err(e) = write_result {
-                log::error!("serial-sync RX: reply write failed: {e:?}");
+            let (bytes, drained): (&[u8], bool) = match &read_result {
+                Ok(0) => (&[][..], true),
+                Ok(n) => (&buf[..*n], false),
+                Err(e) => {
+                    log::error!("serial-sync RX: read_nonblocking failed: {e:?}");
+                    (&[][..], true)
+                }
+            };
+
+            for reply in receiver.feed(bytes, Instant::now()) {
+                let frame = encode_reply(&reply);
+                let write_result = {
+                    let mut guard = link.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.write(&frame)
+                };
+                if let Err(e) = write_result {
+                    log::error!("serial-sync RX: reply write failed: {e:?}");
+                }
+            }
+
+            if drained {
+                break;
             }
         }
 
@@ -259,69 +282,85 @@ fn serial_sync_rx_loop(
     link: framed_log::SharedUsbLink,
     injected: std::sync::Arc<std::sync::Mutex<VecDeque<NavIntent>>>,
 ) -> ! {
-    let mut buf = [0u8; 512];
+    // 2048, not 512 (ai-bitwarden-hw-key-1u9): see the non-`remote-verify`
+    // `serial_sync_rx_loop` above for the full rationale -- same USB RX
+    // drain-rate constraint applies to this variant's byte source.
+    let mut buf = [0u8; 2048];
     let mut decoder = Decoder::new();
     loop {
-        let read_result = {
-            let mut guard = link.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.read_nonblocking(&mut buf)
-        };
-        let bytes: &[u8] = match &read_result {
-            Ok(n) => &buf[..*n],
-            Err(e) => {
-                log::error!("serial-sync RX: read_nonblocking failed: {e:?}");
-                &[]
-            }
-        };
-
-        let mut replies = Vec::new();
-        if let Some(reply) = receiver.tick(Instant::now()) {
-            replies.push(reply);
-        }
-
-        decoder.feed(bytes);
-        while let Some(result) = decoder.poll() {
-            let Ok(frame) = result else {
-                // Framing-layer noise the decoder already resyncs past on
-                // its own -- same absorption `feed`'s own decode loop
-                // always did.
-                continue;
+        // Inner loop: drain the RX ring buffer fully each outer tick
+        // instead of one read per tick, for the same reason as the
+        // non-`remote-verify` loop above. `receiver.tick` (and a decode
+        // pass) still runs at least once per outer tick even when nothing
+        // was read, preserving the original per-tick timeout-check
+        // cadence.
+        loop {
+            let read_result = {
+                let mut guard = link.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.read_nonblocking(&mut buf)
             };
-            match frame.msg_type {
-                device_link::MessageType::InputInject => {
-                    remote_verify::inject_handler(&frame.payload, &injected);
+            let (bytes, drained): (&[u8], bool) = match &read_result {
+                Ok(0) => (&[][..], true),
+                Ok(n) => (&buf[..*n], false),
+                Err(e) => {
+                    log::error!("serial-sync RX: read_nonblocking failed: {e:?}");
+                    (&[][..], true)
                 }
-                device_link::MessageType::FramebufferRequest => {
-                    // Capture DEFERRED (bead ai-bitwarden-hw-key-zmu): an
-                    // earlier version of this arm called
-                    // `remote_verify::capture_handler`, which reboot-looped
-                    // a real T-Embed CC1101 even after a write-path fix
-                    // (bead ai-bitwarden-hw-key-2ox.5's on-hardware
-                    // findings -- see that function's doc comment). A
-                    // FramebufferRequest must never be able to crash or
-                    // reboot-loop the device, so this is now a deliberate,
-                    // safe no-op: log and move on. The injection seam
-                    // above is unaffected.
-                    log::info!(
-                        "remote-verify: FramebufferRequest received but capture is deferred (bead ai-bitwarden-hw-key-zmu) -- ignoring"
-                    );
-                }
-                _ => {
-                    if let Some(reply) = receiver.handle_frame(&frame, Instant::now()) {
-                        replies.push(reply);
+            };
+
+            let mut replies = Vec::new();
+            if let Some(reply) = receiver.tick(Instant::now()) {
+                replies.push(reply);
+            }
+
+            decoder.feed(bytes);
+            while let Some(result) = decoder.poll() {
+                let Ok(frame) = result else {
+                    // Framing-layer noise the decoder already resyncs past on
+                    // its own -- same absorption `feed`'s own decode loop
+                    // always did.
+                    continue;
+                };
+                match frame.msg_type {
+                    device_link::MessageType::InputInject => {
+                        remote_verify::inject_handler(&frame.payload, &injected);
+                    }
+                    device_link::MessageType::FramebufferRequest => {
+                        // Capture DEFERRED (bead ai-bitwarden-hw-key-zmu): an
+                        // earlier version of this arm called
+                        // `remote_verify::capture_handler`, which reboot-looped
+                        // a real T-Embed CC1101 even after a write-path fix
+                        // (bead ai-bitwarden-hw-key-2ox.5's on-hardware
+                        // findings -- see that function's doc comment). A
+                        // FramebufferRequest must never be able to crash or
+                        // reboot-loop the device, so this is now a deliberate,
+                        // safe no-op: log and move on. The injection seam
+                        // above is unaffected.
+                        log::info!(
+                            "remote-verify: FramebufferRequest received but capture is deferred (bead ai-bitwarden-hw-key-zmu) -- ignoring"
+                        );
+                    }
+                    _ => {
+                        if let Some(reply) = receiver.handle_frame(&frame, Instant::now()) {
+                            replies.push(reply);
+                        }
                     }
                 }
             }
-        }
 
-        for reply in replies {
-            let frame = encode_reply(&reply);
-            let write_result = {
-                let mut guard = link.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.write(&frame)
-            };
-            if let Err(e) = write_result {
-                log::error!("serial-sync RX: reply write failed: {e:?}");
+            for reply in replies {
+                let frame = encode_reply(&reply);
+                let write_result = {
+                    let mut guard = link.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.write(&frame)
+                };
+                if let Err(e) = write_result {
+                    log::error!("serial-sync RX: reply write failed: {e:?}");
+                }
+            }
+
+            if drained {
+                break;
             }
         }
 

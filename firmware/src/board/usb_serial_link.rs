@@ -81,6 +81,37 @@ use esp_idf_hal::usb_serial::{UsbSerialConfig, UsbSerialDriver, USB_SERIAL};
 /// this buffer by two orders of magnitude).
 const TX_BUFFER_SIZE: usize = 2048;
 
+/// Same rationale as [`TX_BUFFER_SIZE`], for the RECEIVE direction.
+/// `esp_idf_hal::usb_serial::config::Config::new()`'s default
+/// `rx_buffer_size` is also only 256 bytes -- far smaller than one
+/// `device_link`-framed `SyncChunk` (`web_companion::transport::
+/// SYNC_CHUNK_LEN` is 1024 bytes of payload alone, before framing
+/// overhead), let alone a whole `SyncBegin`/`SyncChunk*`/`SyncEnd`
+/// sequence for a real vault.
+///
+/// Investigating `ai-bitwarden-hw-key-1u9` (web-companion -> real T-Embed
+/// sync timing out): the host's `UsbSerialTransport::push` writes that
+/// entire sequence in one `write_all` call with no pacing, while this
+/// device's RX thread (`main.rs::serial_sync_rx_loop`) only drains the
+/// USB-Serial-JTAG driver's RX ring buffer once per ~10ms poll tick. At
+/// USB speeds, a multi-KB burst can arrive far faster than a 256-byte
+/// ring buffer can be drained at that cadence -- the ESP-IDF driver drops
+/// whatever doesn't fit once the ring buffer is full, corrupting the byte
+/// stream `device_link::Decoder` sees. Depending on exactly where the
+/// drop lands, that shows up as a `SyncEnd` CRC mismatch, a `SyncEnd` that
+/// never resolves into a valid frame at all (silently absorbed as
+/// framing-layer noise -- see `Decoder`'s module docs), or the device's
+/// own `DEFAULT_SYNC_TIMEOUT` firing with nothing coherent to reply to.
+/// This is a HYPOTHESIS pending real-hardware confirmation (see the bead),
+/// not a confirmed root cause -- but it is a real, load-bearing constraint
+/// regardless: a 256-byte RX ring buffer being drained only every 10ms
+/// cannot keep up with an unpaced multi-KB USB burst under ANY reasonable
+/// framing scheme. Raised well past `SYNC_CHUNK_LEN` plus framing overhead
+/// so a single chunk (the largest atomic unit the host writes before the
+/// RX thread gets another chance to drain) fits with room to spare even
+/// if a tick is briefly delayed.
+const RX_BUFFER_SIZE: usize = 4096;
+
 /// A non-blocking-read, blocking-write byte transport over the ESP32-S3's
 /// native USB-Serial-JTAG peripheral.
 ///
@@ -130,7 +161,9 @@ impl<'d> UsbSerialJtagLink<'d> {
             usb_serial,
             usb_d_minus,
             usb_d_plus,
-            &UsbSerialConfig::new().tx_buffer_size(TX_BUFFER_SIZE),
+            &UsbSerialConfig::new()
+                .tx_buffer_size(TX_BUFFER_SIZE)
+                .rx_buffer_size(RX_BUFFER_SIZE),
         )?;
         Ok(Self { driver })
     }
