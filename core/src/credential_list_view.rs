@@ -290,6 +290,7 @@ impl CredentialListView {
                     Some(item.username.as_str()),
                     row_selected,
                     !row_selected,
+                    true, // CredentialListView keeps its chips (bead ai-bitwarden-hw-key-ti1: Home loses them, this view does not)
                 )?;
             }
         }

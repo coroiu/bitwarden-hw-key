@@ -134,6 +134,17 @@ pub(crate) fn text_left_offset() -> i32 {
     CHIP_LEFT_MARGIN + chip_size() as i32 + CHIP_TEXT_GAP
 }
 
+/// Row-relative X offset for the text block when a row has **no** chip
+/// (bead `ai-bitwarden-hw-key-ti1`, the Home-menu chip removal) — the text
+/// shifts all the way to the row's own left margin rather than leaving
+/// behind an empty chip-sized gap that [`text_left_offset`] would imply.
+/// Reuses [`CHIP_LEFT_MARGIN`] as the plain left inset since it's already
+/// the row's established "left edge to content" margin, not a
+/// chip-specific constant despite the name.
+pub(crate) fn text_left_offset_no_chip() -> i32 {
+    CHIP_LEFT_MARGIN
+}
+
 /// Row-relative Y offset for the name line's
 /// `render_aligned(.., VerticalPosition::Top, ..)` call.
 ///
@@ -249,6 +260,12 @@ pub(crate) fn reconcile_top_index(prev_top: usize, selected: usize, visible_rows
 /// directly below a *selected* row would fight the selection block's own
 /// bottom edge instead of reading as a plain row separator.
 ///
+/// `show_chip` (bead `ai-bitwarden-hw-key-ti1`): when `false`, the
+/// initial-letter chip is skipped entirely and the text block shifts left
+/// to [`text_left_offset_no_chip`] instead of [`text_left_offset`] — the
+/// Home menu's differentiator from `CredentialListView`, which always
+/// passes `true` to keep its chips.
+///
 /// Generic over `D: DrawTarget<Color = Rgb565, Error = Infallible>` for
 /// the same reason [`theme::draw_selection`] is — callers pass a
 /// `DrawTargetExt::clipped()` sub-region directly.
@@ -265,6 +282,7 @@ pub(crate) fn draw_row<D>(
     username: Option<&str>,
     selected: bool,
     draw_divider: bool,
+    show_chip: bool,
 ) -> Result<(), Infallible>
 where
     D: DrawTarget<Color = Rgb565, Error = Infallible>,
@@ -279,14 +297,17 @@ where
         divider.into_styled(PrimitiveStyle::with_fill(palette::DIVIDER)).draw(target)?;
     }
 
-    let initial = name.chars().next().map_or('#', |c| c.to_ascii_uppercase());
-    let chip_rect = Rectangle::new(
-        Point::new(row_rect.top_left.x + CHIP_LEFT_MARGIN, row_rect.top_left.y + ROW_PADDING),
-        Size::new_equal(chip_size()),
-    );
-    theme::draw_chip(target, chip_rect, initial)?;
-
-    let text_x = row_rect.top_left.x + text_left_offset();
+    let text_x = if show_chip {
+        let initial = name.chars().next().map_or('#', |c| c.to_ascii_uppercase());
+        let chip_rect = Rectangle::new(
+            Point::new(row_rect.top_left.x + CHIP_LEFT_MARGIN, row_rect.top_left.y + ROW_PADDING),
+            Size::new_equal(chip_size()),
+        );
+        theme::draw_chip(target, chip_rect, initial)?;
+        row_rect.top_left.x + text_left_offset()
+    } else {
+        row_rect.top_left.x + text_left_offset_no_chip()
+    };
 
     let _ = font::name().render_aligned(
         name,
@@ -354,6 +375,10 @@ pub struct VerticalList {
     focused: bool,
     on_activate: Option<OnActivate>,
     on_activate_index: Option<OnActivateIndex>,
+    /// Whether rows draw their initial-letter chip. Defaults to `true`
+    /// (unchanged behavior); see [`Self::without_chips`] (bead
+    /// `ai-bitwarden-hw-key-ti1`).
+    show_chips: bool,
 }
 
 impl VerticalList {
@@ -366,7 +391,24 @@ impl VerticalList {
             focused: false,
             on_activate: None,
             on_activate_index: None,
+            show_chips: true,
         }
+    }
+
+    /// Suppresses the per-row initial-letter chip (bead
+    /// `ai-bitwarden-hw-key-ti1`, Andreas's UX feedback: the Home menu
+    /// reused `CredentialListView`'s chip-bearing rows, making it read as
+    /// "just another credential list" instead of a distinct top-level
+    /// menu). Rows drawn by a chip-suppressed list shift their text to
+    /// [`text_left_offset_no_chip`] rather than leaving an empty
+    /// chip-sized gap — see [`draw_row`]'s `show_chip` parameter.
+    ///
+    /// `CredentialListView` does not call this — it keeps its chips; only
+    /// `HomeMenu` (`crate::home_menu`) opts out.
+    #[must_use]
+    pub fn without_chips(mut self) -> Self {
+        self.show_chips = false;
+        self
     }
 
     /// Registers a callback invoked with the selected `ListItem` when the
@@ -531,6 +573,7 @@ impl Widget for VerticalList {
                 item.sublabel.as_deref(),
                 selected,
                 !selected,
+                self.show_chips,
             )?;
         }
 

@@ -86,10 +86,16 @@ impl HomeMenu {
     }
 
     /// The three fixed rows, with the Vault row's sublabel resolved live.
-    /// Letter chips (V/P/S, via `VerticalList`'s existing per-row chip
-    /// drawing) rather than the shield/wireless/cog icon chips Uma's UX
-    /// spec preferred — see `crate::app::home_screen`'s doc comment for
-    /// why (the icon fallback this bead's design explicitly pre-approves).
+    ///
+    /// No per-row chip: bead `ai-bitwarden-hw-key-mwg` originally reused
+    /// `VerticalList`'s existing letter chips (V/P/S) as-is (itself a
+    /// fallback for the shield/wireless/cog icon chips Uma's UX spec
+    /// preferred — see `crate::app::home_screen`'s doc comment), but
+    /// Andreas's follow-up UX feedback (bead `ai-bitwarden-hw-key-ti1`)
+    /// dropped the chip entirely: reusing `CredentialListView`'s
+    /// chip-bearing row look made Home read as "just another credential
+    /// list" rather than a distinct top-level menu. See
+    /// [`Self::build_list`]'s `without_chips()` call.
     fn items(&self) -> Vec<ListItem> {
         vec![
             ListItem::new("Vault").with_sublabel(self.vault_sublabel()),
@@ -101,12 +107,15 @@ impl HomeMenu {
     /// Builds a fresh `VerticalList` from live data, carrying forward this
     /// widget's persisted `selected`/`focused` state and wiring activation
     /// through to `self.on_activate_index` — see the module doc for why
-    /// this is rebuilt on every call rather than cached.
+    /// this is rebuilt on every call rather than cached. `without_chips()`
+    /// is the bead `ai-bitwarden-hw-key-ti1` differentiator from
+    /// `CredentialListView`'s rows — see [`Self::items`]'s doc comment.
     fn build_list(&self) -> VerticalList {
         let callback = Rc::clone(&self.on_activate_index);
         VerticalList::new(self.items())
             .with_selected(self.selected.get())
             .with_focused(self.focused.get())
+            .without_chips()
             .on_activate_index(move |index| callback(index))
     }
 }
