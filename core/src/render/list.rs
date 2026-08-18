@@ -330,11 +330,17 @@ where
 /// alias purely to keep `VerticalList`'s field type readable.
 type OnActivate = Box<dyn Fn(&ListItem) -> Action>;
 
+/// Callback invoked with the selected row's **index** on activation. See
+/// [`VerticalList::on_activate_index`]'s doc comment for why this exists
+/// alongside [`OnActivate`].
+type OnActivateIndex = Box<dyn Fn(usize) -> Action>;
+
 /// A focusable, scrollable vertical list of [`ListItem`]s. Moves its
 /// internal selection in response to `NavIntent::{Next,Prev,NextN}` via
 /// `Widget::on_intent`, auto-scrolling to keep the selection visible (only
 /// at the viewport edges — see [`reconcile_top_index`]); fires its
-/// `on_activate` callback (if any) when activated while focused.
+/// `on_activate`/`on_activate_index` callback (if any) when activated
+/// while focused.
 pub struct VerticalList {
     items: Vec<ListItem>,
     selected: usize,
@@ -347,6 +353,7 @@ pub struct VerticalList {
     top_index: Cell<usize>,
     focused: bool,
     on_activate: Option<OnActivate>,
+    on_activate_index: Option<OnActivateIndex>,
 }
 
 impl VerticalList {
@@ -358,6 +365,7 @@ impl VerticalList {
             top_index: Cell::new(0),
             focused: false,
             on_activate: None,
+            on_activate_index: None,
         }
     }
 
@@ -367,6 +375,28 @@ impl VerticalList {
     #[must_use]
     pub fn on_activate(mut self, callback: impl Fn(&ListItem) -> Action + 'static) -> Self {
         self.on_activate = Some(Box::new(callback));
+        self
+    }
+
+    /// Registers a callback invoked with the selected row's **index** (not
+    /// its `ListItem`) when the list is activated while focused.
+    ///
+    /// An index-keyed alternative to [`Self::on_activate`], for callers
+    /// with a fixed, known-shape menu (e.g. the Home screen's Vault/Pair
+    /// device/Settings rows, bead `ai-bitwarden-hw-key-mwg`) that need to
+    /// dispatch on *which row* was activated. The point of adding this
+    /// rather than reusing `on_activate` is what it *prevents*: matching
+    /// against `ListItem::label` (arbitrary, human-facing display text) to
+    /// decide what a row does is fragile — a copy tweak to a row's wording
+    /// would silently break its activation behavior with no compiler
+    /// error. An index into a caller-known, fixed row order has no such
+    /// failure mode.
+    ///
+    /// Takes precedence over `on_activate` if both happen to be set —
+    /// activation only ever fires one callback, never both.
+    #[must_use]
+    pub fn on_activate_index(mut self, callback: impl Fn(usize) -> Action + 'static) -> Self {
+        self.on_activate_index = Some(Box::new(callback));
         self
     }
 
@@ -434,6 +464,9 @@ impl Widget for VerticalList {
                 Action::None
             }
             FocusEvent::Activated => {
+                if let Some(callback) = &self.on_activate_index {
+                    return callback(self.selected);
+                }
                 if let (Some(callback), Some(item)) =
                     (&self.on_activate, self.items.get(self.selected))
                 {
@@ -576,6 +609,34 @@ mod tests {
         list.on_intent(NavIntent::Next); // select index 1
         let action = list.on_focus(FocusEvent::Activated);
         assert!(matches!(action, Action::PopView));
+    }
+
+    #[test]
+    fn on_activate_index_receives_the_selected_rows_index_not_its_label() {
+        // The `ai-bitwarden-hw-key-mwg` seam: activation routes on the
+        // row's *position*, not a string match against its label -- proven
+        // here by using labels ("item-0"/"item-1"/"item-2") that carry no
+        // hint of index 1 being special, only the callback's own assertion
+        // on the numeric index does.
+        let mut list = VerticalList::new(items(3)).on_activate_index(|index| {
+            assert_eq!(index, 1, "the callback must receive the selected row's index");
+            Action::PopView
+        });
+        list.on_intent(NavIntent::Next); // select index 1
+        let action = list.on_focus(FocusEvent::Activated);
+        assert!(matches!(action, Action::PopView));
+    }
+
+    #[test]
+    fn on_activate_index_takes_precedence_when_both_callbacks_are_registered() {
+        let mut list = VerticalList::new(items(3))
+            .on_activate(|_item| Action::PopView)
+            .on_activate_index(|index| {
+                assert_eq!(index, 0);
+                Action::Back
+            });
+        let action = list.on_focus(FocusEvent::Activated);
+        assert!(matches!(action, Action::Back), "on_activate_index must win when both callbacks are set");
     }
 
     #[test]

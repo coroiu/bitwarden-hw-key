@@ -59,18 +59,16 @@ use std::rc::Rc;
 
 use embedded_graphics::{
     draw_target::DrawTargetExt,
-    pixelcolor::Rgb565,
     prelude::{Point, Primitive, Size},
     primitives::{PrimitiveStyle, Rectangle},
     Drawable,
 };
-use u8g2_fonts::types::{FontColor, HorizontalAlignment, VerticalPosition};
 use uuid::Uuid;
 
 use crate::input::NavIntent;
-use crate::render::list::{draw_row, name_top_offset, reconcile_top_index, username_top_offset};
-use crate::render::theme::{font, icon, palette};
-use crate::render::{Action, ChromeContribution, ChromeStatus, FocusEvent, FrameBuffer565, Widget, ROW_HEIGHT};
+use crate::render::list::{draw_row, reconcile_top_index};
+use crate::render::theme::{icon, palette};
+use crate::render::{Action, ChromeContribution, ChromeStatus, FocusEvent, FrameBuffer565, MessageView, Widget, ROW_HEIGHT};
 use crate::vault_item::VaultItem;
 use crate::vault_store::{SyncStatus, VaultStore};
 
@@ -83,22 +81,6 @@ const SCROLLBAR_WIDTH: u32 = 3;
 /// Minimum thumb height, so a very long list doesn't shrink the thumb to
 /// an unclickable/invisible sliver.
 const MIN_THUMB_HEIGHT: u32 = 4;
-
-/// Extra top padding (beyond the label's own baseline offset) before the
-/// first line of an empty/waiting/error content message, so it isn't
-/// glued to the chrome's title-bar boundary.
-const MESSAGE_TOP_PADDING: i32 = 16;
-
-/// Approximate square footprint (px) of `font::icon_4x()` glyphs — u8g2
-/// scales `open_iconic_all` in even multiples of its ~8px 1x unit, so 4x is
-/// ~32px. Only used to budget vertical space before the headline in
-/// [`render_message`]; a few pixels of slack either way just changes the
-/// gap, not correctness.
-const MESSAGE_ICON_SIZE: i32 = 32;
-
-/// Gap (px) between [`render_message`]'s icon (when present) and its
-/// headline text.
-const MESSAGE_ICON_GAP: i32 = 12;
 
 /// Callback invoked with the selected [`VaultItem`]'s id when the list is
 /// activated (encoder short press / `NavIntent::Activate`) while focused.
@@ -381,80 +363,6 @@ fn render_scrollbar(
     thumb.into_styled(PrimitiveStyle::with_fill(palette::TEXT_SECONDARY)).draw(target)
 }
 
-/// Draws a centered content message — an optional large icon, a headline,
-/// and an optional subline — for the non-list content states (waiting/
-/// empty/error). Not list-specific, but kept `pub(crate)` to this module
-/// rather than promoted to `render::theme` (unlike `draw_selection`) — its
-/// only two callers so far are this module's own content states and
-/// `credential_detail_view`'s "gone" state (bead `ai-bitwarden-hw-key-0v8.6`),
-/// and it has no framework-level generality (it's a fixed layout, not a
-/// general text component).
-///
-/// Horizontally centered (`HorizontalAlignment::Center`) rather than the
-/// original left-aligned layout: per the approved M1 design language, this
-/// reads as a deliberate "nothing to show here" state, not a truncated
-/// list row, and centering is what sells that — most visibly for the
-/// `icon` case (`ContentState::Empty`'s shield + "No credentials yet"),
-/// but applied uniformly so waiting/error don't look like a different
-/// design language from empty.
-///
-/// Returns `()`, not `Result<(), Infallible>` like most of this module's
-/// draw helpers: every draw call inside deliberately discards
-/// `render_aligned`'s `Result` (see `font`'s module doc — unrenderable
-/// glyphs are skipped, not propagated as an error), so there is truly
-/// nothing left that can fail here to report. Callers in `Widget::render`
-/// wrap this call with an explicit `Ok(())` to match the trait's
-/// signature.
-pub(crate) fn render_message(
-    area: Rectangle,
-    icon: Option<char>,
-    icon_color: Rgb565,
-    headline: &str,
-    headline_color: Rgb565,
-    subline: Option<&str>,
-    target: &mut FrameBuffer565,
-) {
-    let mut clipped = target.clipped(&area);
-    let center_x = area.top_left.x + area.size.width as i32 / 2;
-
-    let text_top = area.top_left.y
-        + MESSAGE_TOP_PADDING
-        + if icon.is_some() { MESSAGE_ICON_SIZE + MESSAGE_ICON_GAP } else { 0 };
-
-    if let Some(icon_char) = icon {
-        let mut buf = [0_u8; 4];
-        let icon_str: &str = icon_char.encode_utf8(&mut buf);
-        let _ = font::icon_4x().render_aligned(
-            icon_str,
-            Point::new(center_x, area.top_left.y + MESSAGE_TOP_PADDING),
-            VerticalPosition::Top,
-            HorizontalAlignment::Center,
-            FontColor::Transparent(icon_color),
-            &mut clipped,
-        );
-    }
-
-    let _ = font::name().render_aligned(
-        headline,
-        Point::new(center_x, text_top + name_top_offset()),
-        VerticalPosition::Top,
-        HorizontalAlignment::Center,
-        FontColor::Transparent(headline_color),
-        &mut clipped,
-    );
-
-    if let Some(subline) = subline {
-        let _ = font::username().render_aligned(
-            subline,
-            Point::new(center_x, text_top + username_top_offset()),
-            VerticalPosition::Top,
-            HorizontalAlignment::Center,
-            FontColor::Transparent(palette::TEXT_SECONDARY),
-            &mut clipped,
-        );
-    }
-}
-
 impl Widget for CredentialListView {
     fn measure(&self, constraints: Size) -> Size {
         constraints
@@ -513,25 +421,13 @@ impl Widget for CredentialListView {
 
         match content_state(items.len(), status.as_ref()) {
             ContentState::List => self.render_list(area, &items, target),
-            ContentState::Waiting => {
-                render_message(area, None, palette::BRAND_BRIGHT, "Waiting for sync...", palette::TEXT_PRIMARY, None, target);
-                Ok(())
-            }
-            ContentState::Empty => {
-                render_message(
-                    area,
-                    Some(icon::SHIELD),
-                    palette::BRAND_BRIGHT,
-                    "No credentials yet",
-                    palette::TEXT_PRIMARY,
-                    Some("Sync from your companion app"),
-                    target,
-                );
-                Ok(())
-            }
+            ContentState::Waiting => MessageView::new("Waiting for sync...").render(area, target),
+            ContentState::Empty => MessageView::new("No credentials yet")
+                .with_icon(icon::SHIELD)
+                .with_subline("Sync from your companion app")
+                .render(area, target),
             ContentState::Error(message) => {
-                render_message(area, None, palette::BRAND_BRIGHT, "Sync error", palette::STATUS_ERROR, Some(message), target);
-                Ok(())
+                MessageView::new("Sync error").with_headline_color(palette::STATUS_ERROR).with_subline(message).render(area, target)
             }
         }
     }
@@ -543,12 +439,19 @@ impl Widget for CredentialListView {
     /// widget is unconditionally focusable (see `is_focusable`'s doc
     /// comment) and is the only widget on its screen, so its contribution
     /// is shown on every frame regardless of item count/content state.
+    ///
+    /// Both hint strings teach the long-press-Back gesture (bead
+    /// `ai-bitwarden-hw-key-mwg`): Vault is no longer the app root (Home
+    /// is, see `crate::app::home_screen`) — Back now takes the user
+    /// somewhere (Home), not nowhere, so the hint bar has to say so. Before
+    /// that bead, the has-items case omitted this because there was
+    /// nowhere to go back to.
     fn chrome_contribution(&self) -> Option<ChromeContribution> {
         let has_items = self.item_count() > 0;
         let hint = if has_items {
-            "Rotate to browse - Press to open"
+            "Rotate - Press to open - Hold: back"
         } else {
-            "Hold to go back"
+            "Hold: back"
         };
 
         Some(ChromeContribution {
@@ -565,6 +468,7 @@ mod tests {
     use super::*;
     use crate::render::chrome::compute_chrome;
     use crate::render::Navigator;
+    use embedded_graphics::pixelcolor::Rgb565;
     use embedded_graphics::prelude::OriginDimensions;
 
     fn item(name: &str) -> VaultItem {

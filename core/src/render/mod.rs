@@ -12,6 +12,10 @@
 //! - [`chrome`]: fixed title/content/hint region layout
 //!   ([`compute_chrome`]).
 //! - [`list`]: [`VerticalList`], the one content widget this bead needs.
+//! - [`message`]: [`MessageView`] (bead `ai-bitwarden-hw-key-mwg`) — the
+//!   shared "nothing to show here" widget (icon + headline + subline),
+//!   promoted out of `credential_list_view.rs`'s content states so the
+//!   Home menu's placeholder screens can reuse it too.
 //! - [`screen`]: [`Screen`], one entry in the navigation stack.
 //! - [`navigator`]: [`Navigator`], owning the screen stack.
 //! - [`secret_field`]: [`SecretField`] (bead `ai-bitwarden-hw-key-0v8.6`) —
@@ -46,6 +50,7 @@
 pub mod chrome;
 pub mod framebuffer;
 pub mod list;
+pub mod message;
 pub mod navigator;
 pub mod screen;
 pub mod secret_field;
@@ -55,6 +60,7 @@ pub mod widget;
 pub use chrome::{compute_chrome, ChromeLayout};
 pub use framebuffer::FrameBuffer565;
 pub use list::{ListItem, VerticalList, ROW_HEIGHT};
+pub use message::MessageView;
 pub use navigator::Navigator;
 pub use screen::Screen;
 pub use secret_field::{SecretField, MASK_GLYPH_COUNT};
