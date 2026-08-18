@@ -27,25 +27,31 @@
 //! `.planning/decisions/2026-08-11-three-mode-testability.md`.
 //!
 //! The HTTP push server (`POST /api/sync`, `/api/status`, `/api/clear`,
-//! `/api/input`, `GET /api/screenshot`, `/api/shutdown`) keeps running in
-//! both modes exactly as before — it's how a companion (or `curl`, or the
-//! Web Vault dev harness) gets credentials onto the device; `PushSyncSource`
-//! wraps it as the app's `SyncSource`. `/api/screenshot` only does
-//! anything in headless mode (404 otherwise); `/api/input` is always
-//! accepted, but windowed mode's `WindowedInput` never drains the queue it
-//! feeds, so injecting there is a harmless no-op.
+//! `/api/input`, `GET /api/screenshot`, `GET /api/typed`, `/api/shutdown`)
+//! keeps running in both modes exactly as before — it's how a companion
+//! (or `curl`, or the Web Vault dev harness) gets credentials onto the
+//! device; `PushSyncSource` wraps it as the app's `SyncSource`.
+//! `/api/screenshot` only does anything in headless mode (404 otherwise);
+//! `/api/input` is always accepted, but windowed mode's `WindowedInput`
+//! never drains the queue it feeds, so injecting there is a harmless
+//! no-op. `/api/typed` — the M2 output-seam analog of `/api/screenshot`
+//! (bead `ai-bitwarden-hw-key-gty.5`) — works in *both* modes: it returns
+//! a JSON array of every `type_text` request's text captured so far by
+//! `platform::SharedCapturingKeyboard`, which every run of the App's
+//! `Platform::Keyboard` capability actually is, regardless of run mode.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bhk_core::input::NavIntent;
 use bhk_core::{run, App, SyncSource};
 use emulator::desktop::{DesktopStorage, PushSyncSource, SyncServer};
-use emulator::platform::{FileStorage, HostPlatform, HttpInput, MinifbSurface, SharedHeadlessSurface, WindowedInput};
+use emulator::platform::{
+    FileStorage, HeadlessSurface, HostPlatform, HttpInput, MinifbSurface, SharedCapturingKeyboard, SharedHeadlessSurface,
+    WindowedInput,
+};
 use minifb::{Window, WindowOptions};
 
 const WIDTH: u32 = 320;
@@ -104,6 +110,15 @@ fn main() {
         None
     };
 
+    // The `KeyboardOutput` capability, per `HostPlatform`'s doc comment:
+    // one `SharedCapturingKeyboard`, shared by both run modes (unlike
+    // `screenshot_surface` above, which only exists headless) — registered
+    // on `server` here for the same reason: `GET /api/typed` runs on the
+    // HTTP thread and needs to see what the render-loop thread's
+    // `type_text` calls capture.
+    let keyboard = SharedCapturingKeyboard::new();
+    server.set_typed_keyboard(keyboard.handle());
+
     std::thread::spawn(move || {
         println!("HTTP server running on http://127.0.0.1:8080");
         println!("Endpoints:");
@@ -112,6 +127,7 @@ fn main() {
         println!("  POST /api/clear - Clear credentials");
         println!("  POST /api/input - Inject a NavIntent (JSON; headless mode only takes effect)");
         println!("  GET  /api/screenshot - PNG of the current framebuffer (headless mode only)");
+        println!("  GET  /api/typed - JSON array of captured typed text (M2 output seam)");
         println!("  POST /api/shutdown - Shutdown emulator");
         loop {
             if let Err(e) = server.handle_request() {
@@ -128,34 +144,38 @@ fn main() {
 
     if args.headless {
         let surface = screenshot_surface.expect("headless mode always constructs a screenshot surface above");
-        run_headless(&mut app, &mut sync_source, kv_storage, &shutdown_signal, input_queue, surface, &args);
+        // Keep a second handle to the same `HeadlessSurface` around:
+        // `surface` itself is about to be moved into `platform`, but
+        // `--dump-png` still needs to read the final frame back out after
+        // the loop stops. Built here (rather than inside `run_headless`)
+        // so `run_headless` takes a single already-assembled `platform`
+        // instead of every one of its ingredients separately -- otherwise
+        // it clears clippy's `too_many_arguments` threshold once `keyboard`
+        // joins `storage`/`input_queue`/`surface` as a 4th `HostPlatform`
+        // ingredient.
+        let surface_handle = surface.handle();
+        let mut platform = HostPlatform::new(surface, HttpInput::new(input_queue), kv_storage, keyboard);
+        run_headless(&mut platform, &mut app, &mut sync_source, &shutdown_signal, &surface_handle, &args);
     } else {
-        run_windowed(&mut app, &mut sync_source, kv_storage, &shutdown_signal);
+        run_windowed(&mut app, &mut sync_source, kv_storage, &shutdown_signal, keyboard);
     }
 
     println!("Emulator closed.");
 }
 
 fn run_headless(
+    platform: &mut HostPlatform<SharedHeadlessSurface, HttpInput>,
     app: &mut App,
     sync_source: &mut PushSyncSource,
-    storage: FileStorage,
     shutdown_signal: &Arc<std::sync::atomic::AtomicBool>,
-    input_queue: Arc<Mutex<VecDeque<NavIntent>>>,
-    surface: SharedHeadlessSurface,
+    surface_handle: &Arc<Mutex<HeadlessSurface>>,
     args: &Args,
 ) {
-    // Keep a second handle to the same `HeadlessSurface` around: `surface`
-    // itself is about to be moved into `platform`, but `--dump-png` still
-    // needs to read the final frame back out after the loop stops.
-    let surface_handle = surface.handle();
-    let mut platform = HostPlatform::new(surface, HttpInput::new(input_queue), storage);
-
     if let Some(path) = &args.dump_png {
         // Bounded run for automated/agent verification: N frames, then dump
         // and exit.
         let mut frame = 0u32;
-        run(&mut platform, app, sync_source, FRAME_BUDGET, Some(bhk_core::DEFAULT_IDLE_TIMEOUT), || {
+        run(platform, app, sync_source, FRAME_BUDGET, Some(bhk_core::DEFAULT_IDLE_TIMEOUT), || {
             frame += 1;
             frame <= args.frames
         });
@@ -163,7 +183,7 @@ fn run_headless(
         println!("Wrote headless screenshot to {path} ({WIDTH}x{HEIGHT}, {} frame(s))", args.frames);
     } else {
         println!("Headless mode running. Drive it over HTTP: POST /api/input (NavIntent JSON), GET /api/screenshot (PNG).");
-        run(&mut platform, app, sync_source, FRAME_BUDGET, Some(bhk_core::DEFAULT_IDLE_TIMEOUT), || {
+        run(platform, app, sync_source, FRAME_BUDGET, Some(bhk_core::DEFAULT_IDLE_TIMEOUT), || {
             !shutdown_signal.load(Ordering::Relaxed)
         });
     }
@@ -174,6 +194,7 @@ fn run_windowed(
     sync_source: &mut PushSyncSource,
     storage: FileStorage,
     shutdown_signal: &Arc<std::sync::atomic::AtomicBool>,
+    keyboard: SharedCapturingKeyboard,
 ) {
     println!("Controls: Arrow Up/Down (Prev/Next), Enter (Activate), Backspace/Esc (Back)");
     println!("Window size: {}x{} ({WINDOW_SCALE}x scale)", WIDTH * WINDOW_SCALE, HEIGHT * WINDOW_SCALE);
@@ -190,7 +211,7 @@ fn run_windowed(
 
     let display = MinifbSurface::new(Rc::clone(&window), WIDTH, HEIGHT, WINDOW_SCALE);
     let input = WindowedInput::new(Rc::clone(&window));
-    let mut platform = HostPlatform::new(display, input, storage);
+    let mut platform = HostPlatform::new(display, input, storage, keyboard);
 
     println!("Emulator started!");
 

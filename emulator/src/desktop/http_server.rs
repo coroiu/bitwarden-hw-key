@@ -1,5 +1,5 @@
 use crate::desktop::DesktopStorage;
-use crate::platform::HeadlessSurface;
+use crate::platform::{CapturingKeyboard, HeadlessSurface};
 use bhk_core::input::NavIntent;
 use push_protocol::{Credential, SyncRequest, SyncResponse};
 use std::collections::VecDeque;
@@ -23,6 +23,13 @@ pub struct SyncServer {
     /// set via `set_screenshot_surface` before the server starts handling
     /// requests in headless mode. See `emulator::platform::headless_surface::SharedHeadlessSurface`.
     screenshot_surface: Option<Arc<Mutex<HeadlessSurface>>>,
+    /// The `CapturingKeyboard` `GET /api/typed` reads from, if any. Set via
+    /// `set_typed_keyboard` before the server starts handling requests —
+    /// `main.rs` registers it in both run modes (unlike
+    /// `screenshot_surface`, which only exists headless), since the
+    /// `KeyboardOutput` capability is a `SharedCapturingKeyboard` in both.
+    /// See `emulator::platform::keyboard::SharedCapturingKeyboard`.
+    typed_keyboard: Option<Arc<Mutex<CapturingKeyboard>>>,
 }
 
 impl SyncServer {
@@ -46,6 +53,7 @@ impl SyncServer {
             should_shutdown: Arc::new(AtomicBool::new(false)),
             input_queue: Arc::new(Mutex::new(VecDeque::new())),
             screenshot_surface: None,
+            typed_keyboard: None,
         })
     }
 
@@ -77,6 +85,17 @@ impl SyncServer {
         self.screenshot_surface = Some(surface);
     }
 
+    /// Registers the `CapturingKeyboard` handle `GET /api/typed` reads
+    /// from — the M2 analog of `set_screenshot_surface` above. Unlike that
+    /// method, this is meaningful in *both* run modes (there is no
+    /// windowed-only keyboard sink; see `emulator::platform::HostPlatform`'s
+    /// single `Keyboard` field), so `main.rs` calls this unconditionally.
+    /// Same single-threaded-registration caveat as `set_screenshot_surface`:
+    /// call before moving the `SyncServer` into its request-loop thread.
+    pub fn set_typed_keyboard(&mut self, keyboard: Arc<Mutex<CapturingKeyboard>>) {
+        self.typed_keyboard = Some(keyboard);
+    }
+
     /// The address the server actually bound to. Useful when binding to
     /// port 0 (an ephemeral port), e.g. in tests that don't want to
     /// hardcode/collide on 8080.
@@ -100,6 +119,7 @@ impl SyncServer {
             (&Method::Post, "/api/clear") => self.handle_clear(request),
             (&Method::Post, "/api/input") => self.handle_input(request),
             (&Method::Get, "/api/screenshot") => self.handle_screenshot(request),
+            (&Method::Get, "/api/typed") => self.handle_typed(request),
             (&Method::Post, "/api/shutdown") => self.handle_shutdown(request),
             _ => request
                 .respond(Response::from_string("Not Found").with_status_code(StatusCode(404)))
@@ -259,6 +279,47 @@ impl SyncServer {
                 .respond(Response::from_string("No frame rendered yet").with_status_code(StatusCode(503)))
                 .map_err(Into::into),
         }
+    }
+
+    /// `GET /api/typed`: returns, as a JSON array of strings, every
+    /// `type_text` request's text captured so far by the registered
+    /// `CapturingKeyboard` (see `set_typed_keyboard`), in the order it was
+    /// typed — the M2 analog of `GET /api/screenshot` for sync, and the
+    /// headless assertion point bead `ai-bitwarden-hw-key-gty.6`'s e2e test
+    /// checks against. Responds 404 if no sink is registered (should not
+    /// happen in practice — `main.rs` registers one in both run modes —
+    /// but tests exercise the case where it wasn't wired up, exactly as
+    /// `handle_screenshot` does for its own surface).
+    ///
+    /// Deliberately exact-bytes, not redacted: this is a test-only,
+    /// in-memory, localhost-only capture buffer (see this module's own
+    /// `emulator::platform::keyboard` doc comment on plaintext lifetime),
+    /// not a general logging surface — redaction happens on the *console*
+    /// echo, not here.
+    fn handle_typed(&self, request: tiny_http::Request) -> Result<(), Box<dyn Error>> {
+        let Some(keyboard) = &self.typed_keyboard else {
+            return request
+                .respond(
+                    Response::from_string("Typed capture unavailable: no keyboard sink registered")
+                        .with_status_code(StatusCode(404)),
+                )
+                .map_err(Into::into);
+        };
+
+        let captured = keyboard.lock().unwrap().captured().to_vec();
+        let json = serde_json::to_string(&captured)?;
+
+        request
+            .respond(
+                Response::from_string(json)
+                    .with_header("Content-Type: application/json".parse::<Header>().unwrap())
+                    .with_header(
+                        "Access-Control-Allow-Origin: http://localhost:4200"
+                            .parse::<Header>()
+                            .unwrap(),
+                    ),
+            )
+            .map_err(Into::into)
     }
 
     fn handle_shutdown(&self, request: tiny_http::Request) -> Result<(), Box<dyn Error>> {
