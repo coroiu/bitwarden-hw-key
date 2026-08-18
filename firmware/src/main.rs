@@ -181,6 +181,84 @@ impl SyncSource for DemoSeedSyncSource {
     }
 }
 
+// The following (through `write_reply_with_retry`) back BOTH
+// `serial_sync_rx_loop` variants below (default and `remote-verify`) --
+// gated on the same "either variant is actually compiled" condition as
+// their union, so a `usb-link-echo`/`demo-seed` build (neither variant
+// compiled) doesn't trip a dead-code warning over unused helpers.
+#[cfg(not(any(feature = "usb-link-echo", feature = "demo-seed")))]
+/// How long a single `write_timeout` attempt waits for TX ring-buffer
+/// space before [`write_reply_with_retry`] releases the link lock and
+/// retries. Mirrors `remote_verify::capture_handler`'s
+/// `WRITE_ATTEMPT_TIMEOUT_MS` (same underlying hazard).
+const REPLY_WRITE_ATTEMPT_TIMEOUT_MS: u64 = 50;
+
+#[cfg(not(any(feature = "usb-link-echo", feature = "demo-seed")))]
+/// Total time [`write_reply_with_retry`] will keep retrying a single reply
+/// before giving up and dropping it. A sync reply is always small (a CBOR
+/// `SyncAck`/`SyncNack`, at most a couple hundred bytes), so under normal
+/// conditions this finishes in well under one attempt window; this is
+/// purely a ceiling against a host that has stopped draining entirely.
+const REPLY_WRITE_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Writes `frame` to `link` using the same lock-releasing
+/// retry-with-timeout pattern `remote_verify::capture_handler` uses for
+/// the framebuffer capture path (see that function's doc comment for the
+/// on-hardware freeze this pattern exists to avoid: a `write` that blocks
+/// forever -- `UsbSerialJtagLink::write`'s `BLOCK` timeout -- while
+/// holding `SharedUsbLink`'s `Mutex` stalls every OTHER user of the link,
+/// including this very loop's own next `read_nonblocking`, which is
+/// indistinguishable from the whole device hanging).
+///
+/// Added investigating `ai-bitwarden-hw-key-1u9`: `serial_sync_rx_loop`'s
+/// reply write used to be a plain `guard.write(&frame)` (unbounded
+/// `BLOCK`), the exact shape `capture_handler`'s doc comment warns about.
+/// Confirmed on real T-Embed CC1101 hardware: after a large multi-chunk
+/// push stalled and the host gave up (its `PUSH_REPLY_TIMEOUT` elapsed and
+/// it stopped reading), the device became permanently unresponsive to
+/// even a trivial `Ping` on every later connection attempt -- consistent
+/// with the RX thread deadlocking on this exact lock while trying
+/// (forever) to write a reply nobody was reading anymore. Recovery
+/// required a full flash-triggered chip reset, not just a new host
+/// connection. Gives up and drops the reply after
+/// [`REPLY_WRITE_DEADLINE`] rather than blocking indefinitely -- a
+/// dropped reply just means the host's own `PUSH_REPLY_TIMEOUT` fires
+/// instead of getting a clean `SyncAck`/`SyncNack`, which is strictly
+/// better than wedging the device for every future connection too.
+#[cfg(not(any(feature = "usb-link-echo", feature = "demo-seed")))]
+fn write_reply_with_retry(link: &framed_log::SharedUsbLink, frame: &[u8]) {
+    let deadline = Instant::now() + REPLY_WRITE_DEADLINE;
+    let mut offset = 0;
+    while offset < frame.len() {
+        if Instant::now() >= deadline {
+            log::error!(
+                "serial-sync RX: reply write timed out ({offset}/{} byte(s) sent) -- dropping reply rather than blocking the link lock indefinitely",
+                frame.len()
+            );
+            return;
+        }
+
+        let write_result = {
+            let mut guard = link.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.write_timeout(
+                &frame[offset..],
+                esp_idf_hal::delay::TickType::new_millis(REPLY_WRITE_ATTEMPT_TIMEOUT_MS).ticks(),
+            )
+        };
+        match write_result {
+            // Mirrors `capture_handler`: still yield before retrying even
+            // on `Ok(0)`, so a full ring buffer never busy-spins re-locking
+            // `link` as fast as the CPU allows.
+            Ok(0) => std::thread::sleep(Duration::from_millis(REPLY_WRITE_ATTEMPT_TIMEOUT_MS)),
+            Ok(n) => offset += n,
+            Err(e) => {
+                log::error!("serial-sync RX: reply write failed: {e:?}");
+                return;
+            }
+        }
+    }
+}
+
 /// The device-side half of WS3b's serial-sync RX loop (bead
 /// `ai-bitwarden-hw-key-2ox.3`): feeds bytes read off the shared
 /// `UsbSerialJtagLink` into `receiver.feed`, and writes back whatever
@@ -193,12 +271,13 @@ impl SyncSource for DemoSeedSyncSource {
 /// `receiver.feed` can block on nothing itself, but this keeps a slow or
 /// misbehaving host completely decoupled from frame timing regardless.
 ///
-/// `link` is locked ONLY around the `read_nonblocking`/`write` calls
-/// themselves, never across `receiver.feed` -- the same lock-ordering rule
-/// the `usb-link-echo` harness's loop documents (this link is also shared
-/// with `board::framed_log`'s logger, and `feed` never logs internally
-/// today, but keeping the lock scope minimal here is the correct
-/// discipline regardless of what happens to log inside `feed` later).
+/// `link` is locked ONLY around the `read_nonblocking`/`write_timeout`
+/// calls themselves, never across `receiver.feed` -- the same
+/// lock-ordering rule the `usb-link-echo` harness's loop documents (this
+/// link is also shared with `board::framed_log`'s logger, and `feed`
+/// never logs internally today, but keeping the lock scope minimal here
+/// is the correct discipline regardless of what happens to log inside
+/// `feed` later).
 #[cfg(all(not(feature = "remote-verify"), not(any(feature = "usb-link-echo", feature = "demo-seed"))))]
 fn serial_sync_rx_loop(mut receiver: SerialSyncReceiver, link: framed_log::SharedUsbLink) -> ! {
     // 2048, not 512 (ai-bitwarden-hw-key-1u9): matches
@@ -235,13 +314,7 @@ fn serial_sync_rx_loop(mut receiver: SerialSyncReceiver, link: framed_log::Share
 
             for reply in receiver.feed(bytes, Instant::now()) {
                 let frame = encode_reply(&reply);
-                let write_result = {
-                    let mut guard = link.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.write(&frame)
-                };
-                if let Err(e) = write_result {
-                    log::error!("serial-sync RX: reply write failed: {e:?}");
-                }
+                write_reply_with_retry(&link, &frame);
             }
 
             if drained {
@@ -350,13 +423,7 @@ fn serial_sync_rx_loop(
 
             for reply in replies {
                 let frame = encode_reply(&reply);
-                let write_result = {
-                    let mut guard = link.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.write(&frame)
-                };
-                if let Err(e) = write_result {
-                    log::error!("serial-sync RX: reply write failed: {e:?}");
-                }
+                write_reply_with_retry(&link, &frame);
             }
 
             if drained {

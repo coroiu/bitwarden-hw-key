@@ -297,6 +297,20 @@ const USB_SERIAL_BAUD_RATE: u32 = 115_200;
 /// buffer limit.
 const SYNC_CHUNK_LEN: usize = 1024;
 
+/// How many bytes `UsbSerialTransport::push` writes per OS-level write
+/// call before pausing [`PACING_INTER_PIECE_DELAY`] -- see that write
+/// loop's doc comment for the real-hardware byte loss this pacing was
+/// added to fix (ai-bitwarden-hw-key-1u9). Deliberately smaller than
+/// `SYNC_CHUNK_LEN` itself: pacing needs to break up bursts within a
+/// single chunk's bytes too, not just between chunks.
+const PACING_PIECE_LEN: usize = 512;
+
+/// Pause between each [`PACING_PIECE_LEN`]-byte piece `push` writes.
+/// Comfortably longer than the firmware's 10ms RX poll tick
+/// (`main.rs::serial_sync_rx_loop`), giving the device a real chance to
+/// drain what was just written before more arrives.
+const PACING_INTER_PIECE_DELAY: Duration = Duration::from_millis(15);
+
 /// How long `UsbSerialTransportProvider::connect`'s Ping/Pong handshake
 /// waits for a `Pong` before giving up. A Ping/Pong round trip only proves
 /// the link layer is alive and does no real work on the device side, so
@@ -611,9 +625,31 @@ where
         let wire = encode_push_frames(request, SYNC_CHUNK_LEN)?;
 
         let mut port = self.port.lock().await;
-        port.write_all(&wire).await.map_err(|err| {
-            TransportError::Unreachable(format!("failed to write sync frames: {err}"))
-        })?;
+        // Paced write, NOT a single `write_all(&wire)` -- confirmed on real
+        // T-Embed CC1101 hardware (ai-bitwarden-hw-key-1u9): an unpaced
+        // write_all of a multi-chunk sync (tens of KB) reliably reassembled
+        // short on the device side (e.g. "reassembled 5607 bytes but
+        // SyncBegin declared 7655", a loss of exactly one local-read-
+        // buffer's worth of bytes), even after widening the device's
+        // USB-Serial-JTAG RX ring buffer -- the OS-level USB write from
+        // this host simply outruns whatever the device can absorb between
+        // its 10ms poll ticks. Writing in small `PACING_PIECE_LEN` pieces
+        // with a `PACING_INTER_PIECE_DELAY` pause between each -- rather
+        // than one unpaced burst -- eliminated the loss in repeated
+        // real-hardware runs at both 30 and 60 credentials (the sizes that
+        // previously lost bytes). This does NOT fix every real-hardware
+        // failure mode found investigating this bead: a sync large enough
+        // to make the device exhaust heap while reassembling/decoding the
+        // blob crashes and reboots it regardless of write pacing (see the
+        // bead's comments and the follow-up this finding produced) --
+        // pacing only addresses the transport-level byte-loss failure
+        // mode, not a device-side memory ceiling.
+        for chunk in wire.chunks(PACING_PIECE_LEN) {
+            port.write_all(chunk).await.map_err(|err| {
+                TransportError::Unreachable(format!("failed to write sync frames: {err}"))
+            })?;
+            tokio::time::sleep(PACING_INTER_PIECE_DELAY).await;
+        }
 
         read_until(&mut *port, PUSH_REPLY_TIMEOUT, |frame| {
             if frame.msg_type == MessageType::SyncAck {
@@ -1157,6 +1193,77 @@ mod tests {
             // present.
             let provider = UsbSerialTransportProvider::new();
             let _ = provider.list_targets();
+        }
+
+        /// True end-to-end against a REAL T-Embed CC1101 (the gap the doc
+        /// comment on this `mod usb_serial` block calls out as WS6's job) --
+        /// written while investigating `ai-bitwarden-hw-key-1u9`. Makes a
+        /// real Ping/Pong handshake, then a real `push()`, over a real
+        /// `/dev/cu.usbmodem*` port. `#[ignore]`d by default (same
+        /// convention as `bogus_credentials_login_maps_to_401` in
+        /// `src/lib.rs` for the other kind of "needs something outside this
+        /// process" test) -- CI has no board plugged in. Run manually with
+        /// the board connected and nothing else holding the port:
+        /// `SYNC_TEST_PORT=/dev/cu.usbmodem101 cargo test --test-threads=1 -- --ignored real_hardware_push_survives_a_multi_chunk_sync`
+        ///
+        /// Deliberately generates enough credentials that the encoded CBOR
+        /// blob spans several `SYNC_CHUNK_LEN` (1024B) chunks -- a
+        /// single-chunk push was never the reported failure mode; this
+        /// exercises the actual multi-chunk burst the byte-loss bug this
+        /// bead found and fixed (see `push`'s pacing doc comment) was
+        /// about. This test proves the device-to-host sync PROTOCOL
+        /// round-trips over the real link; it does not (and cannot, from
+        /// this crate) drive a real Bitwarden login -- see this bead's
+        /// comments for why that's out of scope here, and for the
+        /// separate confirmation that the credential list actually
+        /// renders on the physical panel afterward.
+        ///
+        /// Default count (50) is deliberately within the range confirmed
+        /// safe on real hardware -- see this bead's comments for a SEPARATE,
+        /// unresolved finding: somewhere between 60 and 80 credentials with
+        /// these field lengths, the device's own heap allocation fails
+        /// ("memory allocation of 32768 bytes failed", captured from a real
+        /// boot-log transcript) and it aborts and reboots, regardless of
+        /// write pacing. `SYNC_TEST_CRED_COUNT` is overridable (e.g. to `1`
+        /// for the single-chunk case, or higher to deliberately reproduce
+        /// that crash) for anyone following up on that finding, but running
+        /// this test with a value known to cross that threshold WILL reboot
+        /// the board.
+        #[tokio::test]
+        #[ignore = "needs a real T-Embed plugged in; see doc comment for how to run it"]
+        async fn real_hardware_push_survives_a_multi_chunk_sync() {
+            let port = std::env::var("SYNC_TEST_PORT")
+                .unwrap_or_else(|_| "/dev/cu.usbmodem101".to_string());
+
+            let provider = UsbSerialTransportProvider::new();
+            let transport = provider
+                .connect(&port)
+                .await
+                .unwrap_or_else(|err| panic!("failed to connect/handshake with {port}: {err}"));
+
+            let cred_count: usize = std::env::var("SYNC_TEST_CRED_COUNT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(50);
+            let credentials: Vec<Credential> = (0..cred_count)
+                .map(|i| Credential {
+                    id: Uuid::new_v4(),
+                    name: format!("Test Service {i} - a moderately long display name"),
+                    username: format!("user{i}@example.com"),
+                    password: format!("Sup3r-S3cr3t-P@ssw0rd-Number-{i}-XyzAbc123"),
+                    uri: Some(format!("https://service-{i}.example.com/login")),
+                    notes: Some("Some notes text to pad out the payload a bit more.".to_string()),
+                })
+                .collect();
+            let request = SyncRequest { credentials };
+
+            let response = transport
+                .push(&request)
+                .await
+                .unwrap_or_else(|err| panic!("push to real device failed: {err}"));
+
+            assert_eq!(response.synced, cred_count);
+            assert_eq!(response.status, "ok");
         }
     }
 }

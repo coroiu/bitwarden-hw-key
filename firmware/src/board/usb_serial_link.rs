@@ -187,13 +187,26 @@ impl<'d> UsbSerialJtagLink<'d> {
     /// `esp_idf_hal::delay::BLOCK`) until the underlying USB-CDC TX buffer
     /// has accepted all of them.
     ///
-    /// This is a deliberate choice, not an oversight: `write` is only ever
-    /// called from the sync-receive path (never the display render loop),
-    /// and a bounded/partial-write API would just push the same
-    /// retry-until-complete loop onto every caller for no benefit -- there
-    /// is no meaningful action to take on a partial USB-CDC write. Ties
-    /// up whatever task calls it while the host isn't draining the RX
-    /// buffer; do not call this from the render loop.
+    /// **Do not call this from anything a real host connection can stall,
+    /// including the sync-reply path** -- confirmed on real T-Embed CC1101
+    /// hardware (`ai-bitwarden-hw-key-1u9`): `main.rs`'s
+    /// `serial_sync_rx_loop` used to reply via this method, and a host that
+    /// gave up on a stalled multi-chunk push (its own timeout elapsed, it
+    /// stopped reading) left the device permanently unresponsive to even a
+    /// trivial `Ping` on every later connection, because this call blocked
+    /// forever while holding `SharedUsbLink`'s lock, wedging every other
+    /// user of the link (the RX loop's own next read, the framed logger)
+    /// too. The RX loop now uses [`Self::write_timeout`] in a
+    /// lock-releasing retry loop instead (`main.rs`'s
+    /// `write_reply_with_retry`), the same fix already applied to the
+    /// framebuffer capture path (bead ai-bitwarden-hw-key-2ox.5) -- see
+    /// that fix's doc comment for the general pattern. This method is only
+    /// still used by the `usb-link-echo` Phase-B test harness, which has no
+    /// real host-can-abandon-mid-transfer scenario to wedge on. Kept
+    /// (rather than deleted) for that harness and any future caller that
+    /// genuinely wants "block until sent, no partial-write handling" for a
+    /// context where stalling this thread has no downstream cost.
+    #[cfg_attr(not(feature = "usb-link-echo"), allow(dead_code))]
     pub fn write(&mut self, bytes: &[u8]) -> Result<usize, EspError> {
         self.driver.write(bytes, esp_idf_hal::delay::BLOCK)
     }
