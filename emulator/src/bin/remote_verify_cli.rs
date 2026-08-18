@@ -72,7 +72,7 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  remote_verify_cli <port> ping\n  remote_verify_cli <port> inject <next|prev|activate|back|nextn:N>\n  remote_verify_cli <port> sync-smoke-test\n\nNote: screenshot capture is deferred, see bead ai-bitwarden-hw-key-zmu."
+        "usage:\n  remote_verify_cli <port> ping\n  remote_verify_cli <port> inject <next|prev|activate|back|nextn:N>\n  remote_verify_cli <port> sync-smoke-test\n  remote_verify_cli <port> framebuffer-request-safety-check\n\nNote: screenshot capture is deferred, see bead ai-bitwarden-hw-key-zmu."
     );
     std::process::exit(2);
 }
@@ -290,6 +290,24 @@ fn run_screenshot(_io: &mut PortIo, _out_path: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// Sends a raw `FramebufferRequest` (expecting no reply -- see
+/// `board::remote_verify`'s module doc: it's now a logged no-op) and then
+/// immediately reuses [`run_ping`] on the same connection to confirm the
+/// device is still alive and answering afterward. A dedicated regression
+/// check for the exact failure this bead found on real hardware (a
+/// `FramebufferRequest` reboot-looping the device) -- distinct from
+/// `screenshot`, which no longer talks to the device at all.
+fn run_framebuffer_request_safety_check(io: &mut PortIo) -> ExitCode {
+    let request = encode_frame(MessageType::FramebufferRequest, 0, &[])
+        .expect("empty FramebufferRequest payload never exceeds MAX_PAYLOAD_LEN");
+    if let Err(e) = io.write_frame(&request) {
+        eprintln!("write failed: {e}");
+        return ExitCode::FAILURE;
+    }
+    println!("FramebufferRequest sent (no reply expected); confirming the device is still alive via Ping...");
+    run_ping(io)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
@@ -313,6 +331,7 @@ fn main() -> ExitCode {
             run_inject(&mut io, parse_intent(intent_arg))
         }
         "sync-smoke-test" => run_sync_smoke_test(&mut io),
+        "framebuffer-request-safety-check" => run_framebuffer_request_safety_check(&mut io),
         "screenshot" => {
             let Some(out_path) = args.get(3) else { usage() };
             run_screenshot(&mut io, out_path)
