@@ -5,7 +5,7 @@
 //! # A safe HAL wrapper DOES exist -- correcting the WS2 dispatch assumption
 //!
 //! The WS2 dispatch (bead `ai-bitwarden-hw-key-2ox.2`) assumed "no known
-//! safe esp-idf-hal wrapper exists for usb_serial_jtag" and expected raw
+//! safe esp-idf-hal wrapper exists for `usb_serial_jtag`" and expected raw
 //! `esp-idf-svc::sys` FFI (`usb_serial_jtag_driver_install` /
 //! `_read_bytes` / `_write_bytes`) to be hand-rolled here. That assumption
 //! was WRONG as of `esp-idf-hal` 0.45.2 (confirmed by reading
@@ -39,12 +39,12 @@
 //! # What this module does NOT do
 //!
 //! - It does not touch `main.rs`'s run-loop wiring (main.rs:178-185) --
-//!   that's WS3b (`ai-bitwarden-hw-key-2ox.3`)'s job.
+//!   that's `WS3b` (`ai-bitwarden-hw-key-2ox.3`)'s job.
 //! - It does not touch the ESP-IDF console / `CONFIG_ESP_CONSOLE_*`
 //!   sdkconfig -- that's this bead's own Phase C, gated on Phase B passing
 //!   first.
 //! - It does not decode `device-link` frames -- it is a raw byte pipe;
-//!   `device-link`'s framing is a WS3b/Phase-C concern.
+//!   `device-link`'s framing is a `WS3b`/Phase-C concern.
 //!
 //! # Hardware verification status
 //!
@@ -75,7 +75,7 @@ use esp_idf_hal::usb_serial::{UsbSerialConfig, UsbSerialDriver, USB_SERIAL};
 /// `#[allow(dead_code)]` on this type and its impl block: only
 /// constructed today by `main.rs`'s `#[cfg(feature = "usb-link-echo")]`
 /// harness (WS2 Phase B) -- the default build doesn't yet wire this into
-/// the real app (that's WS3b, bead ai-bitwarden-hw-key-2ox.3), so a
+/// the real app (that's `WS3b`, bead ai-bitwarden-hw-key-2ox.3), so a
 /// default (non-`usb-link-echo`) build genuinely never constructs one.
 #[allow(dead_code)]
 pub struct UsbSerialJtagLink<'d> {

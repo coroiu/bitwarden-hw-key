@@ -56,6 +56,14 @@ usb-link-echo = []
 
 [dependencies]
 bhk-core = { path = "../core" }
+# WS2 Phase C (bead ai-bitwarden-hw-key-2ox.2): `board::framed_log` frames
+# `log` crate records as `device_link::MessageType::Log` messages instead
+# of letting them hit the ESP-IDF console as raw text sharing the same
+# USB-Serial-JTAG byte stream as real sync/framebuffer data. Path dep, no
+# added transitive weight beyond what device-link itself needs (serde,
+# ciborium, crc, push-protocol) -- all already proven to build for this
+# xtensa target via bhk-core's own dependency graph or push-protocol.
+device-link = { path = "../device-link" }
 log = { version = "0.4", default-features = false }
 embedded-graphics = "0.8.1"
 esp-idf-svc = { version = "0.51", default-features = false }

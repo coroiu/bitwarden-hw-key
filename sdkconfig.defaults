@@ -49,3 +49,34 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=32768
 # Workaround for https://github.com/espressif/esp-idf/issues/7631
 #CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=n
 #CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=n
+
+# WS2 Phase C (bead ai-bitwarden-hw-key-2ox.2, M1.5 Phase 2 USB-serial
+# sync): route the ESP-IDF console (ROM/bootloader boot banner, plus any
+# C-level ESP_LOGx output this project doesn't otherwise produce) through
+# the ESP32-S3's native USB-Serial-JTAG peripheral -- the SAME physical
+# port/pins (GPIO19/20) `board::usb_serial_link::UsbSerialJtagLink` uses
+# for the actual host<->device byte transport, and the same port
+# espflash/`cargo run` already use to flash and monitor this board (no
+# external USB-UART bridge chip on the T-Embed CC1101).
+#
+# Setting this EXPLICITLY rather than relying on whatever ESP-IDF
+# v5.3.3's Kconfig default resolves to for esp32s3: this exact value is
+# what was ALREADY empirically in effect before this line existed --
+# confirmed on real hardware (Phase B) by seeing the ROM boot banner and
+# `app_init`/`boot` log lines arrive over /dev/cu.usbmodem101 with zero
+# sdkconfig change. Pinning it here makes that behavior a documented,
+# version-bump-proof fact instead of an implicit default this project
+# happens to currently get for free.
+#
+# This does NOT, by itself, cause any conflict with
+# `UsbSerialJtagLink::new`'s own `usb_serial_jtag_driver_install` call --
+# also confirmed on real hardware (Phase B): the install succeeded and
+# the app's own raw echo/heartbeat traffic and the console's boot-time
+# text coexisted on the wire without either side erroring. What DOES
+# still share the wire as raw (unframed) text is exactly what
+# `device_link::decoder::Decoder`'s "resync past boot text" design
+# exists to tolerate: the one-time ROM/bootloader banner before
+# `app_main()` runs. Everything this project's own Rust code logs after
+# that point goes out as a framed `MessageType::Log` message instead, via
+# `board::framed_log` (WS2 Phase C) -- see that module's doc comment.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y

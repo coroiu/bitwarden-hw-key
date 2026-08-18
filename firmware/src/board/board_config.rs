@@ -181,15 +181,15 @@ pub struct BoardPeripherals {
     /// ESP32-S3 silicon itself (GPIO19/GPIO20), not by this board's wiring
     /// -- but included here anyway because `Peripherals::take()` is a
     /// process-wide singleton and this is the only place in `firmware`
-    /// that calls it; any consumer needing these fields (WS3b's main.rs
+    /// that calls it; any consumer needing these fields (`WS3b`'s main.rs
     /// wiring) must get them from this same struct.
     ///
     /// `#[allow(dead_code)]`: genuinely unread today -- the default
     /// (non-harness) `main()` doesn't construct a `UsbSerialJtagLink` yet
-    /// (WS3b, bead ai-bitwarden-hw-key-2ox.3), and the `usb-link-echo`
+    /// (`WS3b`, bead ai-bitwarden-hw-key-2ox.3), and the `usb-link-echo`
     /// Phase B harness deliberately bypasses `BoardPeripherals` entirely
     /// (see `main.rs`'s harness doc comment) in favor of its own
-    /// `Peripherals::take()`. Not dead code to delete -- WS3b needs it.
+    /// `Peripherals::take()`. Not dead code to delete -- `WS3b` needs it.
     #[allow(dead_code)]
     pub usb_serial: USB_SERIAL,
     #[allow(dead_code)]

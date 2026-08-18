@@ -16,6 +16,7 @@
 
 pub mod board_config;
 pub mod clock;
+pub mod framed_log;
 pub mod nvs_storage;
 pub mod platform;
 pub mod rotary_input;

@@ -28,18 +28,37 @@
 
 mod board;
 
+// `Infallible`/`SyncSource`/`VaultItem`: used by `NoSyncSource` and/or
+// `DemoSeedSyncSource` below, both gated the same way -- needed whenever
+// `usb-link-echo` is off (the default `main`'s `NoSyncSource` path), OR
+// whenever `demo-seed` is on regardless of `usb-link-echo` (though
+// combining the two is not a meaningful configuration in practice, since
+// `usb-link-echo` replaces `main` wholesale and never looks at any
+// `SyncSource`).
+#[cfg(any(not(feature = "usb-link-echo"), feature = "demo-seed"))]
 use std::convert::Infallible;
-use std::time::Duration;
 
-use bhk_core::{run, App, SyncSource, VaultItem};
+#[cfg(any(not(feature = "usb-link-echo"), feature = "demo-seed"))]
+use bhk_core::{SyncSource, VaultItem};
+// This whole block is only used by the default (non-harness) `main` below
+// -- gated the same way so a `usb-link-echo` build (which replaces `main`
+// entirely with its own, unrelated imports/consts, see that `fn main`'s
+// doc comment) doesn't warn about every one of these being unused.
+#[cfg(not(feature = "usb-link-echo"))]
+use std::time::Duration;
+#[cfg(not(feature = "usb-link-echo"))]
+use bhk_core::{run, App};
+#[cfg(not(feature = "usb-link-echo"))]
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::sys::EspError;
 
+#[cfg(not(feature = "usb-link-echo"))]
 use crate::board::{BoardPeripherals, BoardPlatform, NvsStorage, RotaryEncoderInput, St7789Surface, DISPLAY_HEIGHT, DISPLAY_WIDTH};
 
 /// ~30fps, matching the emulator's `FRAME_BUDGET` — no product reason yet
 /// for the two to differ (no animation, nothing latency-sensitive in this
 /// bead's credential-list shell).
+#[cfg(not(feature = "usb-link-echo"))]
 const FRAME_BUDGET: Duration = Duration::from_millis(33);
 
 /// Placeholder `SyncSource` until a real companion-push transport
@@ -50,11 +69,13 @@ const FRAME_BUDGET: Duration = Duration::from_millis(33);
 /// `DemoSeedSyncSource` instead (see its doc comment for why `NoSyncSource`
 /// specifically -- always-empty -- can't just have its initial items
 /// overridden), so this type would otherwise be unused dead code under
-/// that feature.
-#[cfg(not(feature = "demo-seed"))]
+/// that feature. Also `#[cfg(not(feature = "usb-link-echo"))]`: that
+/// harness replaces `main` entirely (see its doc comment) and never
+/// constructs a `SyncSource` of any kind.
+#[cfg(not(any(feature = "demo-seed", feature = "usb-link-echo")))]
 struct NoSyncSource;
 
-#[cfg(not(feature = "demo-seed"))]
+#[cfg(not(any(feature = "demo-seed", feature = "usb-link-echo")))]
 impl SyncSource for NoSyncSource {
     type Error = Infallible;
 
@@ -188,7 +209,7 @@ fn main() -> Result<(), EspError> {
     Ok(())
 }
 
-/// **PHASE B hardware test harness for WS2** (bead `ai-bitwarden-hw-key-2ox.2`),
+/// **PHASE B/C hardware test harness for WS2** (bead `ai-bitwarden-hw-key-2ox.2`),
 /// off by default behind the `usb-link-echo` cargo feature -- mirrors the
 /// `demo-seed` feature's "opt-in hardware-test aid, never part of
 /// `default`" pattern (see that feature's `Cargo.toml` doc comment), but
@@ -202,31 +223,61 @@ fn main() -> Result<(), EspError> {
 ///
 /// # What this proves (once run on real hardware)
 ///
-/// Three things, per the WS2 dispatch's Phase B requirements:
-/// 1. Host-writes-bytes -> device-reads-them -> echoes back: every chunk
-///    read via `read_nonblocking` is written back verbatim.
-/// 2. Device can proactively write bytes the host receives: a `HEARTBEAT
-///    <n>\n` line every ~1s, independent of anything the host sent.
+/// Phase B (bead comments have the hardware evidence), per the WS2
+/// dispatch's Phase B requirements:
+/// 1. Host-writes-bytes -> device-reads-them -> echoes back RAW
+///    (deliberately NOT `device_link`-framed): every chunk read via
+///    `read_nonblocking` is written back verbatim, unframed. Kept
+///    deliberately raw/unframed even after Phase C below wires up framed
+///    logging, specifically so Phase C's hardware check can confirm a
+///    pre-existing raw byte channel and the new framed `Log` channel
+///    coexist on the same wire without corrupting each other -- see
+///    Phase C's doc section.
+/// 2. Device can proactively write bytes the host receives: originally a
+///    hand-rolled `HEARTBEAT <n>\n` raw write (Phase B evidence), now
+///    (Phase C) just a `log::info!` call -- which [`board::framed_log`]
+///    turns into a proper `device_link::MessageType::Log` frame
+///    automatically, so this doubles as Phase C's "device proactively
+///    writes frames the host can decode" evidence.
 /// 3. Flash + monitor still work after this driver is installed and
-///    running: this is NOT something the code below can demonstrate by
-///    itself -- it requires actually re-running `cargo run`/`espflash
-///    flash --monitor` against a board already running this harness and
-///    observing whether it needs a manual BOOT-button reset. See the
-///    bead's comments for that evidence.
+///    running: not demonstrated by this code -- requires actually
+///    re-running `cargo run`/`espflash flash --monitor` against a board
+///    already running this harness. See the bead's comments for that
+///    evidence.
+///
+/// # Phase C: framed logging (bead `ai-bitwarden-hw-key-2ox.2`)
+///
+/// Installs [`board::framed_log`] instead of
+/// `esp_idf_svc::log::EspLogger::initialize_default()`, so every
+/// `log::info!`/`log::error!` call in this harness goes out as a framed
+/// `device_link::MessageType::Log` message over the SAME
+/// `UsbSerialJtagLink`, rather than raw ANSI-colored text sharing the
+/// byte stream with real data -- see `board::framed_log`'s doc comment
+/// for the Phase B evidence that motivated this. The `UsbSerialJtagLink`
+/// is wrapped in `Arc<Mutex<_>>` ([`board::framed_log::SharedUsbLink`])
+/// so the logger and this loop's own echo/heartbeat reads and writes
+/// serialize through the same lock instead of each independently
+/// (and unsafely) owning the driver.
+///
+/// **Lock-ordering note**: every block below that holds the `Mutex` guard
+/// releases it *before* calling any `log::` macro. `FramedUsbLogger::log`
+/// also locks the same `Mutex` -- calling a `log::` macro while already
+/// holding the guard would self-deadlock on this non-reentrant
+/// `std::sync::Mutex`.
 ///
 /// Building this (compiling for xtensa) does NOT by itself confirm any of
 /// the above -- see `board::usb_serial_link`'s doc comment on
-/// "Hardware verification status".
+/// "Hardware verification status", and this bead's comments for what has
+/// and hasn't been confirmed on real hardware.
 #[cfg(feature = "usb-link-echo")]
 fn main() -> Result<(), EspError> {
+    use crate::board::framed_log::SharedUsbLink;
     use crate::board::UsbSerialJtagLink;
     use esp_idf_hal::peripherals::Peripherals;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     esp_idf_svc::sys::link_patches();
-    esp_idf_svc::log::EspLogger::initialize_default();
-
-    log::info!("usb-link-echo harness starting (WS2 Phase B hardware check, bead ai-bitwarden-hw-key-2ox.2)");
 
     // Deliberately NOT `BoardPeripherals::take()`: this harness has no
     // display/encoder/storage to initialize, and taking only exactly what
@@ -238,21 +289,20 @@ fn main() -> Result<(), EspError> {
     // no double-take conflict between them.
     let peripherals = Peripherals::take()?;
 
-    let mut link = match UsbSerialJtagLink::new(peripherals.usb_serial, peripherals.pins.gpio19, peripherals.pins.gpio20) {
-        Ok(link) => {
-            log::info!("UsbSerialJtagLink::new succeeded -- driver installed");
-            link
-        }
+    let link = match UsbSerialJtagLink::new(peripherals.usb_serial, peripherals.pins.gpio19, peripherals.pins.gpio20) {
+        Ok(link) => link,
         Err(e) => {
-            // Deliberately do NOT panic: a panic here reboots the board
-            // (ESP-IDF's default panic handler), which would look like a
-            // boot loop on the monitor rather than a clear, readable
-            // error -- and per the WS2 dispatch, a failure here (e.g. the
-            // console already owning this peripheral) is itself a
-            // meaningful Phase B result to observe, not a bug to recover
-            // from. Loop forever re-logging so `espflash monitor` has a
-            // stable, repeated line to show regardless of when the human
-            // attaches it.
+            // Can't install the framed logger without a working link --
+            // fall back to the plain EspLogger so this failure is at
+            // least visible as raw text, then loop forever re-reporting
+            // it. Deliberately do NOT panic: a panic here reboots the
+            // board (ESP-IDF's default panic handler), which would look
+            // like a boot loop on the monitor rather than a clear,
+            // readable error -- and per the WS2 dispatch, a failure here
+            // (e.g. the console already owning this peripheral) is itself
+            // a meaningful Phase B result to observe, not a bug to
+            // recover from.
+            esp_idf_svc::log::EspLogger::initialize_default();
             loop {
                 log::error!("UsbSerialJtagLink::new FAILED: {e:?} -- driver install did not succeed, see bead ai-bitwarden-hw-key-2ox.2");
                 std::thread::sleep(Duration::from_secs(2));
@@ -260,31 +310,53 @@ fn main() -> Result<(), EspError> {
         }
     };
 
+    let shared: SharedUsbLink = Arc::new(Mutex::new(link));
+    crate::board::framed_log::install(Arc::clone(&shared), log::LevelFilter::Info)
+        .expect("framed_log::install must only be called once per process, and nothing else installs a logger first in this binary");
+
+    log::info!("usb-link-echo harness starting (WS2 Phase B+C hardware check, bead ai-bitwarden-hw-key-2ox.2) -- this line itself is the first framed Log message");
+
     let mut buf = [0u8; 256];
     let mut last_heartbeat = Instant::now();
     let mut heartbeat_count: u64 = 0;
     let heartbeat_period = Duration::from_secs(1);
 
     loop {
-        // Point 1: echo whatever the host sent, verbatim.
-        match link.read_nonblocking(&mut buf) {
+        // Point 1: echo whatever the host sent, verbatim and RAW (not
+        // device_link-framed -- see this fn's doc comment on why that's
+        // deliberate). Lock is held only across the read/write calls
+        // themselves, never across a `log::` call (see the doc comment's
+        // lock-ordering note).
+        let read_result = {
+            let mut guard = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.read_nonblocking(&mut buf)
+        };
+        match read_result {
             Ok(0) => {}
             Ok(n) => {
                 log::info!("rx {n} byte(s): {:02x?}", &buf[..n]);
-                if let Err(e) = link.write(&buf[..n]) {
+                let write_result = {
+                    let mut guard = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.write(&buf[..n])
+                };
+                if let Err(e) = write_result {
                     log::error!("echo write failed: {e:?}");
                 }
             }
             Err(e) => log::error!("read_nonblocking failed: {e:?}"),
         }
 
-        // Point 2: device-initiated write, independent of host input.
+        // Point 2: device-initiated write, independent of host input --
+        // now just a log line, which `board::framed_log` turns into a
+        // framed `MessageType::Log` message (Phase C evidence) instead of
+        // Phase B's hand-rolled raw `HEARTBEAT` write.
         if last_heartbeat.elapsed() >= heartbeat_period {
             heartbeat_count += 1;
-            let line = format!("HEARTBEAT {heartbeat_count} connected={}\n", link.is_connected());
-            if let Err(e) = link.write(line.as_bytes()) {
-                log::error!("heartbeat write failed: {e:?}");
-            }
+            let connected = {
+                let guard = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.is_connected()
+            };
+            log::info!("HEARTBEAT {heartbeat_count} connected={connected}");
             last_heartbeat = Instant::now();
         }
 
