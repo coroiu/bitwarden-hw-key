@@ -12,6 +12,7 @@ Quick reference for all architectural and technical decisions made in this proje
 
 | Date | Title | Status | File |
 |------|-------|--------|------|
+| 2026-08-18 | M2 BLE HID Output Seam and NimBLE Integration | Accepted | [2026-08-18-m2-ble-hid-output-seam.md](2026-08-18-m2-ble-hid-output-seam.md) |
 | 2026-08-18 | Home Menu Information Architecture: Introducing Top-Level Menu Root | Accepted | [2026-08-18-home-menu-information-architecture.md](2026-08-18-home-menu-information-architecture.md) |
 | 2026-08-17 | Device-Link Serial Framing Protocol and Multiplexed Message Types | Accepted | [2026-08-17-device-link-serial-framing-protocol.md](2026-08-17-device-link-serial-framing-protocol.md) |
 | 2026-08-17 | Phase 2 Device USB Transport: USB-Serial-JTAG First, Defer TinyUSB to M2 | Accepted | [2026-08-17-phase2-usb-transport-jtag-first.md](2026-08-17-phase2-usb-transport-jtag-first.md) |

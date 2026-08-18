@@ -137,7 +137,8 @@ All workstreams delivering the core goal are MERGED and hardware-confirmed on th
 **Decision**: [2026-08-12-web-companion-local-server.md](./decisions/2026-08-12-web-companion-local-server.md)
 
 ### M2: Type it (portable vault payoff)
-- **Credential output over BLE HID** (DECIDED 2026-08-17). Rationale: USB HID requires TinyUSB and the irreversible USB_PHY_SEL eFuse burn, losing the normal flash/monitor development path on the board (see [2026-08-17-phase2-usb-transport-jtag-first.md](./decisions/2026-08-17-phase2-usb-transport-jtag-first.md)). BLE HID avoids this entirely. Important consequence: Phase 2 USB-Serial-JTAG sync transport is now durable (vault sync over USB-serial and typing over BLE are independent transports with no shared-PHY conflict), rather than a temporary bridge to a TinyUSB composite. Note: for historical context, earlier drafts considered USB HID the primary demo path; that was before the eFuse irreversibility became clear. BLE HID's own forward work (pairing, bonding, BLE stack e.g. esp32-nimble) is anticipated in M4.
+- **Credential output over BLE HID** (DECIDED 2026-08-17). Rationale: USB HID requires TinyUSB and the irreversible USB_PHY_SEL eFuse burn, losing the normal flash/monitor development path on the board (see [2026-08-17-phase2-usb-transport-jtag-first.md](./decisions/2026-08-17-phase2-usb-transport-jtag-first.md)). BLE HID avoids this entirely. Important consequence: Phase 2 USB-Serial-JTAG sync transport is now durable (vault sync over USB-serial and typing over BLE are independent transports with no shared-PHY conflict), rather than a temporary bridge to a TinyUSB composite. Note: for historical context, earlier drafts considered USB HID the primary demo path; that was before the eFuse irreversibility became clear.
+- **Pairing and bonding** are part of M2 (hard prerequisite for typing to work end-to-end). Basic unhardened pairing and NimBLE LTK persistence via NVS are in-scope. Only hardening (flash-encrypted bond store, polished reconnection UX, security audit) is deferred to M4. See [2026-08-18-m2-ble-hid-output-seam.md](./decisions/2026-08-18-m2-ble-hid-output-seam.md).
 - Companion app continues to push fresh vault data as needed.
 - Desktop simulation of typing for the emulated run modes.
 - *Done when:* unlock, browse, type a credential into a real login form, end to end. This is the demo.
@@ -147,8 +148,8 @@ All workstreams delivering the core goal are MERGED and hardware-confirmed on th
 - *Done when:* register and authenticate with a passkey on a test site.
 
 ### M4: Security & product-readiness (forward-looking)
-- Encryption at rest, auto-lock, session-key unlock optimization, pairing/bonding.
-- Not hardened or audited now; the goal is to not design these out.
+- Encryption at rest, auto-lock, session-key unlock optimization, pairing/bonding hardening (flash-encrypted bond store, polished reconnection UX, security audit).
+- Basic pairing and bonding functionality is delivered in M2; this milestone hardens and audits those systems. Not audited now; the goal is to not design these out.
 
 ## Open Questions & Risks
 
