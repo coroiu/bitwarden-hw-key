@@ -71,9 +71,10 @@
 //!   corrected to the CC1101's actual wiring (bead ekd) but the encoder
 //!   itself has not yet been hardware-exercised.
 
-use esp_idf_hal::gpio::{AnyOutputPin, Gpio0, Gpio4, Gpio5};
+use esp_idf_hal::gpio::{AnyOutputPin, Gpio0, Gpio19, Gpio20, Gpio4, Gpio5};
 use esp_idf_hal::peripherals::Peripherals;
 use esp_idf_hal::spi::SPI2;
+use esp_idf_hal::usb_serial::USB_SERIAL;
 
 /// The T-Embed's rotary encoder quadrature pins.
 ///
@@ -173,6 +174,28 @@ pub struct BoardPeripherals {
     pub encoder_pin_a: Gpio4,
     pub encoder_pin_b: Gpio5,
     pub encoder_button: Gpio0,
+    /// The ESP32-S3's dedicated USB-Serial-JTAG peripheral, for
+    /// `board::usb_serial_link::UsbSerialJtagLink` (bead
+    /// `ai-bitwarden-hw-key-2ox.2`, WS2). Not a T-Embed-specific pin
+    /// choice -- `usb_serial`/`usb_d_minus`/`usb_d_plus` are fixed by the
+    /// ESP32-S3 silicon itself (GPIO19/GPIO20), not by this board's wiring
+    /// -- but included here anyway because `Peripherals::take()` is a
+    /// process-wide singleton and this is the only place in `firmware`
+    /// that calls it; any consumer needing these fields (WS3b's main.rs
+    /// wiring) must get them from this same struct.
+    ///
+    /// `#[allow(dead_code)]`: genuinely unread today -- the default
+    /// (non-harness) `main()` doesn't construct a `UsbSerialJtagLink` yet
+    /// (WS3b, bead ai-bitwarden-hw-key-2ox.3), and the `usb-link-echo`
+    /// Phase B harness deliberately bypasses `BoardPeripherals` entirely
+    /// (see `main.rs`'s harness doc comment) in favor of its own
+    /// `Peripherals::take()`. Not dead code to delete -- WS3b needs it.
+    #[allow(dead_code)]
+    pub usb_serial: USB_SERIAL,
+    #[allow(dead_code)]
+    pub usb_d_minus: Gpio19,
+    #[allow(dead_code)]
+    pub usb_d_plus: Gpio20,
 }
 
 impl BoardPeripherals {
@@ -198,6 +221,9 @@ impl BoardPeripherals {
             encoder_pin_a: p.pins.gpio4,
             encoder_pin_b: p.pins.gpio5,
             encoder_button: p.pins.gpio0,
+            usb_serial: p.usb_serial,
+            usb_d_minus: p.pins.gpio19,
+            usb_d_plus: p.pins.gpio20,
         })
     }
 }

@@ -1,0 +1,154 @@
+//! Raw byte transport over the ESP32-S3's dedicated USB-Serial-JTAG
+//! peripheral (fixed pins GPIO19/GPIO20), for WS2 of epic
+//! `ai-bitwarden-hw-key-2ox` (M1.5 Phase 2: USB-serial vault sync).
+//!
+//! # A safe HAL wrapper DOES exist -- correcting the WS2 dispatch assumption
+//!
+//! The WS2 dispatch (bead `ai-bitwarden-hw-key-2ox.2`) assumed "no known
+//! safe esp-idf-hal wrapper exists for usb_serial_jtag" and expected raw
+//! `esp-idf-svc::sys` FFI (`usb_serial_jtag_driver_install` /
+//! `_read_bytes` / `_write_bytes`) to be hand-rolled here. That assumption
+//! was WRONG as of `esp-idf-hal` 0.45.2 (confirmed by reading
+//! `esp-idf-hal-0.45.2/src/usb_serial.rs` from the local registry cache,
+//! `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/`): it ships
+//! `esp_idf_hal::usb_serial::UsbSerialDriver`, a safe wrapper around
+//! exactly those three FFI calls (`driver_install` in `new`,
+//! `read_bytes`/`write_bytes` in `read`/`write`, `driver_uninstall` in
+//! `Drop`), gated on `#[cfg(esp_idf_soc_usb_serial_jtag_supported)]` (true
+//! for ESP32-S3) and exposed as `Peripherals::take()?.usb_serial` plus the
+//! fixed `UsbDMinGpio`/`UsbDPlusGpio` type aliases (`Gpio19`/`Gpio20` on
+//! `esp32s3`). This module wraps *that* safe HAL type rather than calling
+//! `esp-idf-svc::sys` directly -- zero new `unsafe` code needed here, per
+//! this crate's "prefer safe abstractions first" standard.
+//!
+//! # Exclusive ownership
+//!
+//! [`UsbSerialJtagLink::new`] takes the `USB_SERIAL` peripheral marker
+//! (and the two fixed GPIO pins) by value, exactly like every other
+//! `board::*` adapter takes its peripherals (see `board_config.rs`'s doc
+//! comment on that pattern). `USB_SERIAL` itself only exists as a field of
+//! the process-wide [`esp_idf_hal::peripherals::Peripherals::take`]
+//! singleton, so it can be handed to at most one caller for the life of
+//! the process -- a second attempt to construct a `UsbSerialJtagLink` (or
+//! any other consumer of `USB_SERIAL`) fails to *compile* (no second
+//! `USB_SERIAL` value exists to pass in), not just fails at runtime. This
+//! is the same "consume a marker so it can't be double-installed" pattern
+//! the WS2 dispatch asked for, achieved via the type system rather than a
+//! bespoke runtime guard.
+//!
+//! # What this module does NOT do
+//!
+//! - It does not touch `main.rs`'s run-loop wiring (main.rs:178-185) --
+//!   that's WS3b (`ai-bitwarden-hw-key-2ox.3`)'s job.
+//! - It does not touch the ESP-IDF console / `CONFIG_ESP_CONSOLE_*`
+//!   sdkconfig -- that's this bead's own Phase C, gated on Phase B passing
+//!   first.
+//! - It does not decode `device-link` frames -- it is a raw byte pipe;
+//!   `device-link`'s framing is a WS3b/Phase-C concern.
+//!
+//! # Hardware verification status
+//!
+//! See this bead's (`ai-bitwarden-hw-key-2ox.2`) comments for exactly
+//! what has been confirmed on real hardware (the T-Embed CC1101 at
+//! `/dev/cu.usbmodem101`) vs. what is still Phase-A "compiles for xtensa,
+//! not yet hardware-tested" only. The load-bearing risk this module
+//! exists to resolve -- whether installing this driver, and later
+//! rerouting the console onto the same peripheral, breaks the
+//! flash+monitor dev loop that already uses USB-Serial-JTAG -- is NOT
+//! resolved by this file compiling; it is only resolved by the Phase B
+//! hardware evidence.
+
+use esp_idf_hal::delay::NON_BLOCK;
+use esp_idf_hal::gpio::{Gpio19, Gpio20};
+use esp_idf_hal::peripheral::Peripheral;
+use esp_idf_hal::sys::EspError;
+use esp_idf_hal::usb_serial::{UsbSerialConfig, UsbSerialDriver, USB_SERIAL};
+
+/// A non-blocking-read, blocking-write byte transport over the ESP32-S3's
+/// native USB-Serial-JTAG peripheral.
+///
+/// Wraps `esp_idf_hal::usb_serial::UsbSerialDriver` (see this module's
+/// doc comment for why a hand-rolled FFI wrapper was NOT needed). The
+/// lifetime parameter mirrors `UsbSerialDriver<'d>`'s own borrow of the
+/// peripheral.
+///
+/// `#[allow(dead_code)]` on this type and its impl block: only
+/// constructed today by `main.rs`'s `#[cfg(feature = "usb-link-echo")]`
+/// harness (WS2 Phase B) -- the default build doesn't yet wire this into
+/// the real app (that's WS3b, bead ai-bitwarden-hw-key-2ox.3), so a
+/// default (non-`usb-link-echo`) build genuinely never constructs one.
+#[allow(dead_code)]
+pub struct UsbSerialJtagLink<'d> {
+    driver: UsbSerialDriver<'d>,
+}
+
+#[allow(dead_code)]
+impl<'d> UsbSerialJtagLink<'d> {
+    /// Installs the USB-Serial-JTAG driver and takes ownership of the
+    /// peripheral (see this module's doc comment on exclusive ownership).
+    ///
+    /// `usb_d_minus`/`usb_d_plus` are typed as the exact GPIO pins
+    /// `esp-idf-hal` pins to this role on `esp32s3`
+    /// (`UsbDMinGpio`/`UsbDPlusGpio` = `Gpio19`/`Gpio20`) so a caller can't
+    /// accidentally pass the wrong pins -- there is only one `Gpio19` and
+    /// one `Gpio20` value in the whole `Peripherals` singleton.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EspError` if the underlying `usb_serial_jtag_driver_install`
+    /// ESP-IDF call fails -- for example (UNCONFIRMED, hypothesis only) if
+    /// the ESP-IDF console has already claimed this peripheral via
+    /// `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG`. Whether that conflict actually
+    /// occurs on this board is exactly what Phase B on real hardware is
+    /// for -- do not assume either outcome from reading this comment.
+    pub fn new(
+        usb_serial: impl Peripheral<P = USB_SERIAL> + 'd,
+        usb_d_minus: impl Peripheral<P = Gpio19> + 'd,
+        usb_d_plus: impl Peripheral<P = Gpio20> + 'd,
+    ) -> Result<Self, EspError> {
+        let driver = UsbSerialDriver::new(
+            usb_serial,
+            usb_d_minus,
+            usb_d_plus,
+            &UsbSerialConfig::new(),
+        )?;
+        Ok(Self { driver })
+    }
+
+    /// Reads whatever bytes are currently available into `buf`, without
+    /// blocking. Returns `Ok(0)` if nothing is available right now (NOT an
+    /// error) -- callers must not treat `Ok(0)` as EOF or a fault, unlike
+    /// e.g. `std::io::Read`'s convention. This matches
+    /// `usb_serial_jtag_read_bytes`'s own `timeout_ticks = 0` behavior,
+    /// which `esp_idf_hal::delay::NON_BLOCK` (`0`) selects.
+    ///
+    /// Safe to call every iteration of a tight poll loop: it never blocks
+    /// the caller waiting for host data, which matters for a
+    /// display-render-loop-adjacent context where blocking on I/O would
+    /// stall rendering (see this crate's real-time render-loop standard).
+    pub fn read_nonblocking(&mut self, buf: &mut [u8]) -> Result<usize, EspError> {
+        self.driver.read(buf, NON_BLOCK)
+    }
+
+    /// Writes `bytes`, blocking (indefinitely, via
+    /// `esp_idf_hal::delay::BLOCK`) until the underlying USB-CDC TX buffer
+    /// has accepted all of them.
+    ///
+    /// This is a deliberate choice, not an oversight: `write` is only ever
+    /// called from the sync-receive path (never the display render loop),
+    /// and a bounded/partial-write API would just push the same
+    /// retry-until-complete loop onto every caller for no benefit -- there
+    /// is no meaningful action to take on a partial USB-CDC write. Ties
+    /// up whatever task calls it while the host isn't draining the RX
+    /// buffer; do not call this from the render loop.
+    pub fn write(&mut self, bytes: &[u8]) -> Result<usize, EspError> {
+        self.driver.write(bytes, esp_idf_hal::delay::BLOCK)
+    }
+
+    /// Whether the USB-CDC host side is currently connected (per
+    /// `usb_serial_jtag_is_connected`). Not yet exercised on hardware --
+    /// see this module's doc comment on verification status.
+    pub fn is_connected(&self) -> bool {
+        self.driver.is_connected()
+    }
+}

@@ -133,6 +133,7 @@ impl SyncSource for DemoSeedSyncSource {
     }
 }
 
+#[cfg(not(feature = "usb-link-echo"))]
 fn main() -> Result<(), EspError> {
     // It is necessary to call this function once. Otherwise some patches to the runtime
     // implemented by esp-idf-sys might not link properly. See https://github.com/esp-rs/esp-idf-template/issues/71
@@ -185,4 +186,112 @@ fn main() -> Result<(), EspError> {
     run(&mut platform, &mut app, &mut sync, FRAME_BUDGET, Some(bhk_core::DEFAULT_IDLE_TIMEOUT), || true);
 
     Ok(())
+}
+
+/// **PHASE B hardware test harness for WS2** (bead `ai-bitwarden-hw-key-2ox.2`),
+/// off by default behind the `usb-link-echo` cargo feature -- mirrors the
+/// `demo-seed` feature's "opt-in hardware-test aid, never part of
+/// `default`" pattern (see that feature's `Cargo.toml` doc comment), but
+/// unlike `demo-seed` this REPLACES `main()` wholesale rather than
+/// injecting into the normal app flow: the whole point of this harness is
+/// to exercise `UsbSerialJtagLink` standalone, "not through the full app
+/// run loop" (WS2 dispatch), so there is deliberately no
+/// `BoardPlatform`/`App`/display/encoder/`bhk_core::run` involved here at
+/// all -- just `Peripherals::take()` -> `UsbSerialJtagLink::new()` -> a
+/// bare echo+heartbeat loop.
+///
+/// # What this proves (once run on real hardware)
+///
+/// Three things, per the WS2 dispatch's Phase B requirements:
+/// 1. Host-writes-bytes -> device-reads-them -> echoes back: every chunk
+///    read via `read_nonblocking` is written back verbatim.
+/// 2. Device can proactively write bytes the host receives: a `HEARTBEAT
+///    <n>\n` line every ~1s, independent of anything the host sent.
+/// 3. Flash + monitor still work after this driver is installed and
+///    running: this is NOT something the code below can demonstrate by
+///    itself -- it requires actually re-running `cargo run`/`espflash
+///    flash --monitor` against a board already running this harness and
+///    observing whether it needs a manual BOOT-button reset. See the
+///    bead's comments for that evidence.
+///
+/// Building this (compiling for xtensa) does NOT by itself confirm any of
+/// the above -- see `board::usb_serial_link`'s doc comment on
+/// "Hardware verification status".
+#[cfg(feature = "usb-link-echo")]
+fn main() -> Result<(), EspError> {
+    use crate::board::UsbSerialJtagLink;
+    use esp_idf_hal::peripherals::Peripherals;
+    use std::time::{Duration, Instant};
+
+    esp_idf_svc::sys::link_patches();
+    esp_idf_svc::log::EspLogger::initialize_default();
+
+    log::info!("usb-link-echo harness starting (WS2 Phase B hardware check, bead ai-bitwarden-hw-key-2ox.2)");
+
+    // Deliberately NOT `BoardPeripherals::take()`: this harness has no
+    // display/encoder/storage to initialize, and taking only exactly what
+    // it needs keeps it honestly "standalone, not through the full app",
+    // per the WS2 dispatch. `BoardPeripherals::take()` (used by the
+    // non-harness `main` above) also grabs `usb_serial`/`gpio19`/`gpio20`
+    // for WS3b's later use, but the two `main`s are mutually exclusive
+    // (`cfg(feature = "usb-link-echo")` vs. `cfg(not(...))`) so there is
+    // no double-take conflict between them.
+    let peripherals = Peripherals::take()?;
+
+    let mut link = match UsbSerialJtagLink::new(peripherals.usb_serial, peripherals.pins.gpio19, peripherals.pins.gpio20) {
+        Ok(link) => {
+            log::info!("UsbSerialJtagLink::new succeeded -- driver installed");
+            link
+        }
+        Err(e) => {
+            // Deliberately do NOT panic: a panic here reboots the board
+            // (ESP-IDF's default panic handler), which would look like a
+            // boot loop on the monitor rather than a clear, readable
+            // error -- and per the WS2 dispatch, a failure here (e.g. the
+            // console already owning this peripheral) is itself a
+            // meaningful Phase B result to observe, not a bug to recover
+            // from. Loop forever re-logging so `espflash monitor` has a
+            // stable, repeated line to show regardless of when the human
+            // attaches it.
+            loop {
+                log::error!("UsbSerialJtagLink::new FAILED: {e:?} -- driver install did not succeed, see bead ai-bitwarden-hw-key-2ox.2");
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
+    };
+
+    let mut buf = [0u8; 256];
+    let mut last_heartbeat = Instant::now();
+    let mut heartbeat_count: u64 = 0;
+    let heartbeat_period = Duration::from_secs(1);
+
+    loop {
+        // Point 1: echo whatever the host sent, verbatim.
+        match link.read_nonblocking(&mut buf) {
+            Ok(0) => {}
+            Ok(n) => {
+                log::info!("rx {n} byte(s): {:02x?}", &buf[..n]);
+                if let Err(e) = link.write(&buf[..n]) {
+                    log::error!("echo write failed: {e:?}");
+                }
+            }
+            Err(e) => log::error!("read_nonblocking failed: {e:?}"),
+        }
+
+        // Point 2: device-initiated write, independent of host input.
+        if last_heartbeat.elapsed() >= heartbeat_period {
+            heartbeat_count += 1;
+            let line = format!("HEARTBEAT {heartbeat_count} connected={}\n", link.is_connected());
+            if let Err(e) = link.write(line.as_bytes()) {
+                log::error!("heartbeat write failed: {e:?}");
+            }
+            last_heartbeat = Instant::now();
+        }
+
+        // Not a render loop (no display here), but still yield instead of
+        // busy-spinning `read_nonblocking` -- this is a background task
+        // with nothing time-critical, and a tight spin would starve the
+        // FreeRTOS idle task/watchdog for no benefit.
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
