@@ -1,6 +1,6 @@
 # Project Progress
 
-**Last Updated**: 2026-08-17 (M0 on-hardware validation complete; M1.5 Phase 1 complete; M1.5 Phase 2 host-verifiable slice complete with WS6a merged; M1 detail-view polish merged; dje screensaver WS1+WS2 delivered and hardware-validated)
+**Last Updated**: 2026-08-18 (M1.5 Phase 2 CORE GOAL ACHIEVED: real vault sync from web-companion to physical T-Embed CC1101 over USB-Serial-JTAG works reliably on hardware and is merged to main; WS2/WS3b/WS5/home-menu/crash-fix merged; follow-ups filed)
 
 ## Current Status (2026-08-17)
 
@@ -174,6 +174,31 @@ Implemented Ada's accepted design behind a new off-by-default `remote-verify` ca
 **On-hardware finding, and the descope it led to:** the framebuffer-capture half of this seam (`FramebufferRequest` -> `capture_handler` -> `FramebufferData`) reboot-looped a real T-Embed CC1101 on first attempt (FACT: `Ping`/`Pong` worked, then the device went unresponsive to further `Ping` and to `espflash` immediately after one `FramebufferRequest`). Root-caused by reading the actual source (not just correlation): `esp-idf-hal`'s `UsbSerialDriver::write` uses an unbounded `BLOCK` timeout and the default TX ring buffer is 256 bytes, while `capture_handler` wrote 8 KiB chunks in one `BLOCK` call each while holding the `SharedUsbLink` mutex the framed logger also needs — freezing the whole device, not just the capture. A fix (bounded `write_timeout`, 1 KiB chunks, a lock-releasing retry loop, and fixing the SAME pre-existing bug in the framed logger) was applied and reduced the failure from an indefinite freeze to a reboot loop on the very next hardware attempt, but was not confirmed working before the decision was made to **descope capture entirely** (tracked in `ai-bitwarden-hw-key-zmu`) rather than keep chasing it — its value (agent-drivable screenshots) is already covered by the emulator's headless-over-HTTP screenshot endpoint plus WS6b's human-gated on-hardware acceptance.
 
 **KEPT and hardware-confirmed:** the injection seam (`InputInject` -> `CompositeInput`, real rotary encoder + agent-injected `NavIntent` queue) and, independent of capture, the **write/logger safety fixes** — `UsbSerialJtagLink::write_timeout` (bounded, not `BLOCK`), TX buffer raised 256 -> 2048 bytes, and `FramedUsbLogger::log` switched to the bounded write. That logger fix corrects a real latent bug in the already-merged WS2/WS3b code (its own doc comment claimed "must not hang" but used an unbounded blocking write under the same lock every other link user needs) — independently valuable regardless of capture's fate. `board::remote_verify`'s `CapturingSurface`/`capture_handler` are left in the tree (`#[allow(dead_code)]`, clearly doc-commented) as a starting point for `zmu`, not deleted; the RX thread now answers `FramebufferRequest` with a logged no-op so it can never crash the device again. All four firmware feature combos (default, `demo-seed`, `usb-link-echo`, `remote-verify`) build clean; all host tests green.
+
+### M1.5 Phase 2 CORE GOAL ACHIEVED: Real Vault Sync to Physical T-Embed (2026-08-18)
+
+**Merged Workstreams Summary (2026-08-18):**
+
+The core Phase 2 goal is now COMPLETE and hardware-validated: **real Bitwarden vault sync from the web-companion to the physical T-Embed CC1101 device over USB-Serial-JTAG works reliably and is merged to main.** Entire end-to-end flow: web companion SDK login + vault fetch → serial framing + CBOR encoding → device RX thread wiring → on-device SyncAck + credential storage → rendering in list/detail views.
+
+**1u9 (Real Vault Sync Payoff, MERGED)** — The true hardware verification: real vault credentials (1, 30, 40, 60 items tested) sync reliably over the USB-Serial-JTAG link and persist on the device through the run loop. **Three real-hardware bugs fixed**:
+1. **Host push ignored SyncNack.** The host's `UsbSerialTransport` was masking a received `SyncNack` response as a timeout, causing the sync to appear to succeed on the host when the device had actually rejected it. Fixed: host now properly surfaces sync errors to the UI.
+2. **Host/device 10s timeout race.** Host and device had incompatible timeout windows (both 10s) causing spurious race-condition timeouts during multi-chunk syncs on slower links. Fixed: host timeout widened to 20s to ensure device completes first.
+3. **Multi-chunk byte loss + link wedge.** Device's USB-Serial RX buffer was 256 bytes (default); large syncs (40+ credentials, multi-chunk) arrived faster than the device could drain them, causing buffer overflow, dropped bytes, framing errors, and link wedges requiring a reboot. Fixed: device RX buffer raised to 4096 bytes, RX thread drains buffer on every tick, and host write pacing limited to 512B per 15ms burst to avoid overwhelming the device.
+
+**Home-Menu IA (mwg, MERGED)** — Credential list navigation was the only app view; now Home is the top-level app root with Vault nested below it. Home shows a shield icon + "Vault" + live credential count; Pair Device and Settings are stub menu items (unimplemented). Rotary encoder navigation: CW = down, CCW = up, press = select, long-press = back. Full round-trip verified on hardware.
+
+**Icons Without Background (ti1, MERGED)** — Home menu rows now display shield, Bluetooth, and cog icons as symbols only (no background boxes), improving visual balance and fitting multiple rows in the 320x170 display. Icons rendered via embedded-graphics primitives.
+
+**Stack Overflow Crash Fix (17r, MERGED)** — A latent sdkconfig incremental-build issue (documented in CLAUDE.md's operational notes) caused the main task stack to remain baked at 3.5 KB instead of 32 KB on incremental builds, overflowing during vigorous rotary-encoder scrolls in the detail-view render path. Fixed by forcing a clean esp-idf-sys reconfigure and verifying the sdkconfig.h output. (This was a prerequisite for hardware validation but is categorized with Phase 2 because it enabled the real sync testing on the physical board.)
+
+**Follow-Up Beads Filed (Not Yet Started):**
+- **cts**: Device-side heap fragmentation across many repeated syncs without reboot (architecture to assess via malloc-instrumentation).
+- **z5u**: Build guard to ensure esp-idf-sys cannot silently ignore sdkconfig.defaults content changes on incremental builds (CMake reconfigure gating).
+- **ego**: Full-frame-blit refresh bottleneck; observed 20MHz SPI blit taking >40ms per frame (display is the critical path, not the render loop).
+- **zmu**: Framebuffer capture over serial (deferred from WS5, crash investigation needed; value covered by emulator HTTP screenshot + WS6b human acceptance for now).
+- **WS6b / 2ox.6**: Final on-hardware VISUAL acceptance testing (human-gated, post-follow-up stabilization).
+- **dvm**: Real-target verification scope; injection half done (WS5), framebuffer capture deferred (zmu).
 
 ### M1 Device Display: Scroll Polish (2026-08-17)
 

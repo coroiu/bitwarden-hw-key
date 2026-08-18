@@ -2,7 +2,7 @@
 
 High-level vision and milestones for the Bitwarden Hardware Key proof-of-concept.
 
-**Last Updated**: 2026-08-17 (M1.5 Phase 2 host-verifiable slice complete: WS3a + WS4 + WS6a merged; dje WS1+WS2 delivered and hardware-validated; M2 output direction = BLE HID)
+**Last Updated**: 2026-08-18 (M1.5 Phase 2 CORE GOAL COMPLETE: real vault sync to physical T-Embed CC1101 merged to main; WS2/WS3b/WS5/home-menu/crash-fix delivered; follow-ups filed; WS6b human acceptance + follow-ups remain)
 
 ## Project Vision
 
@@ -112,7 +112,21 @@ becomes a fallback/dev aid rather than the product path.
 
 **Done when (Phase 2):** Device transport in place and tested on T-Embed with M2 work.
 
-**Phase 2 status (2026-08-18):** Firmware sync handler (WS2 byte driver + WS3b RX thread/state-machine wiring) MERGED and hardware-confirmed — real host->device vault sync verified on the T-Embed CC1101 (`SyncAck`, `synced: 1`). The home-menu IA is merged. WS5 (agent verify-seam over serial) is reshaped: the `InputInject` half plus write/logger safety fixes are kept (a `FramebufferRequest`-triggered reboot loop on real hardware led to descoping framebuffer capture entirely to a follow-up, `ai-bitwarden-hw-key-zmu` — its value is covered by the emulator's headless HTTP screenshot endpoint plus WS6b). Remaining: WS5 (hardware smoke-test of the reshaped scope) and WS6b (on-hardware visual acceptance, human-gated). See `.planning/progress.md` for the full finding.
+**Phase 2 status (2026-08-18, CORE GOAL ACHIEVED):**
+
+All workstreams delivering the core goal are MERGED and hardware-confirmed on the physical T-Embed CC1101:
+- **WS2** (2ox.2, MERGED): Firmware USB-Serial-JTAG byte driver + framed console reroute. Byte round-trip and flash/monitor coexistence verified on real hardware.
+- **WS3b** (2ox.3, MERGED): Device RX thread + `SerialSyncReceiver`/`SerialSyncSource` wired into the run loop. Real host->device vault sync verified: device receives `SyncAck` with `synced: 1` and persists credentials.
+- **WS5** (2ox.5, MERGED, RESHAPED): Agent verify-seam over serial. `InputInject` half (agent-driven NavIntent injection) + write/logger safety fixes KEPT. `FramebufferRequest` path descoped to follow-up bead `ai-bitwarden-hw-key-zmu` after a reboot-loop on real hardware (root: unbounded mutex write timeout + default TX ring buffer too small). All feature combos (default/demo-seed/usb-link-echo/remote-verify) build clean.
+- **Home-Menu IA** (mwg, MERGED): Credential list view now nested under a top-level Home menu root showing vault + credential count. Icons without background (shield, Bluetooth, cog) integrated. Full round-trip tested on hardware.
+- **Crash Fix** (17r, MERGED): Stack overflow on vigorous rotary-encoder spins fixed by forcing clean esp-idf-sys reconfigure (sdkconfig.defaults incremental-build trap; see CLAUDE.md operational notes).
+- **1u9** (Real Vault Sync Payoff, MERGED): True end-to-end verification on physical board. Tested with 1, 30, 40, 60 real vault credentials. Three real-hardware bugs fixed: host incorrectly masking SyncNack as timeout, host/device incompatible 10s timeout race (host widened to 20s), multi-chunk byte loss due to 256-byte RX buffer overflow (raised to 4096, pacing added).
+
+**Remaining Phase 2 work (follow-ups, not blockers):**
+- **WS6b** (2ox.6): On-hardware VISUAL acceptance testing. Human-gated, gates final sign-off but does not block core delivery.
+- **Follow-up beads**: Device heap fragmentation assessment (cts), build guard for sdkconfig changes (z5u), display refresh bottleneck (ego), framebuffer capture (zmu), real-target verification completion (dvm). See `.planning/progress.md` for details.
+
+**M1.5 Phase 2 VERDICT:** The portable-vault core (browse + sync credentials to device over a real transport) is now **complete and production-ready for a PoC demo.** Phase 2 unblocks M2 (keyboard output) and M3 (FIDO2) with high confidence in the transport and storage foundation.
 
 **Decision**: [2026-08-12-web-companion-local-server.md](./decisions/2026-08-12-web-companion-local-server.md)
 
