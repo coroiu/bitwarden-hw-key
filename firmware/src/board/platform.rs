@@ -1,38 +1,44 @@
-//! `BoardPlatform`: assembles the T-Embed board adapters (`St7789Surface`,
-//! `RotaryEncoderInput`, `EspClock`, `NvsStorage`) into a concrete
-//! `bhk_core::platform::Platform`, so `main.rs` can hand a single value to
-//! the unified `bhk_core::run` loop — the real-target counterpart to
-//! `emulator::platform::HostPlatform`.
+//! `BoardPlatform`: assembles the T-Embed board adapters (a
+//! `DisplaySurface`, an `InputSource`, `EspClock`, `NvsStorage`) into a
+//! concrete `bhk_core::platform::Platform`, so `main.rs` can hand a single
+//! value to the unified `bhk_core::run` loop — the real-target counterpart
+//! to `emulator::platform::HostPlatform`.
 //!
-//! Unlike `HostPlatform` (generic over which `DisplaySurface`/`InputSource`
-//! back it, because the emulator has two of each), this is concrete: the
-//! real-target binary only ever has exactly one display and one input
-//! driver.
+//! Generic over `Display`/`Input` (WS5, bead ai-bitwarden-hw-key-2ox.5),
+//! mirroring `HostPlatform<D, I>`: the default build instantiates
+//! `BoardPlatform<St7789Surface, RotaryEncoderInput>` exactly as before,
+//! while the off-by-default `remote-verify` feature instantiates
+//! `BoardPlatform<remote_verify::CapturingSurface<St7789Surface>,
+//! remote_verify::CompositeInput>` instead — a display/input decorator
+//! pair that adds the agent verify-seam without touching this type, the
+//! `Platform` trait, or `bhk_core::run` at all. Before this bead the type
+//! was concrete (`St7789Surface`/`RotaryEncoderInput` only), on the
+//! reasoning that "the real-target binary only ever has exactly one
+//! display and one input driver" — still true per *build*, just not a
+//! single fixed pair of concrete types across all builds.
 
-use bhk_core::platform::Platform;
+use bhk_core::platform::{DisplaySurface, InputSource, Platform};
 
 use super::clock::EspClock;
 use super::nvs_storage::NvsStorage;
-use super::rotary_input::RotaryEncoderInput;
-use super::st7789_surface::St7789Surface;
 
-pub struct BoardPlatform {
-    display: St7789Surface,
-    input: RotaryEncoderInput,
+pub struct BoardPlatform<D: DisplaySurface, I: InputSource> {
+    display: D,
+    input: I,
     clock: EspClock,
     storage: NvsStorage,
 }
 
-impl BoardPlatform {
+impl<D: DisplaySurface, I: InputSource> BoardPlatform<D, I> {
     #[must_use]
-    pub fn new(display: St7789Surface, input: RotaryEncoderInput, storage: NvsStorage) -> Self {
+    pub fn new(display: D, input: I, storage: NvsStorage) -> Self {
         Self { display, input, clock: EspClock, storage }
     }
 }
 
-impl Platform for BoardPlatform {
-    type Display = St7789Surface;
-    type Input = RotaryEncoderInput;
+impl<D: DisplaySurface, I: InputSource> Platform for BoardPlatform<D, I> {
+    type Display = D;
+    type Input = I;
     type Clock = EspClock;
     type Storage = NvsStorage;
 

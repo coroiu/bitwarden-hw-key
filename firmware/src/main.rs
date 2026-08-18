@@ -85,6 +85,24 @@ use serial_sync::{encode_reply, SerialSyncReceiver, SerialSyncSource};
 #[cfg(not(any(feature = "usb-link-echo", feature = "demo-seed")))]
 use crate::board::{framed_log, UsbSerialJtagLink};
 
+// WS5 (bead ai-bitwarden-hw-key-2ox.5), gated the same way as the WS3b
+// imports directly above PLUS the off-by-default `remote-verify` feature:
+// the agent verify-seam only wires into the true-default (neither
+// `usb-link-echo` nor `demo-seed`) build's real serial-sync RX thread --
+// layering it onto `demo-seed` (no RX thread, no real link) or
+// `usb-link-echo` (a wholly separate, unrelated `main`) would have nothing
+// to route InputInject/FramebufferRequest frames through, mirroring why
+// those two features are already "not a meaningful configuration together"
+// elsewhere in this file.
+#[cfg(all(feature = "remote-verify", not(any(feature = "usb-link-echo", feature = "demo-seed"))))]
+use std::collections::VecDeque;
+#[cfg(all(feature = "remote-verify", not(any(feature = "usb-link-echo", feature = "demo-seed"))))]
+use bhk_core::NavIntent;
+#[cfg(all(feature = "remote-verify", not(any(feature = "usb-link-echo", feature = "demo-seed"))))]
+use device_link::Decoder;
+#[cfg(all(feature = "remote-verify", not(any(feature = "usb-link-echo", feature = "demo-seed"))))]
+use crate::board::remote_verify::{self, CapturingSurface, CompositeInput};
+
 /// ~30fps, matching the emulator's `FRAME_BUDGET` — no product reason yet
 /// for the two to differ (no animation, nothing latency-sensitive in this
 /// bead's credential-list shell).
@@ -181,7 +199,7 @@ impl SyncSource for DemoSeedSyncSource {
 /// with `board::framed_log`'s logger, and `feed` never logs internally
 /// today, but keeping the lock scope minimal here is the correct
 /// discipline regardless of what happens to log inside `feed` later).
-#[cfg(not(any(feature = "usb-link-echo", feature = "demo-seed")))]
+#[cfg(all(not(feature = "remote-verify"), not(any(feature = "usb-link-echo", feature = "demo-seed"))))]
 fn serial_sync_rx_loop(mut receiver: SerialSyncReceiver, link: framed_log::SharedUsbLink) -> ! {
     let mut buf = [0u8; 512];
     loop {
@@ -212,6 +230,88 @@ fn serial_sync_rx_loop(mut receiver: SerialSyncReceiver, link: framed_log::Share
         // `read_nonblocking` -- mirrors the `usb-link-echo` harness's own
         // loop for the same reason (don't starve the FreeRTOS idle
         // task/watchdog for no benefit).
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// WS5 (`remote-verify` feature, bead ai-bitwarden-hw-key-2ox.5)'s
+/// replacement RX loop: owns ONE `device_link::Decoder` itself (instead of
+/// relying on `SerialSyncReceiver::feed`'s internal one) so the same byte
+/// stream can carry both real sync frames and the agent verify-seam's
+/// `InputInject`/`FramebufferRequest` frames without double-decoding:
+/// - `InputInject` -> `remote_verify::inject_handler`
+/// - `FramebufferRequest` -> `remote_verify::capture_handler`
+/// - every other message type -> `receiver.handle_frame` (the sync
+///   protocol), so a NEW sync message type added later never needs an
+///   edit here -- exactly as `feed`'s own decode loop already worked
+///   before this split.
+///
+/// `receiver.tick(now)` drives the sync timeout every loop iteration,
+/// exactly like `feed`'s internal timeout check did before this seam
+/// pulled decoding out from under the receiver -- see
+/// `serial_sync_core::SerialSyncReceiver::tick`'s doc comment for why that
+/// split is non-breaking for every other caller of `feed`.
+#[cfg(all(feature = "remote-verify", not(any(feature = "usb-link-echo", feature = "demo-seed"))))]
+fn serial_sync_rx_loop(
+    mut receiver: SerialSyncReceiver,
+    link: framed_log::SharedUsbLink,
+    injected: std::sync::Arc<std::sync::Mutex<VecDeque<NavIntent>>>,
+    last_frame: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+) -> ! {
+    let mut buf = [0u8; 512];
+    let mut decoder = Decoder::new();
+    loop {
+        let read_result = {
+            let mut guard = link.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.read_nonblocking(&mut buf)
+        };
+        let bytes: &[u8] = match &read_result {
+            Ok(n) => &buf[..*n],
+            Err(e) => {
+                log::error!("serial-sync RX: read_nonblocking failed: {e:?}");
+                &[]
+            }
+        };
+
+        let mut replies = Vec::new();
+        if let Some(reply) = receiver.tick(Instant::now()) {
+            replies.push(reply);
+        }
+
+        decoder.feed(bytes);
+        while let Some(result) = decoder.poll() {
+            let Ok(frame) = result else {
+                // Framing-layer noise the decoder already resyncs past on
+                // its own -- same absorption `feed`'s own decode loop
+                // always did.
+                continue;
+            };
+            match frame.msg_type {
+                device_link::MessageType::InputInject => {
+                    remote_verify::inject_handler(&frame.payload, &injected);
+                }
+                device_link::MessageType::FramebufferRequest => {
+                    remote_verify::capture_handler(&last_frame, &link);
+                }
+                _ => {
+                    if let Some(reply) = receiver.handle_frame(&frame, Instant::now()) {
+                        replies.push(reply);
+                    }
+                }
+            }
+        }
+
+        for reply in replies {
+            let frame = encode_reply(&reply);
+            let write_result = {
+                let mut guard = link.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.write(&frame)
+            };
+            if let Err(e) = write_result {
+                log::error!("serial-sync RX: reply write failed: {e:?}");
+            }
+        }
+
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -285,6 +385,25 @@ fn main() -> Result<(), EspError> {
 
     let input = RotaryEncoderInput::new(peripherals.encoder_pin_a, peripherals.encoder_pin_b, peripherals.encoder_button)?;
 
+    // WS5 (`remote-verify` feature, bead ai-bitwarden-hw-key-2ox.5): wrap
+    // the real display/input in the agent verify-seam's decorators.
+    // `injected`/`last_frame` are created here (before the serial-sync
+    // block below, which moves the ORIGINAL `Arc`s into the RX thread) so
+    // `CompositeInput`/`CapturingSurface` can each hold a clone. Sized
+    // `last_frame` to exactly `width * height * 2` up front --
+    // `FrameBuffer565::write_be_bytes` (which `CapturingSurface::flush`
+    // calls into) panics on any other length.
+    #[cfg(feature = "remote-verify")]
+    let injected: Arc<Mutex<VecDeque<NavIntent>>> = Arc::new(Mutex::new(VecDeque::new()));
+    #[cfg(feature = "remote-verify")]
+    let last_frame: Arc<Mutex<Vec<u8>>> =
+        Arc::new(Mutex::new(vec![0u8; usize::from(DISPLAY_WIDTH) * usize::from(DISPLAY_HEIGHT) * 2]));
+
+    #[cfg(feature = "remote-verify")]
+    let display = CapturingSurface::new(display, Arc::clone(&last_frame));
+    #[cfg(feature = "remote-verify")]
+    let input = CompositeInput::new(input, Arc::clone(&injected));
+
     let nvs_partition = EspDefaultNvsPartition::take()?;
     let storage = NvsStorage::new(nvs_partition)?;
 
@@ -333,11 +452,24 @@ fn main() -> Result<(), EspError> {
             // FreeRTOS task stack from `CONFIG_ESP_MAIN_TASK_STACK_SIZE`
             // (the render/app-loop task `1k8` raised to 32768) -- the two
             // don't share a budget.
-            std::thread::Builder::new()
+            //
+            // WS5 (`remote-verify` feature): the RX thread additionally
+            // owns the `injected`/`last_frame` `Arc`s (moved here, not
+            // cloned again -- `display`/`input` above already hold their
+            // own clones) so it can route InputInject/FramebufferRequest
+            // frames to them.
+            #[cfg(feature = "remote-verify")]
+            let spawn_result = std::thread::Builder::new()
                 .name("serial-sync-rx".into())
                 .stack_size(48 * 1024)
-                .spawn(move || serial_sync_rx_loop(receiver, link))
-                .expect("failed to spawn the serial-sync RX thread");
+                .spawn(move || serial_sync_rx_loop(receiver, link, injected, last_frame));
+            #[cfg(not(feature = "remote-verify"))]
+            let spawn_result = std::thread::Builder::new()
+                .name("serial-sync-rx".into())
+                .stack_size(48 * 1024)
+                .spawn(move || serial_sync_rx_loop(receiver, link));
+
+            spawn_result.expect("failed to spawn the serial-sync RX thread");
         } else {
             log::warn!(
                 "no USB-Serial-JTAG link available -- serial vault sync will never receive anything this boot"

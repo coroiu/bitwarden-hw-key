@@ -159,6 +159,22 @@ WS3 and WS6 have been re-sliced into host-first (mergeable now) and hardware-gat
 - **WS6a** (2ox.8): MERGED (host duplex device-simulator harness, above). Resolved crate-pollution snag by splitting `serial-sync` into bhk-core-free `serial-sync-core` (pure `SerialSyncReceiver`) + `serial-sync` wrapper.
 - **WS6b** (2ox.6): On-hardware acceptance testing only
 
+### M1.5 Phase 2: WS2 + WS3b MERGED, Real Hardware Sync Confirmed (2026-08-18)
+
+**WS2 (2ox.2, MERGED)** — Firmware `UsbSerialJtagLink` byte driver + console reroute, hardware-confirmed on the real T-Embed CC1101 (raw byte round-trip, framed logging coexists with flash+monitor).
+
+**WS3b (2ox.3, MERGED)** — Firmware RX thread + `SerialSyncReceiver`/`SerialSyncSource` + `main.rs` wiring. **Real host->device vault sync is hardware-confirmed**: a push over the real USB-Serial-JTAG link produced `SyncAck { status: "ok", synced: 1, ... }` and the device's `SerialSyncSource` reflected the synced credential.
+
+The home-menu IA (credential list + home menu navigation) is merged. Phase 2 remaining after this: WS5 (agent verify-seam, below) and WS6b (on-hardware visual acceptance, human-gated).
+
+**WS5 (2ox.5, bead ai-bitwarden-hw-key-2ox.5) — implemented, pending review; hardware finding blocks sign-off.**
+
+Implemented Ada's accepted design behind a new off-by-default `remote-verify` cargo feature (mirrors `demo-seed`; default/`demo-seed`/`usb-link-echo` firmware builds untouched): `serial-sync-core`'s `SerialSyncReceiver::feed` non-breakingly split into `tick()` + `pub handle_frame()` so a caller can own its own `device_link::Decoder`; the WS3b RX thread (under `remote-verify`) now routes `InputInject`/`FramebufferRequest` frames to a new `board::remote_verify` module (`CompositeInput`, `CapturingSurface`, `inject_handler`, `capture_handler`) alongside the existing sync protocol; `BoardPlatform` made generic (`BoardPlatform<D, I>`, mirroring `HostPlatform`) to host the decorators. Host side: `emulator::platform::remote_verify_png` (shared, tested byte-identical against `HeadlessSurface::encode_png`) plus a new `remote_verify_cli` binary for ping/inject/screenshot over a real serial port.
+
+Host-testable pieces are green: 8 new `serial-sync-core` unit tests (18 total, byte-identical to pre-refactor behavior) + new `emulator` PNG round-trip/parity tests, all passing; all four firmware feature combos (default, `demo-seed`, `usb-link-echo`, `remote-verify`) build clean.
+
+**On real hardware (T-Embed CC1101, /dev/cu.usbmodem101):** `Ping`/`Pong` round-tripped successfully over the real link through the new routing path. Immediately after the first `FramebufferRequest` (via `remote_verify_cli screenshot`), the device stopped responding to further `Ping` requests and to `espflash board-info`/reflash attempts (confirmed over multiple retries and a 20s raw-byte capture showing zero output) — it did not recover without the still-untested `InputInject` path having been exercised. This is a FACT, not yet root-caused: a plausible but UNCONFIRMED hypothesis is the capture path's transient ~320KB peak allocation (frame clone + header+pixel blob + chunked `Vec<Vec<u8>>`, a risk Ada's design explicitly flagged as needing hardware confirmation) exceeding available heap, but no panic backtrace or reboot banner was captured to confirm this — it could also be a bug elsewhere in the capture/chunking path. The board needs a physical power-cycle/reset (not available from this sandbox) before verification can continue; `InputInject`-moves-the-UI is not yet confirmed. Flagged for follow-up hardware debugging before WS6b.
+
 ### M1 Device Display: Scroll Polish (2026-08-17)
 
 **8kx (MERGED)** — Edge-triggered detail-view auto-scroll
@@ -312,10 +328,11 @@ Next: W2-W7 (foundation implementation) proceed in parallel; W8 (spike) runs ind
 
 **Host-side COMPLETE:** WS1, WS3a, WS4, and WS6a all merged. USB-serial vault-sync protocol proven end-to-end on the host.
 
-**Hardware-gated (pending physical T-Embed validation):**
-- **WS2** (2ox.2): Firmware USB-Serial-JTAG byte driver (ROM CDC). Must confirm the load-bearing USB-Serial-JTAG assumption on the real board first before more firmware work builds on it.
-- **WS3b** (2ox.3): Firmware device-link message receiver + sync state machine + main.rs wiring. Depends on WS2.
-- **WS6b** (2ox.6): On-hardware acceptance testing.
+**WS2 + WS3b MERGED and hardware-confirmed (2026-08-18):** real host->device vault sync verified on the T-Embed CC1101 (`SyncAck`, `synced: 1`). See the "WS2 + WS3b MERGED, Real Hardware Sync Confirmed" section above.
+
+**Remaining:**
+- **WS5** (2ox.5): Agent verify-seam over serial (`InputInject`/`FramebufferRequest`, `remote-verify` feature). Implemented, host-tested, pending review — see that section above for the on-hardware hang finding that needs follow-up before sign-off.
+- **WS6b** (2ox.6): On-hardware acceptance testing, human-gated.
 
 ### dje Screensaver Epic (Idle Timeout)
 

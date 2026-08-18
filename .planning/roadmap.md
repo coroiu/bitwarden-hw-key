@@ -112,6 +112,8 @@ becomes a fallback/dev aid rather than the product path.
 
 **Done when (Phase 2):** Device transport in place and tested on T-Embed with M2 work.
 
+**Phase 2 status (2026-08-18):** Firmware sync handler (WS2 byte driver + WS3b RX thread/state-machine wiring) MERGED and hardware-confirmed — real host->device vault sync verified on the T-Embed CC1101 (`SyncAck`, `synced: 1`). The home-menu IA is merged. Remaining: WS5 (agent verify-seam over serial, for headless-style AI-driven hardware verification — implemented, host-tested, pending review; an on-hardware `FramebufferRequest` capture hang needs follow-up before sign-off, see `.planning/progress.md`) and WS6b (on-hardware visual acceptance, human-gated).
+
 **Decision**: [2026-08-12-web-companion-local-server.md](./decisions/2026-08-12-web-companion-local-server.md)
 
 ### M2: Type it (portable vault payoff)

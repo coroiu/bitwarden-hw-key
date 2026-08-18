@@ -19,6 +19,11 @@ pub mod clock;
 pub mod framed_log;
 pub mod nvs_storage;
 pub mod platform;
+// WS5 (bead ai-bitwarden-hw-key-2ox.5), gated entirely behind the
+// off-by-default `remote-verify` cargo feature -- see the module's own
+// doc comment. Not part of the default build.
+#[cfg(feature = "remote-verify")]
+pub mod remote_verify;
 pub mod rotary_input;
 pub mod st7789_surface;
 pub mod usb_serial_link;

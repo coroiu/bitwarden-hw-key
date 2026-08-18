@@ -202,11 +202,8 @@ impl SerialSyncReceiver {
     pub fn feed(&mut self, bytes: &[u8], now: Instant) -> Vec<SyncReply> {
         let mut replies = Vec::new();
 
-        if let State::Receiving { deadline, .. } = self.state {
-            if now >= deadline {
-                self.reset();
-                replies.push(SyncReply::Nack(nack(NackCode::Timeout, "sync timed out")));
-            }
+        if let Some(reply) = self.tick(now) {
+            replies.push(reply);
         }
 
         self.decoder.feed(bytes);
@@ -224,7 +221,43 @@ impl SerialSyncReceiver {
         replies
     }
 
-    fn handle_frame(&mut self, frame: &device_link::Frame, now: Instant) -> Option<SyncReply> {
+    /// Checks whether an in-flight `SyncBegin` -> ... transfer's deadline
+    /// has passed as of `now`, aborting it (`Nack`, reset to `Idle`, vault
+    /// untouched) if so. `now` at or past the deadline is the only
+    /// condition that produces a reply here; otherwise returns `None`.
+    ///
+    /// Extracted out of [`Self::feed`] (WS5, bead ai-bitwarden-hw-key-2ox.5:
+    /// the agent verify-seam's RX thread needs to drive this timeout check
+    /// once per loop iteration while owning its own `device_link::Decoder`
+    /// to route `InputInject`/`FramebufferRequest` frames alongside sync
+    /// frames, without decoding through a second `Decoder` instance) —
+    /// `feed` itself is unchanged in behavior: it now calls `tick` first,
+    /// then decodes `bytes` and dispatches each frame to [`Self::handle_frame`],
+    /// exactly as it always has, so every existing `feed`-based test and
+    /// caller keeps working byte-for-byte identically.
+    pub fn tick(&mut self, now: Instant) -> Option<SyncReply> {
+        if let State::Receiving { deadline, .. } = self.state {
+            if now >= deadline {
+                self.reset();
+                return Some(SyncReply::Nack(nack(NackCode::Timeout, "sync timed out")));
+            }
+        }
+        None
+    }
+
+    /// Handles one already-decoded [`device_link::Frame`], producing a
+    /// reply for a sync-protocol message type (`Ping`/`SyncBegin`/
+    /// `SyncChunk`/`SyncEnd`) or `None` for anything else.
+    ///
+    /// Made `pub` (WS5, bead ai-bitwarden-hw-key-2ox.5) so a caller that
+    /// owns its own `device_link::Decoder` — the agent verify-seam's RX
+    /// thread, which must also route `InputInject`/`FramebufferRequest`
+    /// frames the sync state machine doesn't own — can hand sync-protocol
+    /// frames to this receiver directly instead of going through [`Self::feed`]'s
+    /// (and therefore this receiver's own internal `Decoder`'s)
+    /// byte-level decode loop. Body and the `_ => None` fallback arm are
+    /// unchanged; this is a visibility change only.
+    pub fn handle_frame(&mut self, frame: &device_link::Frame, now: Instant) -> Option<SyncReply> {
         match frame.msg_type {
             MessageType::Ping => Some(SyncReply::Pong(self.descriptor.clone())),
             MessageType::SyncBegin => self.handle_sync_begin(&frame.payload, now),
@@ -692,12 +725,141 @@ mod tests {
                     let payload: SyncNack = from_cbor(&frame.payload).unwrap();
                     assert_eq!(payload.code, NackCode::Timeout as u16);
                 }
-                (SyncReply::Pong(_), MessageType::Pong) => {
+    (SyncReply::Pong(_), MessageType::Pong) => {
                     let payload: DeviceDescriptor = from_cbor(&frame.payload).unwrap();
                     assert_eq!(payload.name, "Test T-Embed");
                 }
                 (reply, msg_type) => panic!("mismatched reply/frame: {reply:?} / {msg_type:?}"),
             }
         }
+    }
+
+    // WS5 (bead ai-bitwarden-hw-key-2ox.5): tests for the newly-public
+    // `tick`/`handle_frame` API, proving a caller can drive them directly
+    // (as the agent verify-seam's RX thread does, owning its own
+    // `device_link::Decoder`) without going through `feed`'s byte-level
+    // decode loop. All of the pre-existing tests above exercise the same
+    // behavior indirectly through `feed` and are left untouched.
+
+    #[test]
+    fn tick_before_deadline_returns_none_and_leaves_state_receiving() {
+        let timeout = Duration::from_secs(5);
+        let mut receiver = SerialSyncReceiver::with_config(descriptor(), 1024, timeout);
+        let t0 = Instant::now();
+
+        let begin = SyncBegin { total_bytes: 100, item_count: 1 };
+        let frame = encode_frame(MessageType::SyncBegin, 0, &to_cbor(&begin).unwrap()).unwrap();
+        assert!(receiver.feed(&frame, t0).is_empty());
+
+        assert!(receiver.tick(t0 + Duration::from_secs(1)).is_none());
+
+        // Still receiving: a chunk now should be accepted (not silently
+        // dropped as "no active transfer"), proving `tick` alone didn't
+        // reset anything.
+        let end = SyncEnd { crc32_of_whole_blob: 0 };
+        let bad_end_wire = encode_frame(MessageType::SyncEnd, 0, &to_cbor(&end).unwrap()).unwrap();
+        let replies = receiver.feed(&bad_end_wire, t0 + Duration::from_secs(1));
+        // No terminal chunk was ever pushed, so this is a Protocol Nack --
+        // proof the state was still `Receiving`, not silently reset to
+        // `Idle` by `tick`.
+        assert_eq!(replies.len(), 1);
+        assert!(matches!(replies[0], SyncReply::Nack(_)));
+    }
+
+    #[test]
+    fn tick_at_or_past_deadline_nacks_and_resets_to_idle() {
+        let timeout = Duration::from_secs(5);
+        let mut receiver = SerialSyncReceiver::with_config(descriptor(), 1024, timeout);
+        let t0 = Instant::now();
+
+        let begin = SyncBegin { total_bytes: 100, item_count: 1 };
+        let frame = encode_frame(MessageType::SyncBegin, 0, &to_cbor(&begin).unwrap()).unwrap();
+        assert!(receiver.feed(&frame, t0).is_empty());
+
+        let reply = receiver.tick(t0 + timeout + Duration::from_secs(1));
+        match reply {
+            Some(SyncReply::Nack(nack)) => assert_eq!(nack.code, NackCode::Timeout as u16),
+            other => panic!("expected Some(Nack), got {other:?}"),
+        }
+
+        // Reset to Idle: a fresh Ping now replies normally rather than
+        // whatever a still-`Receiving` state would do.
+        let ping = encode_frame(MessageType::Ping, 0, &[]).unwrap();
+        let ping_replies = receiver.feed(&ping, t0 + timeout + Duration::from_secs(1));
+        assert_eq!(ping_replies.len(), 1);
+        assert!(matches!(ping_replies[0], SyncReply::Pong(_)));
+    }
+
+    #[test]
+    fn tick_when_idle_is_always_none() {
+        let mut receiver = SerialSyncReceiver::new(descriptor());
+        assert!(receiver.tick(Instant::now()).is_none());
+        assert!(receiver.tick(Instant::now() + Duration::from_secs(3600)).is_none());
+    }
+
+    #[test]
+    fn handle_frame_called_directly_replies_to_a_ping_like_feed_does() {
+        let mut receiver = SerialSyncReceiver::new(descriptor());
+        let mut decoder = Decoder::new();
+        decoder.feed(&encode_frame(MessageType::Ping, 0, &[]).unwrap());
+        let frame = decoder.poll().unwrap().unwrap();
+
+        let reply = receiver.handle_frame(&frame, Instant::now());
+
+        match reply {
+            Some(SyncReply::Pong(d)) => assert_eq!(d.name, "Test T-Embed"),
+            other => panic!("expected Some(Pong), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn handle_frame_called_directly_for_a_full_sync_sequence_matches_feed() {
+        // Drives `tick` + `handle_frame` directly (the shape WS5's RX
+        // thread uses, decoding frames itself) and confirms it produces
+        // the exact same Ack + vault mutation `feed` would for identical
+        // wire bytes.
+        let mut receiver = SerialSyncReceiver::new(descriptor());
+        let request = sample_request(3);
+        let (wire, blob) = encode_sync_wire(&request, 16);
+
+        let mut decoder = Decoder::new();
+        decoder.feed(&wire);
+        let mut replies = Vec::new();
+        let now = Instant::now();
+        if let Some(reply) = receiver.tick(now) {
+            replies.push(reply);
+        }
+        while let Some(Ok(frame)) = decoder.poll() {
+            if let Some(reply) = receiver.handle_frame(&frame, now) {
+                replies.push(reply);
+            }
+        }
+
+        assert_eq!(replies.len(), 1);
+        match &replies[0] {
+            SyncReply::Ack(resp) => {
+                assert_eq!(resp.status, "ok");
+                assert_eq!(resp.synced, 3);
+                assert_eq!(resp.total_bytes, blob.len());
+            }
+            other => panic!("expected Ack, got {other:?}"),
+        }
+        assert_eq!(receiver.vault_ref().lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn handle_frame_ignores_non_sync_message_types() {
+        // InputInject/FramebufferRequest (WS5's own agent verify-seam
+        // message types) are out of scope for the sync state machine --
+        // `handle_frame`'s `_ => None` fallback must ignore them, exactly
+        // like it already ignores anything else that isn't
+        // Ping/SyncBegin/SyncChunk/SyncEnd.
+        let mut receiver = SerialSyncReceiver::new(descriptor());
+        let mut decoder = Decoder::new();
+        decoder.feed(&encode_frame(MessageType::InputInject, 0, &[]).unwrap());
+        let frame = decoder.poll().unwrap().unwrap();
+
+        assert!(receiver.handle_frame(&frame, Instant::now()).is_none());
+        assert!(receiver.vault_ref().lock().unwrap().is_empty());
     }
 }

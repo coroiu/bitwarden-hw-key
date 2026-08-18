@@ -21,6 +21,15 @@ path = "src/main.rs"
 [dependencies]
 bhk-core = { path = "../core" }
 push-protocol = { path = "../push-protocol" }
+# `remote_verify_cli` (WS5, bead ai-bitwarden-hw-key-2ox.5)'s host-side half
+# of the agent verify-seam: builds/decodes the same `device_link`-framed
+# `InputInject`/`FramebufferRequest`/`FramebufferData` messages the T-Embed's
+# `firmware` (`remote-verify` feature) speaks over USB-Serial-JTAG. Portable
+# path dep (see `device-link/Cargo.toml`'s own dependency-lightness
+# rationale) -- already proven to build for a host target via
+# `serial-sync-core`'s tests, this is simply the first time `emulator`
+# itself names it.
+device-link = { path = "../device-link" }
 uuid = { version = "1.8.0", features = ["v4", "serde"] }
 embedded-graphics = "0.8.1"
 serde = { version = "1.0", features = ["derive"] }
