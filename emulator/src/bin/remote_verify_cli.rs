@@ -47,10 +47,18 @@ use device_link::{
     Frame, FramebufferHeader, MessageType, WireIntent,
 };
 
-/// How long `ping`/`screenshot` wait for a reply before giving up. Real
+/// How long `ping`/`inject` wait for a reply before giving up. Real
 /// hardware over USB-Serial-JTAG replies within milliseconds; this is
 /// generous headroom, not a tuned minimum.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long `screenshot` waits for the full (possibly ~100-chunk)
+/// `FramebufferData` sequence to arrive. Deliberately longer than
+/// `REPLY_TIMEOUT`: comfortably above the firmware's own
+/// `CAPTURE_WRITE_DEADLINE` (10s, see `board::remote_verify::capture_handler`),
+/// so a slow-but-eventually-successful transfer isn't cut off by the CLI
+/// before the device itself gives up.
+const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn usage() -> ! {
     eprintln!(
@@ -191,13 +199,21 @@ fn run_screenshot(io: &mut PortIo, out_path: &str) -> ExitCode {
     let mut decoder = Decoder::new();
     let mut reassembler = Reassembler::new();
     let mut header: Option<FramebufferHeader> = None;
-    let deadline = Instant::now() + REPLY_TIMEOUT;
+    let deadline = Instant::now() + SCREENSHOT_TIMEOUT;
 
     loop {
         let Some(frame) = io.recv_frame_until(&mut decoder, deadline) else {
             eprintln!("timed out waiting for FramebufferData");
             return ExitCode::FAILURE;
         };
+        if frame.msg_type == MessageType::Log {
+            // Surface the device's own framed log lines live -- lets a
+            // human/agent watching this command see capture_handler's
+            // progress markers (bead ai-bitwarden-hw-key-2ox.5) if a
+            // transfer stalls, instead of only a bare timeout.
+            eprintln!("[device] {}", String::from_utf8_lossy(&frame.payload));
+            continue;
+        }
         if frame.msg_type != MessageType::FramebufferData {
             continue;
         }

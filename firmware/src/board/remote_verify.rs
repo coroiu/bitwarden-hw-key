@@ -32,10 +32,12 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bhk_core::platform::{DisplayPower, DisplaySurface, FrameBuffer565};
 use bhk_core::{platform::InputSource, NavIntent};
 use device_link::{encode_chunks, from_cbor, FramebufferHeader, MessageType, PixelFormat, WireIntent};
+use esp_idf_hal::delay::TickType;
 
 use super::board_config::{DISPLAY_HEIGHT, DISPLAY_WIDTH};
 use super::framed_log::SharedUsbLink;
@@ -138,39 +140,106 @@ pub fn inject_handler(payload: &[u8], injected: &Arc<Mutex<VecDeque<NavIntent>>>
     }
 }
 
+/// Chunk size for a `FramebufferData` sequence's frames. Deliberately far
+/// smaller than `device_link::MAX_PAYLOAD_LEN` (8 KiB): the underlying
+/// `UsbSerialJtagLink`'s TX ring buffer is a couple KB at most (see
+/// `board::usb_serial_link::TX_BUFFER_SIZE`), and a small chunk size
+/// paired with the lock-releasing, bounded-timeout write loop below --
+/// rather than one giant `BLOCK`-timeout write per chunk -- is what
+/// actually fixes the on-hardware hang this bead found. See
+/// `UsbSerialJtagLink::write_timeout`'s doc comment for the full story.
+const CAPTURE_CHUNK_LEN: usize = 1024;
+
+/// How long a single `write_timeout` attempt waits for TX ring-buffer
+/// space before this function releases the `SharedUsbLink` lock and
+/// retries. Short enough that the framed logger (a different thread,
+/// wanting the same lock) is never starved for more than this long at a
+/// time.
+const WRITE_ATTEMPT_TIMEOUT_MS: u64 = 50;
+
+/// Overall deadline for writing one complete `FramebufferData` sequence.
+/// Each individual write attempt is bounded by [`WRITE_ATTEMPT_TIMEOUT_MS`]
+/// (so no single attempt can stall forever); this instead bounds the
+/// total number of retries, so a host that vanishes mid-transfer doesn't
+/// tie up the RX thread indefinitely either. Matches
+/// `remote_verify_cli`'s own `REPLY_TIMEOUT`.
+const CAPTURE_WRITE_DEADLINE: Duration = Duration::from_secs(10);
+
 /// `MessageType::FramebufferRequest` handler: reads the last flushed
 /// frame out of `last_frame`, frames it as a `FramebufferData` sequence
 /// (a 5-byte [`FramebufferHeader`] followed by raw pixel bytes, chunked
 /// via [`device_link::chunk::encode_chunks`] exactly like a `SyncChunk`
-/// sequence), and writes it straight to `link`.
+/// sequence), and writes it to `link`.
 ///
-/// Locks `last_frame` only long enough to clone it out, and `link` only
-/// around each individual chunk write -- never holds either lock across
-/// the whole (potentially several-chunk) write sequence, so a slow SPI
-/// write or a concurrently-running `feed`/`tick` call is never blocked on
-/// this.
+/// Locks `last_frame` only long enough to clone it out. `link` is locked
+/// only around each bounded `write_timeout` attempt -- NEVER across a
+/// write that could stall indefinitely.
+///
+/// **Replaces an earlier version** that chunked at `MAX_PAYLOAD_LEN` (8
+/// KiB) and did one `BLOCK`-timeout `write` per chunk while holding the
+/// link lock. On a real T-Embed CC1101 this froze the whole device: the
+/// TX ring buffer is far smaller than one 8 KiB chunk, so the write
+/// stalled waiting for the host to drain it, and holding the link lock
+/// for that entire stall blocked every other user of the same link too
+/// (the framed logger, any concurrent sync reply) -- indistinguishable
+/// from a full hang. Confirmed via `UsbSerialJtagLink::write`'s
+/// `esp_idf_hal::delay::BLOCK` timeout and the default `tx_buffer_size`
+/// of 256 bytes (bead ai-bitwarden-hw-key-2ox.5).
+///
+/// Progress is logged sparingly (start, after the clone, after chunking,
+/// every 32nd chunk, and completion/failure) via the framed logger --
+/// itself fixed in this same bead to use a bounded write, so these calls
+/// can't reintroduce the exact hang this function is fixing.
 pub fn capture_handler(last_frame: &Arc<Mutex<Vec<u8>>>, link: &SharedUsbLink) {
+    log::info!("remote-verify: capture_handler start");
+
     let pixels = last_frame.lock().unwrap().clone();
+    log::info!("remote-verify: cloned {} last_frame byte(s)", pixels.len());
 
     let header = FramebufferHeader { width: DISPLAY_WIDTH, height: DISPLAY_HEIGHT, format: PixelFormat::Rgb565 };
     let mut blob = header.encode().to_vec();
     blob.extend_from_slice(&pixels);
+    log::info!("remote-verify: built {}-byte capture blob", blob.len());
 
-    let Ok(chunks) = encode_chunks(MessageType::FramebufferData, &blob, device_link::MAX_PAYLOAD_LEN) else {
+    let Ok(chunks) = encode_chunks(MessageType::FramebufferData, &blob, CAPTURE_CHUNK_LEN) else {
         log::error!("remote-verify: framebuffer capture blob too large to chunk");
         return;
     };
+    let chunk_count = chunks.len();
+    log::info!("remote-verify: encoded into {chunk_count} chunk(s) of <= {CAPTURE_CHUNK_LEN} bytes");
 
-    for chunk_frame in chunks {
-        let write_result = {
-            let mut guard = link.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.write(&chunk_frame)
-        };
-        if let Err(e) = write_result {
-            log::error!("remote-verify: framebuffer chunk write failed: {e:?}");
-            return;
+    let deadline = Instant::now() + CAPTURE_WRITE_DEADLINE;
+    for (index, chunk_frame) in chunks.into_iter().enumerate() {
+        if index % 32 == 0 || index + 1 == chunk_count {
+            log::info!("remote-verify: writing chunk {}/{chunk_count}", index + 1);
+        }
+
+        let mut offset = 0;
+        while offset < chunk_frame.len() {
+            if Instant::now() >= deadline {
+                log::error!(
+                    "remote-verify: framebuffer capture timed out (chunk {}/{chunk_count}, {offset}/{} byte(s) of it sent)",
+                    index + 1,
+                    chunk_frame.len()
+                );
+                return;
+            }
+
+            let write_result = {
+                let mut guard = link.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.write_timeout(&chunk_frame[offset..], TickType::new_millis(WRITE_ATTEMPT_TIMEOUT_MS).ticks())
+            };
+            match write_result {
+                Ok(n) => offset += n,
+                Err(e) => {
+                    log::error!("remote-verify: framebuffer chunk write failed: {e:?}");
+                    return;
+                }
+            }
         }
     }
+
+    log::info!("remote-verify: capture complete ({chunk_count} chunk(s) sent)");
 }
 
 #[cfg(test)]

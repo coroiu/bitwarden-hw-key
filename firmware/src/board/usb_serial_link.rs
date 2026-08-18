@@ -61,11 +61,25 @@
 //! resolved by this file compiling; it is only resolved by the Phase B
 //! hardware evidence.
 
-use esp_idf_hal::delay::NON_BLOCK;
+use esp_idf_hal::delay::{TickType_t, NON_BLOCK};
 use esp_idf_hal::gpio::{Gpio19, Gpio20};
 use esp_idf_hal::peripheral::Peripheral;
 use esp_idf_hal::sys::EspError;
 use esp_idf_hal::usb_serial::{UsbSerialConfig, UsbSerialDriver, USB_SERIAL};
+
+/// The underlying `esp_idf_hal::usb_serial::config::Config::new()` default
+/// (`tx_buffer_size: 256`) is tiny relative to a `FramebufferData`
+/// sequence's ~100KB total payload (bead ai-bitwarden-hw-key-2ox.5's WS5
+/// agent verify-seam). Raised here (applies to every `UsbSerialJtagLink`,
+/// not just the capture path) purely to reduce how often a write has to
+/// wait for the ring buffer to drain at all -- it does NOT by itself make
+/// blocking-forever safe; callers pushing large payloads still must use
+/// [`UsbSerialJtagLink::write_timeout`] in a lock-releasing retry loop
+/// rather than [`UsbSerialJtagLink::write`] (see that method's doc
+/// comment for why: a `BLOCK`-timeout write held across `SharedUsbLink`'s
+/// lock froze the whole device on real hardware once payloads exceeded
+/// this buffer by two orders of magnitude).
+const TX_BUFFER_SIZE: usize = 2048;
 
 /// A non-blocking-read, blocking-write byte transport over the ESP32-S3's
 /// native USB-Serial-JTAG peripheral.
@@ -116,7 +130,7 @@ impl<'d> UsbSerialJtagLink<'d> {
             usb_serial,
             usb_d_minus,
             usb_d_plus,
-            &UsbSerialConfig::new(),
+            &UsbSerialConfig::new().tx_buffer_size(TX_BUFFER_SIZE),
         )?;
         Ok(Self { driver })
     }
@@ -149,6 +163,35 @@ impl<'d> UsbSerialJtagLink<'d> {
     /// buffer; do not call this from the render loop.
     pub fn write(&mut self, bytes: &[u8]) -> Result<usize, EspError> {
         self.driver.write(bytes, esp_idf_hal::delay::BLOCK)
+    }
+
+    /// Writes as many of `bytes` as fit into the TX ring buffer within
+    /// `timeout` ticks, returning the number of bytes actually written --
+    /// which may be FEWER than `bytes.len()` (see
+    /// `usb_serial_jtag_write_bytes`'s own "returns the number of bytes
+    /// written" contract). Unlike [`Self::write`], this never blocks
+    /// longer than `timeout`.
+    ///
+    /// **Why this exists** (bead ai-bitwarden-hw-key-2ox.5's on-hardware
+    /// finding): the agent verify-seam's `FramebufferData` capture
+    /// (`board::remote_verify::capture_handler`) pushes a ~100KB payload
+    /// in chunks through this link while holding `SharedUsbLink`'s
+    /// `Mutex` for each write -- with [`Self::write`]'s unbounded `BLOCK`
+    /// timeout, a chunk larger than the TX ring buffer stalls until the
+    /// host drains it, and since the lock is held for the whole stall,
+    /// every OTHER user of the same link (the framed logger, a concurrent
+    /// sync reply) blocks too, which is indistinguishable from the whole
+    /// device hanging -- confirmed on real T-Embed CC1101 hardware.
+    /// Callers that need "all bytes eventually sent" must loop on the
+    /// remainder themselves, RELEASING the lock between attempts (see
+    /// `capture_handler`), so a slow-to-drain host only ever blocks other
+    /// link users for at most one `timeout` at a time, never indefinitely.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EspError` under the same conditions as [`Self::write`].
+    pub fn write_timeout(&mut self, bytes: &[u8], timeout: TickType_t) -> Result<usize, EspError> {
+        self.driver.write(bytes, timeout)
     }
 
     /// Whether the USB-CDC host side is currently connected (per
