@@ -44,12 +44,16 @@ use std::sync::{Arc, Mutex};
 /// constructed from owned (not borrowed) peripheral values, which is the
 /// only way `Peripherals::take()` hands them out.
 ///
-/// `#[allow(dead_code)]`: only used today by `main.rs`'s
-/// `#[cfg(feature = "usb-link-echo")]` harness -- the default build
-/// doesn't install this logger yet (that's `WS3b`'s job once it wires the
-/// real sync transport in), so a default build genuinely never
-/// references this type.
-#[allow(dead_code)]
+/// Used by both `main.rs`'s `#[cfg(feature = "usb-link-echo")]` harness
+/// and, since WS3b (bead ai-bitwarden-hw-key-2ox.3), the true-default
+/// build's logger install + serial-sync RX thread, which share this exact
+/// handle (there is only one `UsbSerialJtagLink` instance per process --
+/// see that module's "Exclusive ownership" doc comment).
+///
+/// `#[cfg_attr(feature = "demo-seed", allow(dead_code))]`: the `demo-seed`
+/// hardware-test aid never installs this logger (see `main.rs`'s doc
+/// comment).
+#[cfg_attr(feature = "demo-seed", allow(dead_code))]
 pub type SharedUsbLink = Arc<Mutex<UsbSerialJtagLink<'static>>>;
 
 /// Installs [`FramedUsbLogger`] as the global `log` sink.
@@ -65,7 +69,7 @@ pub type SharedUsbLink = Arc<Mutex<UsbSerialJtagLink<'static>>>;
 /// Returns [`log::SetLoggerError`] if a logger (this one or another) has
 /// already been installed for this process -- `log::set_logger` may only
 /// succeed once.
-#[allow(dead_code)] // see `SharedUsbLink`'s doc comment: usb-link-echo-only today
+#[cfg_attr(feature = "demo-seed", allow(dead_code))] // see `SharedUsbLink`'s doc comment
 pub fn install(link: SharedUsbLink, max_level: log::LevelFilter) -> Result<(), log::SetLoggerError> {
     let logger: &'static FramedUsbLogger = Box::leak(Box::new(FramedUsbLogger { link }));
     log::set_logger(logger)?;
@@ -73,7 +77,7 @@ pub fn install(link: SharedUsbLink, max_level: log::LevelFilter) -> Result<(), l
     Ok(())
 }
 
-#[allow(dead_code)] // see `SharedUsbLink`'s doc comment: usb-link-echo-only today
+#[cfg_attr(feature = "demo-seed", allow(dead_code))] // see `SharedUsbLink`'s doc comment
 struct FramedUsbLogger {
     link: SharedUsbLink,
 }

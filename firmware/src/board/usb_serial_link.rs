@@ -38,8 +38,11 @@
 //!
 //! # What this module does NOT do
 //!
-//! - It does not touch `main.rs`'s run-loop wiring (main.rs:178-185) --
-//!   that's `WS3b` (`ai-bitwarden-hw-key-2ox.3`)'s job.
+//! - It does not decide how `main.rs` wires the run loop together (that
+//!   wiring -- the RX thread, `SerialSyncReceiver`/`SerialSyncSource`
+//!   construction, and the framed logger install -- lives in `main.rs`
+//!   itself, WS3b, bead `ai-bitwarden-hw-key-2ox.3`); this module is only
+//!   the raw byte transport those pieces are built on top of.
 //! - It does not touch the ESP-IDF console / `CONFIG_ESP_CONSOLE_*`
 //!   sdkconfig -- that's this bead's own Phase C, gated on Phase B passing
 //!   first.
@@ -72,17 +75,20 @@ use esp_idf_hal::usb_serial::{UsbSerialConfig, UsbSerialDriver, USB_SERIAL};
 /// lifetime parameter mirrors `UsbSerialDriver<'d>`'s own borrow of the
 /// peripheral.
 ///
-/// `#[allow(dead_code)]` on this type and its impl block: only
-/// constructed today by `main.rs`'s `#[cfg(feature = "usb-link-echo")]`
-/// harness (WS2 Phase B) -- the default build doesn't yet wire this into
-/// the real app (that's `WS3b`, bead ai-bitwarden-hw-key-2ox.3), so a
-/// default (non-`usb-link-echo`) build genuinely never constructs one.
-#[allow(dead_code)]
+/// Constructed by both `main.rs`'s `#[cfg(feature = "usb-link-echo")]`
+/// harness (WS2 Phase B) and, since WS3b (bead ai-bitwarden-hw-key-2ox.3),
+/// the true-default build's real serial-sync RX thread wiring.
+///
+/// `#[cfg_attr(feature = "demo-seed", allow(dead_code))]`: the `demo-seed`
+/// hardware-test aid (credential-list scrolling, no sync transport) never
+/// constructs one -- see `main.rs`'s doc comment on why that build keeps
+/// the plain `EspLogger` instead.
+#[cfg_attr(feature = "demo-seed", allow(dead_code))]
 pub struct UsbSerialJtagLink<'d> {
     driver: UsbSerialDriver<'d>,
 }
 
-#[allow(dead_code)]
+#[cfg_attr(feature = "demo-seed", allow(dead_code))]
 impl<'d> UsbSerialJtagLink<'d> {
     /// Installs the USB-Serial-JTAG driver and takes ownership of the
     /// peripheral (see this module's doc comment on exclusive ownership).
@@ -148,6 +154,13 @@ impl<'d> UsbSerialJtagLink<'d> {
     /// Whether the USB-CDC host side is currently connected (per
     /// `usb_serial_jtag_is_connected`). Not yet exercised on hardware --
     /// see this module's doc comment on verification status.
+    ///
+    /// `#[allow(dead_code)]`: only called today by `main.rs`'s
+    /// `#[cfg(feature = "usb-link-echo")]` harness's heartbeat log line --
+    /// WS3b's serial-sync RX loop (bead ai-bitwarden-hw-key-2ox.3) doesn't
+    /// need it (a disconnected host just means `read_nonblocking` keeps
+    /// returning `Ok(0)`), so the default build genuinely never calls it.
+    #[allow(dead_code)]
     pub fn is_connected(&self) -> bool {
         self.driver.is_connected()
     }
