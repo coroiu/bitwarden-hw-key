@@ -40,7 +40,17 @@
 //! ```text
 //! remote_verify_cli <port> ping
 //! remote_verify_cli <port> inject <next|prev|activate|back|nextn:N>
+//! remote_verify_cli <port> sync-smoke-test
 //! ```
+//!
+//! `sync-smoke-test` drives a real `SyncBegin`/`SyncChunk`/`SyncEnd`
+//! sequence for one throwaway credential and prints the `SyncAck`/
+//! `SyncNack` reply -- a minimal real-hardware regression check for the
+//! sync path (WS2/WS3b), independent of the agent verify-seam this
+//! binary otherwise exercises. Added for bead `ai-bitwarden-hw-key-2ox.5`'s
+//! hardware smoke test after the framed-logger safety fix, reusing the
+//! same `device_link`/`push_protocol` wire types
+//! `serial_sync_core::receiver`'s own tests build from.
 
 use std::env;
 use std::fs::{File, OpenOptions};
@@ -49,16 +59,20 @@ use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use device_link::{decoder::Decoder, encode_frame, from_cbor, to_cbor, DeviceDescriptor, Frame, MessageType, WireIntent};
+use device_link::{
+    chunk::encode_chunks, crc32, decoder::Decoder, encode_frame, from_cbor, to_cbor, DeviceDescriptor, Frame,
+    MessageType, SyncBegin, SyncEnd, SyncNack, WireIntent,
+};
+use push_protocol::{Credential, SyncRequest, SyncResponse};
 
-/// How long `ping`/`inject` wait for a reply before giving up. Real
-/// hardware over USB-Serial-JTAG replies within milliseconds; this is
-/// generous headroom, not a tuned minimum.
+/// How long `ping`/`inject`/`sync-smoke-test` wait for a reply before
+/// giving up. Real hardware over USB-Serial-JTAG replies within
+/// milliseconds; this is generous headroom, not a tuned minimum.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  remote_verify_cli <port> ping\n  remote_verify_cli <port> inject <next|prev|activate|back|nextn:N>\n\nNote: screenshot capture is deferred, see bead ai-bitwarden-hw-key-zmu."
+        "usage:\n  remote_verify_cli <port> ping\n  remote_verify_cli <port> inject <next|prev|activate|back|nextn:N>\n  remote_verify_cli <port> sync-smoke-test\n\nNote: screenshot capture is deferred, see bead ai-bitwarden-hw-key-zmu."
     );
     std::process::exit(2);
 }
@@ -184,6 +198,86 @@ fn run_inject(io: &mut PortIo, intent: WireIntent) -> ExitCode {
     }
 }
 
+/// Drives one real `SyncBegin` -> `SyncChunk*` -> `SyncEnd` sequence for a
+/// single throwaway credential and reports the `SyncAck`/`SyncNack`
+/// reply -- a minimal regression check that the WS2/WS3b sync path still
+/// works on real hardware, independent of the agent verify-seam. Mirrors
+/// `serial_sync_core::receiver`'s own test helper (`encode_sync_wire`),
+/// just writing to a real port instead of an in-memory `Decoder`.
+fn run_sync_smoke_test(io: &mut PortIo) -> ExitCode {
+    let request = SyncRequest {
+        credentials: vec![Credential {
+            id: uuid::Uuid::new_v4(),
+            name: "WS5 smoke test".to_string(),
+            username: "smoke-test@example.com".to_string(),
+            password: "hunter2".to_string(),
+            uri: None,
+            notes: None,
+        }],
+    };
+    let blob = to_cbor(&request).expect("SyncRequest is always CBOR-encodable");
+
+    // A 1-credential blob is nowhere near u32::MAX.
+    #[allow(clippy::cast_possible_truncation)]
+    let begin = SyncBegin { total_bytes: blob.len() as u32, item_count: 1 };
+    let begin_frame =
+        encode_frame(MessageType::SyncBegin, 0, &to_cbor(&begin).unwrap()).expect("SyncBegin payload is tiny");
+    if let Err(e) = io.write_frame(&begin_frame) {
+        eprintln!("write failed (SyncBegin): {e}");
+        return ExitCode::FAILURE;
+    }
+
+    let chunk_frames = match encode_chunks(MessageType::SyncChunk, &blob, 1024) {
+        Ok(frames) => frames,
+        Err(e) => {
+            eprintln!("failed to chunk sync blob: {e:?}");
+            return ExitCode::FAILURE;
+        }
+    };
+    for frame in chunk_frames {
+        if let Err(e) = io.write_frame(&frame) {
+            eprintln!("write failed (SyncChunk): {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let end = SyncEnd { crc32_of_whole_blob: crc32(&blob) };
+    let end_frame = encode_frame(MessageType::SyncEnd, 0, &to_cbor(&end).unwrap()).expect("SyncEnd payload is tiny");
+    if let Err(e) = io.write_frame(&end_frame) {
+        eprintln!("write failed (SyncEnd): {e}");
+        return ExitCode::FAILURE;
+    }
+
+    let mut decoder = Decoder::new();
+    let deadline = Instant::now() + REPLY_TIMEOUT;
+    loop {
+        let Some(frame) = io.recv_frame_until(&mut decoder, deadline) else {
+            eprintln!("timed out waiting for SyncAck/SyncNack");
+            return ExitCode::FAILURE;
+        };
+        match frame.msg_type {
+            MessageType::SyncAck => {
+                return match from_cbor::<SyncResponse>(&frame.payload) {
+                    Ok(resp) => {
+                        println!("SyncAck: status={} synced={} total_bytes={}", resp.status, resp.synced, resp.total_bytes);
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("malformed SyncAck payload: {e}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+            MessageType::SyncNack => {
+                let nack = from_cbor::<SyncNack>(&frame.payload);
+                eprintln!("SyncNack received: {nack:?}");
+                return ExitCode::FAILURE;
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Stub -- screenshot capture is DEFERRED, see this file's module doc and
 /// bead `ai-bitwarden-hw-key-zmu`. The firmware side no longer replies to
 /// `FramebufferRequest` at all (a deliberate no-op, see
@@ -218,6 +312,7 @@ fn main() -> ExitCode {
             let Some(intent_arg) = args.get(3) else { usage() };
             run_inject(&mut io, parse_intent(intent_arg))
         }
+        "sync-smoke-test" => run_sync_smoke_test(&mut io),
         "screenshot" => {
             let Some(out_path) = args.get(3) else { usage() };
             run_screenshot(&mut io, out_path)
