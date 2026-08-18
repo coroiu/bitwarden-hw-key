@@ -1042,6 +1042,50 @@ mod tests {
             assert_eq!(transport.descriptor().id, descriptor.id);
         }
 
+        /// Regression coverage for `ai-bitwarden-hw-key-1u9`: proves the
+        /// `SyncNack` handling in `read_until` (see
+        /// `read_until_sync_nack_maps_to_protocol_error` above) actually
+        /// reaches callers through the full `DeviceTransport::push` path,
+        /// not just the bare `read_until` helper in isolation. Before this
+        /// test, WS6a's only push()-level duplex test
+        /// (`from_stream_transport_pushes_over_an_in_memory_duplex_without_real_hardware`)
+        /// exercised the `SyncAck` success path exclusively -- a real
+        /// device's reject reply during `push()` was never proven to
+        /// surface as anything other than a raw byte stream `read_until`
+        /// happens to also understand.
+        #[tokio::test]
+        async fn push_surfaces_device_sync_nack_as_protocol_error() {
+            let (client, mut server) = tokio::io::duplex(8192);
+            let descriptor = DeviceDescriptor {
+                id: "sim".to_string(),
+                name: "Simulated T-Embed".to_string(),
+                kind: DeviceKind::UsbSerial,
+            };
+            let transport = UsbSerialTransport::from_stream(client, descriptor);
+
+            let nack = SyncNack {
+                code: 3,
+                message: "sync blob CRC mismatch".to_string(),
+            };
+            let nack_payload = device_link::to_cbor(&nack).unwrap();
+            let nack_frame = encode_frame(MessageType::SyncNack, 0, &nack_payload).unwrap();
+            server.write_all(&nack_frame).await.unwrap();
+
+            let result = transport.push(&sample_sync_request()).await;
+
+            match result {
+                Err(TransportError::Protocol(msg)) => {
+                    assert!(
+                        msg.contains("sync blob CRC mismatch"),
+                        "expected the device's own Nack message, got: {msg}"
+                    );
+                }
+                other => panic!(
+                    "expected TransportError::Protocol carrying the device's Nack reason, got {other:?}"
+                ),
+            }
+        }
+
         #[test]
         fn usb_serial_provider_list_targets_does_not_panic_with_no_device_attached() {
             // No assertion on contents (this host may or may not have
