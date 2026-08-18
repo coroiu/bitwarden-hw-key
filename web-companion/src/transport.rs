@@ -307,7 +307,27 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 /// after writing the full `SyncBegin`/`SyncChunk*`/`SyncEnd` sequence.
 /// Longer than `HANDSHAKE_TIMEOUT` because the device may need to decode
 /// CBOR, persist to NVS, and update its UI before replying.
-const PUSH_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+///
+/// # Must stay strictly greater than the device's own sync timeout
+///
+/// The firmware's `serial_sync_core::SerialSyncReceiver` aborts a
+/// stalled/corrupted in-flight transfer and replies with a
+/// `SyncNack(Timeout)` after its own `DEFAULT_SYNC_TIMEOUT` (`serial-sync-
+/// core/src/receiver.rs`, currently 10s). This constant used to also be
+/// exactly 10s (found investigating `ai-bitwarden-hw-key-1u9`): a
+/// well-behaved device that correctly detects a stall and starts writing
+/// its Timeout `SyncNack` right at the 10s mark has no guaranteed way to
+/// get that reply back to the host before the host's OWN 10s deadline
+/// elapses -- the host would then report a generic "timed out waiting for
+/// device reply" (`TransportError::Unreachable`) instead of the device's
+/// real, more actionable reason (`TransportError::Protocol`), even though
+/// `read_until` already handles `SyncNack` correctly (see its doc comment)
+/// -- there was simply no Nack to see yet. Kept at double the device's
+/// timeout (not just "+1s") so this margin survives comfortably even if
+/// `DEFAULT_SYNC_TIMEOUT` or scheduling jitter changes later; see
+/// `push_reply_timeout_has_margin_over_device_sync_timeout` for the
+/// regression test pinning this relationship.
+const PUSH_REPLY_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// CRC32 (CRC-32/ISO-HDLC) of the whole CBOR `SyncRequest` blob, for
 /// `device_link::SyncEnd::crc32_of_whole_blob`. Was a hand-rolled
@@ -1047,7 +1067,7 @@ mod tests {
         /// `read_until_sync_nack_maps_to_protocol_error` above) actually
         /// reaches callers through the full `DeviceTransport::push` path,
         /// not just the bare `read_until` helper in isolation. Before this
-        /// test, WS6a's only push()-level duplex test
+        /// test, `WS6a`'s only push()-level duplex test
         /// (`from_stream_transport_pushes_over_an_in_memory_duplex_without_real_hardware`)
         /// exercised the `SyncAck` success path exclusively -- a real
         /// device's reject reply during `push()` was never proven to
@@ -1082,6 +1102,49 @@ mod tests {
                 }
                 other => panic!(
                     "expected TransportError::Protocol carrying the device's Nack reason, got {other:?}"
+                ),
+            }
+        }
+
+        /// Regression coverage for `ai-bitwarden-hw-key-1u9`'s second
+        /// finding: even with `SyncNack` handling correct end-to-end
+        /// (previous test), the OLD `PUSH_REPLY_TIMEOUT` (10s, identical to
+        /// the device's own `DEFAULT_SYNC_TIMEOUT`) raced a well-behaved
+        /// device that only starts writing its Timeout `SyncNack` right at
+        /// the 10s boundary. Uses `start_paused` virtual time (not a real
+        /// ~10s sleep) to simulate the device's reply landing at 10.5s --
+        /// after the old timeout, within the new one -- and asserts it
+        /// still surfaces as the device's real reason, not a generic
+        /// timeout.
+        #[tokio::test(start_paused = true)]
+        async fn push_reply_timeout_has_margin_over_device_sync_timeout() {
+            let (client, mut server) = tokio::io::duplex(8192);
+            let descriptor = DeviceDescriptor {
+                id: "sim".to_string(),
+                name: "Simulated T-Embed".to_string(),
+                kind: DeviceKind::UsbSerial,
+            };
+            let transport = UsbSerialTransport::from_stream(client, descriptor);
+
+            tokio::spawn(async move {
+                // Mirrors serial_sync_core::DEFAULT_SYNC_TIMEOUT (10s) plus
+                // a little slack for the device to notice, build, and
+                // start writing its reply.
+                tokio::time::sleep(Duration::from_millis(10_500)).await;
+                let nack = SyncNack { code: 2, message: "sync timed out".to_string() };
+                let nack_payload = device_link::to_cbor(&nack).unwrap();
+                let nack_frame = encode_frame(MessageType::SyncNack, 0, &nack_payload).unwrap();
+                server.write_all(&nack_frame).await.unwrap();
+            });
+
+            let result = transport.push(&sample_sync_request()).await;
+
+            match result {
+                Err(TransportError::Protocol(msg)) => {
+                    assert!(msg.contains("sync timed out"), "expected the device's real reason, got: {msg}");
+                }
+                other => panic!(
+                    "expected the device's delayed Timeout SyncNack to still surface as Protocol, got {other:?} -- PUSH_REPLY_TIMEOUT no longer has margin over the device's own timeout"
                 ),
             }
         }
