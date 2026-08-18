@@ -101,7 +101,7 @@ use bhk_core::NavIntent;
 #[cfg(all(feature = "remote-verify", not(any(feature = "usb-link-echo", feature = "demo-seed"))))]
 use device_link::Decoder;
 #[cfg(all(feature = "remote-verify", not(any(feature = "usb-link-echo", feature = "demo-seed"))))]
-use crate::board::remote_verify::{self, CapturingSurface, CompositeInput};
+use crate::board::remote_verify::{self, CompositeInput};
 
 /// ~30fps, matching the emulator's `FRAME_BUDGET` — no product reason yet
 /// for the two to differ (no animation, nothing latency-sensitive in this
@@ -238,9 +238,11 @@ fn serial_sync_rx_loop(mut receiver: SerialSyncReceiver, link: framed_log::Share
 /// replacement RX loop: owns ONE `device_link::Decoder` itself (instead of
 /// relying on `SerialSyncReceiver::feed`'s internal one) so the same byte
 /// stream can carry both real sync frames and the agent verify-seam's
-/// `InputInject`/`FramebufferRequest` frames without double-decoding:
+/// `InputInject` frames without double-decoding:
 /// - `InputInject` -> `remote_verify::inject_handler`
-/// - `FramebufferRequest` -> `remote_verify::capture_handler`
+/// - `FramebufferRequest` -> logged and ignored (see the doc comment on
+///   that match arm below -- capture is DEFERRED, bead
+///   ai-bitwarden-hw-key-zmu, after reboot-looping real hardware)
 /// - every other message type -> `receiver.handle_frame` (the sync
 ///   protocol), so a NEW sync message type added later never needs an
 ///   edit here -- exactly as `feed`'s own decode loop already worked
@@ -256,7 +258,6 @@ fn serial_sync_rx_loop(
     mut receiver: SerialSyncReceiver,
     link: framed_log::SharedUsbLink,
     injected: std::sync::Arc<std::sync::Mutex<VecDeque<NavIntent>>>,
-    last_frame: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
 ) -> ! {
     let mut buf = [0u8; 512];
     let mut decoder = Decoder::new();
@@ -291,7 +292,19 @@ fn serial_sync_rx_loop(
                     remote_verify::inject_handler(&frame.payload, &injected);
                 }
                 device_link::MessageType::FramebufferRequest => {
-                    remote_verify::capture_handler(&last_frame, &link);
+                    // Capture DEFERRED (bead ai-bitwarden-hw-key-zmu): an
+                    // earlier version of this arm called
+                    // `remote_verify::capture_handler`, which reboot-looped
+                    // a real T-Embed CC1101 even after a write-path fix
+                    // (bead ai-bitwarden-hw-key-2ox.5's on-hardware
+                    // findings -- see that function's doc comment). A
+                    // FramebufferRequest must never be able to crash or
+                    // reboot-loop the device, so this is now a deliberate,
+                    // safe no-op: log and move on. The injection seam
+                    // above is unaffected.
+                    log::info!(
+                        "remote-verify: FramebufferRequest received but capture is deferred (bead ai-bitwarden-hw-key-zmu) -- ignoring"
+                    );
                 }
                 _ => {
                     if let Some(reply) = receiver.handle_frame(&frame, Instant::now()) {
@@ -386,21 +399,19 @@ fn main() -> Result<(), EspError> {
     let input = RotaryEncoderInput::new(peripherals.encoder_pin_a, peripherals.encoder_pin_b, peripherals.encoder_button)?;
 
     // WS5 (`remote-verify` feature, bead ai-bitwarden-hw-key-2ox.5): wrap
-    // the real display/input in the agent verify-seam's decorators.
-    // `injected`/`last_frame` are created here (before the serial-sync
-    // block below, which moves the ORIGINAL `Arc`s into the RX thread) so
-    // `CompositeInput`/`CapturingSurface` can each hold a clone. Sized
-    // `last_frame` to exactly `width * height * 2` up front --
-    // `FrameBuffer565::write_be_bytes` (which `CapturingSurface::flush`
-    // calls into) panics on any other length.
+    // the real input in the agent verify-seam's injection decorator.
+    // `injected` is created here (before the serial-sync block below,
+    // which moves the ORIGINAL `Arc` into the RX thread) so
+    // `CompositeInput` can hold a clone.
+    //
+    // NOTE: the display is deliberately NOT wrapped in a capturing
+    // decorator here -- the capture half of this seam is DEFERRED (bead
+    // ai-bitwarden-hw-key-zmu) after reboot-looping real hardware; see
+    // `board::remote_verify`'s module doc. `display` stays plain
+    // `St7789Surface`, identical to the `default` build.
     #[cfg(feature = "remote-verify")]
     let injected: Arc<Mutex<VecDeque<NavIntent>>> = Arc::new(Mutex::new(VecDeque::new()));
-    #[cfg(feature = "remote-verify")]
-    let last_frame: Arc<Mutex<Vec<u8>>> =
-        Arc::new(Mutex::new(vec![0u8; usize::from(DISPLAY_WIDTH) * usize::from(DISPLAY_HEIGHT) * 2]));
 
-    #[cfg(feature = "remote-verify")]
-    let display = CapturingSurface::new(display, Arc::clone(&last_frame));
     #[cfg(feature = "remote-verify")]
     let input = CompositeInput::new(input, Arc::clone(&injected));
 
@@ -454,15 +465,14 @@ fn main() -> Result<(), EspError> {
             // don't share a budget.
             //
             // WS5 (`remote-verify` feature): the RX thread additionally
-            // owns the `injected`/`last_frame` `Arc`s (moved here, not
-            // cloned again -- `display`/`input` above already hold their
-            // own clones) so it can route InputInject/FramebufferRequest
-            // frames to them.
+            // owns the `injected` `Arc` (moved here, not cloned again --
+            // `input` above already holds its own clone) so it can route
+            // InputInject frames to it.
             #[cfg(feature = "remote-verify")]
             let spawn_result = std::thread::Builder::new()
                 .name("serial-sync-rx".into())
                 .stack_size(48 * 1024)
-                .spawn(move || serial_sync_rx_loop(receiver, link, injected, last_frame));
+                .spawn(move || serial_sync_rx_loop(receiver, link, injected));
             #[cfg(not(feature = "remote-verify"))]
             let spawn_result = std::thread::Builder::new()
                 .name("serial-sync-rx".into())

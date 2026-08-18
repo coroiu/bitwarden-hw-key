@@ -2,25 +2,35 @@
 //! gated entirely behind the off-by-default `remote-verify` cargo feature
 //! (mirrors `demo-seed`'s "hardware-test aid, never part of `default`"
 //! posture -- see `Cargo.toml`'s feature doc comment). Lets an agent drive
-//! the real T-Embed's UI (`InputInject`) and capture its framebuffer
-//! (`FramebufferRequest`) over the same USB-Serial-JTAG link `WS3b`'s vault
-//! sync already uses, exactly like the emulator's headless-over-HTTP
-//! protocol drives/observes the desktop build (see
-//! `emulator::platform::input::HttpInput` and
-//! `emulator::platform::headless_surface::SharedHeadlessSurface`, the
-//! templates this module's two seams mirror).
+//! the real T-Embed's UI (`InputInject`) over the same USB-Serial-JTAG
+//! link `WS3b`'s vault sync already uses, exactly like the emulator's
+//! headless-over-HTTP protocol drives the desktop build (see
+//! `emulator::platform::input::HttpInput`, the template
+//! [`CompositeInput`] mirrors).
 //!
-//! Two seams:
-//! - **Injection**: [`CompositeInput`] wraps the real `RotaryEncoderInput`
-//!   and drains a shared `VecDeque<NavIntent>` that [`inject_handler`]
-//!   (called from the RX thread on a decoded `InputInject` frame) pushes
-//!   onto after mapping the wire `WireIntent` via [`wire_intent_to_nav`].
-//! - **Capture**: [`CapturingSurface`] decorates any `DisplaySurface`,
-//!   retaining a copy of the last flushed frame (already in the wire's
-//!   big-endian Rgb565 byte order, via `FrameBuffer565::write_be_bytes`)
-//!   for [`capture_handler`] (called from the RX thread on a decoded
-//!   `FramebufferRequest` frame) to read out and frame as a
-//!   `FramebufferData` sequence.
+//! **Injection** (active): [`CompositeInput`] wraps the real
+//! `RotaryEncoderInput` and drains a shared `VecDeque<NavIntent>` that
+//! [`inject_handler`] (called from the RX thread on a decoded
+//! `InputInject` frame) pushes onto after mapping the wire `WireIntent`
+//! via [`wire_intent_to_nav`].
+//!
+//! **Capture (DEFERRED, bead `ai-bitwarden-hw-key-zmu`):** an earlier
+//! revision of this module also captured the framebuffer
+//! ([`CapturingSurface`]/[`capture_handler`], reading it back out on a
+//! `FramebufferRequest`). On real T-Embed CC1101 hardware this reboot-
+//! looped the device: the fix for the first hang (a `BLOCK`-timeout write
+//! held across the shared link lock -- see [`capture_handler`]'s doc
+//! comment for the full mechanism) traded an indefinite freeze for a
+//! task-watchdog reboot loop, and a follow-up attempt at that fix was
+//! never confirmed working before the whole feature was descoped. The
+//! RX thread (`main.rs`'s `serial_sync_rx_loop`) no longer calls
+//! [`capture_handler`] at all -- a `FramebufferRequest` is now a
+//! deliberate no-op (logged and ignored), so it can never crash or
+//! reboot-loop the device. [`CapturingSurface`]/[`capture_handler`] are
+//! left in place (`#[allow(dead_code)]`) as a starting point for bead
+//! `zmu`'s follow-up, not deleted outright -- the injection seam and the
+//! write/logger safety fixes below (which fix a real, independent,
+//! pre-existing WS2/WS3b bug) are this bead's actual deliverable.
 //!
 //! `WireIntent <-> NavIntent` mapping lives here, in `firmware`, and
 //! nowhere else: Rust's orphan rule forbids `impl From<WireIntent> for
@@ -94,11 +104,18 @@ impl InputSource for CompositeInput {
 /// at capture time. `last_frame` must be pre-sized by the caller to
 /// `width * height * 2` bytes (see `write_be_bytes`'s panic-on-mismatch
 /// contract) before the first `flush`.
+///
+/// **DEFERRED (bead `ai-bitwarden-hw-key-zmu`), not currently constructed
+/// anywhere** -- see this module's doc comment. `BoardPlatform`'s
+/// `remote-verify` display type is plain `St7789Surface` again, matching
+/// `default`; nothing wraps it in this decorator right now.
+#[allow(dead_code)]
 pub struct CapturingSurface<S: DisplaySurface> {
     inner: S,
     last_frame: Arc<Mutex<Vec<u8>>>,
 }
 
+#[allow(dead_code)]
 impl<S: DisplaySurface> CapturingSurface<S> {
     #[must_use]
     pub fn new(inner: S, last_frame: Arc<Mutex<Vec<u8>>>) -> Self {
@@ -190,6 +207,19 @@ const CAPTURE_WRITE_DEADLINE: Duration = Duration::from_secs(10);
 /// every 32nd chunk, and completion/failure) via the framed logger --
 /// itself fixed in this same bead to use a bounded write, so these calls
 /// can't reintroduce the exact hang this function is fixing.
+///
+/// **DEFERRED (bead `ai-bitwarden-hw-key-zmu`), not currently called
+/// anywhere.** Even with the write-path fix described above, a
+/// second on-hardware attempt showed the RX thread's `capture_handler`
+/// invocation being followed by a device reboot loop (not the original
+/// hang) before going fully unresponsive again -- never confirmed fixed.
+/// `main.rs`'s RX thread now handles `MessageType::FramebufferRequest`
+/// as a logged no-op instead of calling this function, so a
+/// `FramebufferRequest` can never crash or reboot-loop the device. Left
+/// in place, not deleted, as a starting point for bead `zmu`'s follow-up
+/// -- whoever picks that up should assume the write-path fix here is
+/// unproven and re-verify it on hardware before re-wiring the RX loop.
+#[allow(dead_code)]
 pub fn capture_handler(last_frame: &Arc<Mutex<Vec<u8>>>, link: &SharedUsbLink) {
     log::info!("remote-verify: capture_handler start");
 

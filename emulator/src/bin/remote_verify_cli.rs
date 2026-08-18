@@ -1,12 +1,9 @@
 //! Host-side CLI half of the agent verify-seam over serial (WS5, bead
 //! `ai-bitwarden-hw-key-2ox.5`): opens a real T-Embed's USB-Serial-JTAG
 //! device path as a plain byte stream and speaks the same
-//! `device_link`-framed `Ping`/`InputInject`/`FramebufferRequest`/
-//! `FramebufferData` messages the firmware's `remote-verify` cargo feature
-//! does, so an agent (or a human) can drive the on-device UI and pull a
-//! screenshot without any GUI tooling -- the real-hardware counterpart to
-//! `emulator`'s own headless-over-HTTP protocol
-//! (`emulator::desktop::http_server`).
+//! `device_link`-framed `Ping`/`InputInject` messages the firmware's
+//! `remote-verify` cargo feature does, so an agent (or a human) can drive
+//! the on-device UI without any GUI tooling.
 //!
 //! # Why a plain file, not a dedicated serial-port crate
 //!
@@ -20,19 +17,29 @@
 //! # Hardware-only; not host-tested here
 //!
 //! This binary's own `open`/`read`/`write` calls are only ever exercised
-//! against real hardware (see bead `ai-bitwarden-hw-key-2ox.5`'s VERIFY
-//! notes) -- there is no host-only test for them. What IS host-tested is
-//! everything this binary is built from: `device-link`'s framing/chunking
-//! (its own crate tests) and `emulator::platform::remote_verify_png`'s
-//! byte-to-PNG conversion (this crate's tests) -- this binary is just
-//! those two pieces wired to a real serial device.
+//! against real hardware -- there is no host-only test for them. What IS
+//! host-tested is everything this binary is built from: `device-link`'s
+//! framing (its own crate tests).
+//!
+//! # Screenshot capture: DEFERRED (bead `ai-bitwarden-hw-key-zmu`)
+//!
+//! An earlier revision of this tool also had a `screenshot` subcommand,
+//! sending `FramebufferRequest` and reassembling the `FramebufferData`
+//! reply into a PNG (via `emulator::platform::remote_verify_png`, still
+//! present and still tested -- only this CLI's use of it was removed).
+//! The on-device handler for that request reboot-looped a real T-Embed
+//! CC1101 and was descoped (see `board::remote_verify`'s module doc);
+//! this CLI's firmware counterpart now answers `FramebufferRequest` with
+//! nothing at all (a safe no-op), so a `screenshot` subcommand would just
+//! time out. [`run_screenshot`] is kept as a clear stub rather than
+//! removed, both to document this and as a starting point for bead
+//! `zmu`'s follow-up.
 //!
 //! # Usage
 //!
 //! ```text
 //! remote_verify_cli <port> ping
 //! remote_verify_cli <port> inject <next|prev|activate|back|nextn:N>
-//! remote_verify_cli <port> screenshot <output.png>
 //! ```
 
 use std::env;
@@ -42,27 +49,16 @@ use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use device_link::{
-    chunk::Reassembler, decoder::Decoder, encode_frame, from_cbor, to_cbor, DeviceDescriptor,
-    Frame, FramebufferHeader, MessageType, WireIntent,
-};
+use device_link::{decoder::Decoder, encode_frame, from_cbor, to_cbor, DeviceDescriptor, Frame, MessageType, WireIntent};
 
 /// How long `ping`/`inject` wait for a reply before giving up. Real
 /// hardware over USB-Serial-JTAG replies within milliseconds; this is
 /// generous headroom, not a tuned minimum.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long `screenshot` waits for the full (possibly ~100-chunk)
-/// `FramebufferData` sequence to arrive. Deliberately longer than
-/// `REPLY_TIMEOUT`: comfortably above the firmware's own
-/// `CAPTURE_WRITE_DEADLINE` (10s, see `board::remote_verify::capture_handler`),
-/// so a slow-but-eventually-successful transfer isn't cut off by the CLI
-/// before the device itself gives up.
-const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(20);
-
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  remote_verify_cli <port> ping\n  remote_verify_cli <port> inject <next|prev|activate|back|nextn:N>\n  remote_verify_cli <port> screenshot <output.png>"
+        "usage:\n  remote_verify_cli <port> ping\n  remote_verify_cli <port> inject <next|prev|activate|back|nextn:N>\n\nNote: screenshot capture is deferred, see bead ai-bitwarden-hw-key-zmu."
     );
     std::process::exit(2);
 }
@@ -188,78 +184,16 @@ fn run_inject(io: &mut PortIo, intent: WireIntent) -> ExitCode {
     }
 }
 
-fn run_screenshot(io: &mut PortIo, out_path: &str) -> ExitCode {
-    let request = encode_frame(MessageType::FramebufferRequest, 0, &[])
-        .expect("empty FramebufferRequest payload never exceeds MAX_PAYLOAD_LEN");
-    if let Err(e) = io.write_frame(&request) {
-        eprintln!("write failed: {e}");
-        return ExitCode::FAILURE;
-    }
-
-    let mut decoder = Decoder::new();
-    let mut reassembler = Reassembler::new();
-    let mut header: Option<FramebufferHeader> = None;
-    let deadline = Instant::now() + SCREENSHOT_TIMEOUT;
-
-    loop {
-        let Some(frame) = io.recv_frame_until(&mut decoder, deadline) else {
-            eprintln!("timed out waiting for FramebufferData");
-            return ExitCode::FAILURE;
-        };
-        if frame.msg_type == MessageType::Log {
-            // Surface the device's own framed log lines live -- lets a
-            // human/agent watching this command see capture_handler's
-            // progress markers (bead ai-bitwarden-hw-key-2ox.5) if a
-            // transfer stalls, instead of only a bare timeout.
-            eprintln!("[device] {}", String::from_utf8_lossy(&frame.payload));
-            continue;
-        }
-        if frame.msg_type != MessageType::FramebufferData {
-            continue;
-        }
-
-        let pixel_bytes = if header.is_some() {
-            // Header already captured from the first FramebufferData frame
-            // -- every continuation frame is raw pixel bytes only.
-            frame.payload.as_slice()
-        } else {
-            match FramebufferHeader::decode(&frame.payload) {
-                Ok((decoded_header, rest)) => {
-                    header = Some(decoded_header);
-                    rest
-                }
-                Err(e) => {
-                    eprintln!("malformed FramebufferHeader: {e:?}");
-                    return ExitCode::FAILURE;
-                }
-            }
-        };
-        let more = frame.more();
-        reassembler.push(pixel_bytes, more);
-        if reassembler.is_done() {
-            break;
-        }
-    }
-
-    let header = header.expect("set on the first FramebufferData frame before is_done() can be true");
-    let pixels = reassembler.finish().expect("is_done() was just checked true");
-
-    match emulator::platform::framebuffer_bytes_to_png(header.width, header.height, &pixels) {
-        Ok(png) => match std::fs::write(out_path, png) {
-            Ok(()) => {
-                println!("wrote {out_path} ({}x{})", header.width, header.height);
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("failed to write {out_path}: {e}");
-                ExitCode::FAILURE
-            }
-        },
-        Err(e) => {
-            eprintln!("bad framebuffer payload: {e:?}");
-            ExitCode::FAILURE
-        }
-    }
+/// Stub -- screenshot capture is DEFERRED, see this file's module doc and
+/// bead `ai-bitwarden-hw-key-zmu`. The firmware side no longer replies to
+/// `FramebufferRequest` at all (a deliberate no-op, see
+/// `board::remote_verify`'s module doc), so sending one here would just
+/// time out; this returns immediately instead of doing that pointlessly.
+fn run_screenshot(_io: &mut PortIo, _out_path: &str) -> ExitCode {
+    eprintln!(
+        "screenshot capture is deferred (bead ai-bitwarden-hw-key-zmu): the firmware's FramebufferRequest handler was reboot-looping real hardware and was disabled. Use the emulator's headless HTTP screenshot endpoint (GET /api/screenshot) for now."
+    );
+    ExitCode::FAILURE
 }
 
 fn main() -> ExitCode {
