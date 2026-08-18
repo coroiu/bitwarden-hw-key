@@ -3,30 +3,97 @@
 //!
 //! M1 replaces the M0 "empty-but-real" shortcut (rebuild the whole
 //! [`Navigator`] on every sync) with a shared, App-owned [`VaultStore`]:
-//! the [`Navigator`] is built exactly once, in [`App::new`], over a root
-//! [`CredentialListView`] that reads the store *live* at render time.
+//! the [`Navigator`] is built exactly once, in [`App::new`], over a
+//! store-backed root screen that reads the store *live* at render time.
 //! [`App::step`] only ever writes into the store — it never touches the
 //! `Navigator` — so a landing sync can never destroy a pushed screen (once
 //! one exists; see the ADR referenced below) or pop the user out mid-read.
 //!
 //! See:
 //! `.planning/decisions/2026-08-12-m1-vault-store-data-ownership.md`.
+//!
+//! As of bead `ai-bitwarden-hw-key-mwg`, that root screen is [`home_screen`]
+//! (a [`HomeMenu`]), not the vault list directly — see
+//! `.planning/decisions/2026-08-18-home-menu-information-architecture.md`.
+//! The vault list ([`credential_list_screen`]) now nests one level under
+//! Home (stack depth 1 -> 2 -> 3 for Home -> Vault -> credential detail),
+//! with Pair device/Settings as sibling stub rows pushing
+//! [`placeholder_screen`]s. Long-press Back on the Home root is a
+//! documented no-op (`Navigator::pop` already refuses to pop the root
+//! screen — no new behavior was needed here, just a new root).
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::credential_detail_view::CredentialDetailView;
 use crate::credential_list_view::CredentialListView;
+use crate::home_menu::HomeMenu;
 use crate::input::NavIntent;
-use crate::render::{Action, FrameBuffer565, Navigator, Screen};
+use crate::render::{Action, FrameBuffer565, MessageView, Navigator, Screen};
 use crate::sync_source::SyncSource;
 use crate::vault_item::VaultItem;
 use crate::vault_store::{SyncStatus, VaultStore};
 
-/// Builds the root screen: a titled, focusable [`CredentialListView`]
+/// Builds the app root screen: a [`HomeMenu`] with three fixed rows —
+/// Vault (item 0, default focus), Pair device (item 1), Settings (item
+/// 2) — wired via [`HomeMenu::on_activate_index`] (bead
+/// `ai-bitwarden-hw-key-mwg`, the Home/main-menu IA):
+///
+/// - Item 0 pushes the real [`credential_list_screen`].
+/// - Items 1/2 push [`placeholder_screen`]s — real stub *screens*, not
+///   disabled/greyed rows (per the ADR: swapping in the real Pair-device/
+///   Settings screens later is a one-line builder change here, not a
+///   reshape of the menu).
+///
+/// Vault being item 0 with `HomeMenu`'s default `selected = 0` is what
+/// gives "Vault is one press away" (per the ADR's rationale) without
+/// auto-entering it on boot — Home is still what's on screen first, so
+/// Pair device/Settings stay discoverable.
+fn home_screen(store: Rc<RefCell<VaultStore>>) -> Screen {
+    let store_for_activate = Rc::clone(&store);
+    let menu = HomeMenu::new(store, move |index| match index {
+        0 => {
+            let store = Rc::clone(&store_for_activate);
+            Action::PushView(Box::new(move || credential_list_screen(store)))
+        }
+        1 => Action::PushView(Box::new(|| placeholder_screen("Pair device", "BLE pairing is coming soon"))),
+        2 => Action::PushView(Box::new(|| placeholder_screen("Settings", "Settings are coming soon"))),
+        // Unreachable in practice: `HomeMenu` always clamps `selected`
+        // to its fixed 3-row range (see its `on_intent`/`move_selection`
+        // clamp), so this callback is never invoked with an out-of-range
+        // index. `Action::None` (rather than a `panic!`/`unreachable!`) is
+        // the same defensive choice `Navigator`/`Screen` make elsewhere
+        // for "this shouldn't happen, but if it somehow does, do nothing"
+        // rather than crash the render loop over a menu-row mismatch.
+        _ => Action::None,
+    });
+    Screen::new("Home", vec![Box::new(menu)]).with_hint("Rotate to move - Press to select")
+}
+
+/// Builds a stubbed screen for a not-yet-implemented feature (Pair device,
+/// Settings) — a real, pushable [`Screen`] via [`Action::PushView`], per
+/// the ADR's "stubbed items are real placeholder screens, not disabled
+/// rows" decision. Non-focusable (`MessageView` doesn't implement
+/// `is_focusable`), so `Screen::initialize_focus` leaves `focused_index`
+/// at `None` — that's fine: long-press Back pops the stack regardless of
+/// which (if any) widget has focus (see `Navigator::dispatch`'s `Back`
+/// arm), so there's nothing to focus on a screen whose only job is "read
+/// this message, then go back."
+///
+/// Swapping in the real screen later is a one-line change at each of this
+/// function's two call sites in [`home_screen`] — nothing about `Screen`/
+/// `Navigator`/`HomeMenu` needs to change.
+fn placeholder_screen(title: &str, message: &str) -> Screen {
+    let view = MessageView::new(message);
+    Screen::new(title, vec![Box::new(view)]).with_hint("Hold: back")
+}
+
+/// Builds the vault list screen: a titled, focusable [`CredentialListView`]
 /// backed live by `store`, with `.on_activate(...)` wired (bead
 /// `ai-bitwarden-hw-key-0v8.6`) to push a [`CredentialDetailView`] for
-/// whichever credential id the list reports.
+/// whichever credential id the list reports. Pushed by [`home_screen`]'s
+/// Vault row as of bead `ai-bitwarden-hw-key-mwg` — no longer the app root
+/// itself.
 ///
 /// The closure captures a fresh `Rc::clone(&store)` per call — cheap (a
 /// refcount bump), and it's the whole point of `Action::PushView` being a
@@ -47,7 +114,13 @@ fn credential_list_screen(store: Rc<RefCell<VaultStore>>) -> Screen {
         let store = Rc::clone(&store_for_activate);
         Action::PushView(Box::new(move || credential_detail_screen(store, id)))
     });
-    Screen::new("Vault", vec![Box::new(list)]).with_hint("Rotate to browse - Press to open")
+    // The fallback hint here is effectively dead in practice (see the doc
+    // comment above) — kept in sync with `CredentialListView::chrome_
+    // contribution`'s real hint text anyway (bead `ai-bitwarden-hw-key-mwg`:
+    // Vault now nests under Home, so its hint must teach the long-press-
+    // Back gesture) so the two never visibly disagree if this fallback
+    // *is* ever hit.
+    Screen::new("Vault", vec![Box::new(list)]).with_hint("Rotate - Press to open - Hold: back")
 }
 
 /// Builds a credential detail screen for `id`, backed live by `store` — see
@@ -84,13 +157,15 @@ impl App {
     /// surface is sized for.
     ///
     /// The [`Navigator`] built here is the only one this `App` will ever
-    /// have — per the M1 ADR, [`App::step`] never rebuilds it.
+    /// have — per the M1 ADR, [`App::step`] never rebuilds it. Rooted at
+    /// [`home_screen`] (bead `ai-bitwarden-hw-key-mwg`), not the vault list
+    /// directly — see this module's doc comment.
     #[must_use]
     pub fn new(width: u32, height: u32, items: Vec<VaultItem>) -> Self {
         let store = Rc::new(RefCell::new(VaultStore::new()));
         store.borrow_mut().apply_sync_ok(items);
 
-        let navigator = Navigator::new(credential_list_screen(Rc::clone(&store)));
+        let navigator = Navigator::new(home_screen(Rc::clone(&store)));
         Self {
             store,
             navigator,
@@ -361,18 +436,26 @@ mod tests {
     }
 
     #[test]
-    fn activating_the_selected_credential_pushes_a_detail_screen_and_back_pops_with_selection_preserved() {
-        // Bead `ai-bitwarden-hw-key-0v8.6`'s activation-seam proof, wired
+    fn navigating_home_to_vault_to_detail_and_back_out_tracks_stack_depth_and_root_back_is_a_noop() {
+        // Bead `ai-bitwarden-hw-key-mwg`'s Home/main-menu IA proof, wired
         // through the full `App` (input -> Navigator dispatch -> Action ->
-        // push/pop), not `CredentialListView`/`CredentialDetailView` in
-        // isolation (those already have their own unit coverage for
-        // "activate invokes the callback with the right id" and "renders
-        // whatever id it's given").
+        // push/pop): Home(1) -> Vault(2) -> Detail(3) -> Back -> Back ->
+        // Home(1), plus "Back on the root is a no-op." Supersedes the old
+        // (pre-mwg) `0v8.6` version of this test, which asserted the vault
+        // list itself was the depth-1 root -- Home is now that root, and
+        // the vault list has moved to depth 2 (see `home_screen`'s doc
+        // comment). The original test's "selection survives the push/pop
+        // round trip" proof is folded in below rather than dropped.
         let mut app = App::new(320, 170, vec![item("GitHub"), item("AWS"), item("Postgres")]);
-        assert_eq!(app.navigator_depth(), 1, "starts on just the root list screen");
+        assert_eq!(app.navigator_depth(), 1, "starts on the Home menu, not the vault list");
 
-        // Select the second item (AWS) before activating, so "selection
-        // preserved across the round trip" is provable below.
+        // Home's default focus is item 0 (Vault) -- one press, zero
+        // rotation, per the ADR's "Vault stays one press away" rationale.
+        app.handle_input(vec![NavIntent::Activate]);
+        assert_eq!(app.navigator_depth(), 2, "activating Home's default Vault row should push the vault list screen");
+
+        // Select the second credential (AWS) before activating, so
+        // "selection preserved across the round trip" is provable below.
         app.handle_input(vec![NavIntent::Next]);
 
         // Row 1's (AWS's) selection-highlight pixel, per the same
@@ -388,15 +471,48 @@ mod tests {
         assert_eq!(row1_selected_before_activate, palette::SURFACE_ELEVATED, "AWS (row 1) is selected before activating");
 
         app.handle_input(vec![NavIntent::Activate]);
-        assert_eq!(app.navigator_depth(), 2, "activating a credential should push a detail screen");
+        assert_eq!(app.navigator_depth(), 3, "activating a credential should push a detail screen");
 
         app.handle_input(vec![NavIntent::Back]);
-        assert_eq!(app.navigator_depth(), 1, "Back should pop the detail screen, returning to the list");
+        assert_eq!(app.navigator_depth(), 2, "Back should pop the detail screen, returning to the vault list");
 
         let row1_selected_after_back = app.render().pixel(Point::new(sample_x, row1_y));
         assert_eq!(
             row1_selected_after_back, palette::SURFACE_ELEVATED,
             "the list's selection (AWS, row 1) must survive the push/pop round trip"
         );
+
+        app.handle_input(vec![NavIntent::Back]);
+        assert_eq!(
+            app.navigator_depth(),
+            1,
+            "Back from the vault list should return to Home -- Vault is no longer the app root (this is the intended IA, not a regression; see the ADR's 'Negative/Implementation Notes')"
+        );
+
+        app.handle_input(vec![NavIntent::Back]);
+        assert_eq!(app.navigator_depth(), 1, "Back on the root Home screen must be a documented no-op, not a crash or an underflow");
+    }
+
+    #[test]
+    fn home_items_1_and_2_push_placeholder_screens_for_the_not_yet_implemented_features() {
+        // Pair device (item 1) and Settings (item 2) are real, pushable
+        // stub screens per the ADR ("stubbed items are real placeholder
+        // screens, not disabled rows") -- proven here the same way the
+        // Vault row is proven above: drive real input through the real
+        // `App`, assert the stack actually grew.
+        let mut app = App::new(320, 170, vec![]);
+        assert_eq!(app.navigator_depth(), 1);
+
+        app.handle_input(vec![NavIntent::Next]); // Vault -> Pair device
+        app.handle_input(vec![NavIntent::Activate]);
+        assert_eq!(app.navigator_depth(), 2, "activating the Pair device row should push a placeholder screen");
+        app.handle_input(vec![NavIntent::Back]);
+        assert_eq!(app.navigator_depth(), 1);
+
+        app.handle_input(vec![NavIntent::Next]); // Vault -> Pair device -> Settings
+        app.handle_input(vec![NavIntent::Activate]);
+        assert_eq!(app.navigator_depth(), 2, "activating the Settings row should push a placeholder screen");
+        app.handle_input(vec![NavIntent::Back]);
+        assert_eq!(app.navigator_depth(), 1);
     }
 }

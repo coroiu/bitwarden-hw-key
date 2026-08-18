@@ -138,6 +138,12 @@ fn injecting_a_navintent_over_http_moves_the_selection_and_is_observable_in_the_
     // row rather than clamping back to the same one.
     let items = vec![vault_item("Bitwarden.com"), vault_item("GitHub"), vault_item("AWS Console")];
     let mut app = App::new(WIDTH, HEIGHT, items.clone());
+    // Bead `ai-bitwarden-hw-key-mwg`: Home is the app root now; this test
+    // is about NavIntent delivery over HTTP into the vault list, so enter
+    // it first via a direct (pre-loop) `handle_input`, not through the
+    // HTTP-driven `run` loop below -- that keeps this priming step out of
+    // the "Frame 1"/"Frame 2" iteration counts the comments below describe.
+    app.handle_input(vec![bhk_core::NavIntent::Activate]); // Home -> Vault
     let mut sync = FixedSyncSource(items);
 
     // Pixel coordinates for row 0's and row 1's selection-highlight fill,

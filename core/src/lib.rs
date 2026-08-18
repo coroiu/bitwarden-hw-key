@@ -28,9 +28,13 @@
 //!   `ai-bitwarden-hw-key-0v8.4`): the real, `VaultStore`-backed root
 //!   credential list widget — id-based selection (survives
 //!   reorder/insert/delete), empty/waiting/error content states, a
-//!   right-edge scrollbar, and a focused-row accent block. Replaces the
-//!   M0/0v8.3 placeholder `StoreBackedCredentialList` that used to live in
-//!   `app.rs`.
+//!   right-edge scrollbar, and a focused-row accent block. No longer the
+//!   app root as of bead `ai-bitwarden-hw-key-mwg` (see [`home_menu`]) —
+//!   it now nests one level under Home.
+//! - [`home_menu::HomeMenu`] (bead `ai-bitwarden-hw-key-mwg`, the Home/
+//!   main-menu information architecture): the new app-root widget — three
+//!   fixed rows (Vault/Pair device/Settings), a live Vault-credential-count
+//!   sublabel, and index-keyed row activation.
 //! - [`credential_detail_view::CredentialDetailView`] (M1, bead
 //!   `ai-bitwarden-hw-key-0v8.6`): the credential detail screen pushed by
 //!   `CredentialListView`'s `on_activate` seam — a single-container
@@ -60,6 +64,7 @@
 pub mod app;
 pub mod credential_detail_view;
 pub mod credential_list_view;
+pub mod home_menu;
 pub mod input;
 pub mod platform;
 pub mod power;
@@ -72,6 +77,7 @@ pub mod vault_store;
 pub use app::App;
 pub use credential_detail_view::CredentialDetailView;
 pub use credential_list_view::CredentialListView;
+pub use home_menu::HomeMenu;
 pub use input::NavIntent;
 pub use power::DEFAULT_IDLE_TIMEOUT;
 pub use run::run;

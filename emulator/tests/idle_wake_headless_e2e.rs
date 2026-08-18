@@ -105,6 +105,12 @@ fn driving_to_idle_blanks_the_headless_screenshot_and_an_injected_intent_restore
 
     let items = vec![vault_item("Bitwarden.com"), vault_item("GitHub")];
     let mut app = App::new(WIDTH, HEIGHT, items.clone());
+    // Bead `ai-bitwarden-hw-key-mwg`: Home is the app root now; this test
+    // is about the idle/wake state machine on top of the vault list, so
+    // enter it first via a direct (pre-loop) `handle_input` -- doing this
+    // before `run` starts keeps it out of the checkpoint-indexed iteration
+    // counts (`CHECKPOINT_INITIAL` etc.) below.
+    app.handle_input(vec![NavIntent::Activate]); // Home -> Vault
     let mut sync = FixedSyncSource(items);
 
     let row0_y = TITLE_BAR_HEIGHT + 2;

@@ -57,10 +57,9 @@ use u8g2_fonts::{
 };
 use uuid::Uuid;
 
-use crate::credential_list_view::render_message;
 use crate::input::NavIntent;
 use crate::render::theme::{font, icon, palette};
-use crate::render::{Action, ChromeContribution, ChromeStatus, FocusEvent, FrameBuffer565, SecretField, Widget};
+use crate::render::{Action, ChromeContribution, ChromeStatus, FocusEvent, FrameBuffer565, MessageView, SecretField, Widget};
 use crate::vault_item::VaultItem;
 use crate::vault_store::{SyncStatus, VaultStore};
 
@@ -521,16 +520,11 @@ impl Widget for CredentialDetailView {
             return self.render_fields(area, &item, target);
         }
 
-        render_message(
-            area,
-            Some(icon::SHIELD),
-            palette::STATUS_ERROR,
-            "This item was removed",
-            palette::TEXT_PRIMARY,
-            Some("Hold to go back"),
-            target,
-        );
-        Ok(())
+        MessageView::new("This item was removed")
+            .with_icon(icon::SHIELD)
+            .with_icon_color(palette::STATUS_ERROR)
+            .with_subline("Hold to go back")
+            .render(area, target)
     }
 
     /// The credential's live name as the title, a hint that reflects the

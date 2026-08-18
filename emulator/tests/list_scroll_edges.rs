@@ -104,6 +104,12 @@ fn moving_selection_up_within_the_visible_window_does_not_scroll_the_list_headle
     // rows" setup bead 47g's fix needs to prove against.
     let items: Vec<VaultItem> = (0..10).map(|i| vault_item(&format!("item-{i}"))).collect();
     let mut app = App::new(WIDTH, HEIGHT, items.clone());
+    // Bead `ai-bitwarden-hw-key-mwg`: Home is the app root now; this test
+    // is about the vault list's own scroll behavior, so enter it first
+    // via a direct `handle_input` (not through `render_after`'s `run`
+    // loop) so it doesn't consume one of the frame-counted iterations the
+    // comments below describe.
+    app.handle_input(vec![NavIntent::Activate]); // Home -> Vault
     let mut sync = FixedSyncSource(items);
 
     // Frame 1 (no input, initial render) is implicit -- `App::new`

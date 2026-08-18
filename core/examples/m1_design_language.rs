@@ -60,11 +60,16 @@ fn main() {
         item("Figma", "acoroiu@bitwarden.com"),
     ];
     let mut app = App::new(320, 170, items);
+    // Bead `ai-bitwarden-hw-key-mwg`: Home is the app root now, so entering
+    // the vault list this scene wants to dump takes an explicit Activate
+    // on Home's default-focused Vault row first.
+    app.handle_input(vec![NavIntent::Activate]); // Home -> Vault
     // Select row 1 ("Amazon Web Services"), matching the approved mockup's
     // focused row so this is a like-for-like visual comparison.
     app.handle_input(vec![NavIntent::Next]);
     dump_png(app.render(), "m1_list_focused.png");
 
     let mut empty_app = App::new(320, 170, vec![]);
+    empty_app.handle_input(vec![NavIntent::Activate]); // Home -> Vault
     dump_png(empty_app.render(), "m1_empty_state.png");
 }
