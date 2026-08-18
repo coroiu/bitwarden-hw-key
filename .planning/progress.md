@@ -1,6 +1,6 @@
 # Project Progress
 
-**Last Updated**: 2026-08-18 (M1.5 Phase 2 CORE GOAL ACHIEVED: real vault sync from web-companion to physical T-Embed CC1101 over USB-Serial-JTAG works reliably on hardware and is merged to main; WS2/WS3b/WS5/home-menu/crash-fix merged; follow-ups filed)
+**Last Updated**: 2026-08-18 (M1.5 Phase 2 COMPLETE & ON-HARDWARE ACCEPTED: WS6b runbook all 7 steps green on physical T-Embed CC1101; epic ai-bitwarden-hw-key-2ox CLOSED; ready for M2; follow-ups cts/zmu/z5u/7ta open)
 
 ## Current Status (2026-08-17)
 
@@ -192,13 +192,33 @@ The core Phase 2 goal is now COMPLETE and hardware-validated: **real Bitwarden v
 
 **Stack Overflow Crash Fix (17r, MERGED)** — A latent sdkconfig incremental-build issue (documented in CLAUDE.md's operational notes) caused the main task stack to remain baked at 3.5 KB instead of 32 KB on incremental builds, overflowing during vigorous rotary-encoder scrolls in the detail-view render path. Fixed by forcing a clean esp-idf-sys reconfigure and verifying the sdkconfig.h output. (This was a prerequisite for hardware validation but is categorized with Phase 2 because it enabled the real sync testing on the physical board.)
 
-**Follow-Up Beads Filed (Not Yet Started):**
+### M1.5 Phase 2: WS6b ON-HARDWARE ACCEPTANCE CEREMONY COMPLETE (2026-08-18)
+
+**WS6b (2ox.6, CLOSED)** — On-hardware acceptance testing. Full runbook executed on the physical T-Embed CC1101 with orchestrator + Andreas present over /dev/cu.usbmodem101:
+
+All 7 runbook steps PASSED (runbook: `docs/ws6b-hardware-acceptance-runbook.md`):
+1. **Forced sdkconfig reconfigure verified** — `cargo clean -p esp-idf-sys` confirmed trap was live: main checkout's `target/` had stale 3.5KB stack baked in. After clean, `sdkconfig.h` showed correct 32KB.
+2. **Flash completed** — no errors.
+3. **Ping/Pong** — Device booted first try (no download-mode issue), fw=0.1.0 panel=320x170.
+4. **Sync-smoke-test** — SyncAck status=ok synced=1 total_bytes=116; smoke credential on device.
+5. **Real Bitwarden vault sync via web-companion** — real vault synced over real USB-serial (item count not recorded this session; realistic real-vault size). Credential list rendered + detail view (username / masked password / website) + password reveal all visually confirmed on physical board. NO cts heap crash on realistic vault size.
+6. **All four NavIntents injected over serial** — Next/Prev/Activate/Back visually confirmed on physical board (first time this path exercised on real hardware).
+7. **Framebuffer-request safety-check** — Device answered follow-up Pong and display stayed alive (no reboot), confirming zmu deferred capture handler is fail-safe.
+
+**Decision: Core Phase 2 goal is COMPLETE and ready for product demo.** M1.5 Phase 2 epic (`ai-bitwarden-hw-key-2ox`) CLOSED; child `2ox.6` CLOSED.
+
+**Follow-Up Beads Filed (Not Yet Started, not blockers):**
+- **7ta**: Web-companion Target device dropdown UX polish — lists two serial nodes per T-Embed (data usbmodem101 + debug-console), should filter/label to data channel. Low-severity, sync works once right node picked.
 - **cts**: Device-side heap fragmentation across many repeated syncs without reboot (architecture to assess via malloc-instrumentation).
 - **z5u**: Build guard to ensure esp-idf-sys cannot silently ignore sdkconfig.defaults content changes on incremental builds (CMake reconfigure gating).
 - **ego**: Full-frame-blit refresh bottleneck; observed 20MHz SPI blit taking >40ms per frame (display is the critical path, not the render loop).
 - **zmu**: Framebuffer capture over serial (deferred from WS5, crash investigation needed; value covered by emulator HTTP screenshot + WS6b human acceptance for now).
-- **WS6b / 2ox.6**: Final on-hardware VISUAL acceptance testing (human-gated, post-follow-up stabilization).
 - **dvm**: Real-target verification scope; injection half done (WS5), framebuffer capture deferred (zmu).
+
+**Still-open known follow-ups on sync path (do NOT mark resolved):**
+- **cts**: Device-side heap exhaustion on repeated same-boot syncs — did NOT trigger in ceremony but remains open for investigation.
+- **zmu**: Framebuffer capture over serial — attempted WS5, reboot-looped, descoped to dedicated follow-up.
+- **z5u**: sdkconfig incremental-reconfigure guard.
 
 ### M1 Device Display: Scroll Polish (2026-08-17)
 

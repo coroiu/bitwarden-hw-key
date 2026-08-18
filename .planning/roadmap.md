@@ -2,7 +2,7 @@
 
 High-level vision and milestones for the Bitwarden Hardware Key proof-of-concept.
 
-**Last Updated**: 2026-08-18 (M1.5 Phase 2 CORE GOAL COMPLETE: real vault sync to physical T-Embed CC1101 merged to main; WS2/WS3b/WS5/home-menu/crash-fix delivered; follow-ups filed; WS6b human acceptance + follow-ups remain)
+**Last Updated**: 2026-08-18 (M1.5 Phase 2 COMPLETE & ON-HARDWARE ACCEPTED: WS6b acceptance runbook all 7 steps green; epic ai-bitwarden-hw-key-2ox CLOSED; ready for M2; follow-ups cts/zmu/z5u/7ta open)
 
 ## Project Vision
 
@@ -122,11 +122,17 @@ All workstreams delivering the core goal are MERGED and hardware-confirmed on th
 - **Crash Fix** (17r, MERGED): Stack overflow on vigorous rotary-encoder spins fixed by forcing clean esp-idf-sys reconfigure (sdkconfig.defaults incremental-build trap; see CLAUDE.md operational notes).
 - **1u9** (Real Vault Sync Payoff, MERGED): True end-to-end verification on physical board. Tested with 1, 30, 40, 60 real vault credentials. Three real-hardware bugs fixed: host incorrectly masking SyncNack as timeout, host/device incompatible 10s timeout race (host widened to 20s), multi-chunk byte loss due to 256-byte RX buffer overflow (raised to 4096, pacing added).
 
-**Remaining Phase 2 work (follow-ups, not blockers):**
-- **WS6b** (2ox.6): On-hardware VISUAL acceptance testing. Human-gated, gates final sign-off but does not block core delivery.
-- **Follow-up beads**: Device heap fragmentation assessment (cts), build guard for sdkconfig changes (z5u), display refresh bottleneck (ego), framebuffer capture (zmu), real-target verification completion (dvm). See `.planning/progress.md` for details.
+**WS6b (2ox.6, CLOSED)** — On-hardware acceptance testing COMPLETE. All 7 runbook steps PASSED on physical T-Embed CC1101 (orchestrator + Andreas ceremony, 2026-08-18). Full details at `docs/ws6b-hardware-acceptance-runbook.md` and `.planning/progress.md`.
 
-**M1.5 Phase 2 VERDICT:** The portable-vault core (browse + sync credentials to device over a real transport) is now **complete and production-ready for a PoC demo.** Phase 2 unblocks M2 (keyboard output) and M3 (FIDO2) with high confidence in the transport and storage foundation.
+**Phase 2 Follow-up Beads (not blockers, track separately):**
+- **7ta**: Web-companion device dropdown UX — filter/label serial nodes to data channel.
+- **cts**: Device-side heap fragmentation across repeated syncs — did not trigger in ceremony, remains open.
+- **zmu**: Framebuffer capture over serial — deferred after WS5 reboot-loop.
+- **z5u**: Build guard for sdkconfig incremental-reconfigure trap.
+- **ego**: Display refresh bottleneck (SPI blit is critical path).
+- **dvm**: Real-target verification completion (partial; injection done, capture deferred).
+
+**M1.5 Phase 2 VERDICT: COMPLETE & ACCEPTED.** The portable-vault core (browse + sync credentials to device over a real transport) is now **complete, on-hardware accepted, and production-ready for a PoC demo.** Epic `ai-bitwarden-hw-key-2ox` closed. Phase 2 unblocks M2 (keyboard output) and M3 (FIDO2) with high confidence in the transport and storage foundation. Next: M2 (Type it) using BLE HID per accepted ADR.
 
 **Decision**: [2026-08-12-web-companion-local-server.md](./decisions/2026-08-12-web-companion-local-server.md)
 
