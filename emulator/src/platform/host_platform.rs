@@ -16,7 +16,7 @@
 use bhk_core::platform::{DisplaySurface, InputSource, Platform};
 
 use super::clock::HostClock;
-use super::keyboard::NoopKeyboard;
+use super::keyboard::SharedCapturingKeyboard;
 use super::storage::FileStorage;
 
 pub struct HostPlatform<D: DisplaySurface, I: InputSource> {
@@ -25,18 +25,23 @@ pub struct HostPlatform<D: DisplaySurface, I: InputSource> {
     clock: HostClock,
     storage: FileStorage,
     /// The `KeyboardOutput` capability. Concrete (not a third generic
-    /// parameter like `D`/`I`), mirroring `clock`/`storage` above: today
-    /// there is exactly one host `KeyboardOutput` impl
-    /// ([`NoopKeyboard`] — a real capturing/redacting sink is bead
-    /// `ai-bitwarden-hw-key-gty.5`), shared by both the headless and
-    /// windowed run modes, the same way `HostClock`/`FileStorage` are.
-    keyboard: NoopKeyboard,
+    /// parameter like `D`/`I`), mirroring `clock`/`storage` above: there is
+    /// exactly one host `KeyboardOutput` impl
+    /// ([`SharedCapturingKeyboard`], bead `ai-bitwarden-hw-key-gty.5`),
+    /// shared by both the headless and windowed run modes, the same way
+    /// `HostClock`/`FileStorage` are. It's a *shared* handle (not owned
+    /// outright) because, in headless mode, `GET /api/typed` (served on a
+    /// different thread — see `emulator::desktop::http_server::SyncServer`)
+    /// needs to observe the exact same captured buffer this field's
+    /// `type_text` writes into, mirroring why `display` is a
+    /// `SharedHeadlessSurface` rather than a plain `HeadlessSurface` there.
+    keyboard: SharedCapturingKeyboard,
 }
 
 impl<D: DisplaySurface, I: InputSource> HostPlatform<D, I> {
     #[must_use]
-    pub fn new(display: D, input: I, storage: FileStorage) -> Self {
-        Self { display, input, clock: HostClock::new(), storage, keyboard: NoopKeyboard::new() }
+    pub fn new(display: D, input: I, storage: FileStorage, keyboard: SharedCapturingKeyboard) -> Self {
+        Self { display, input, clock: HostClock::new(), storage, keyboard }
     }
 }
 
@@ -45,7 +50,7 @@ impl<D: DisplaySurface, I: InputSource> Platform for HostPlatform<D, I> {
     type Input = I;
     type Clock = HostClock;
     type Storage = FileStorage;
-    type Keyboard = NoopKeyboard;
+    type Keyboard = SharedCapturingKeyboard;
 
     fn display(&mut self) -> &mut Self::Display {
         &mut self.display
@@ -82,7 +87,8 @@ mod tests {
             uuid::Uuid::new_v4()
         )))
         .unwrap();
-        let mut platform = HostPlatform::new(HeadlessSurface::new(), NoopInput::new(), storage);
+        let mut platform =
+            HostPlatform::new(HeadlessSurface::new(), NoopInput::new(), storage, SharedCapturingKeyboard::new());
 
         // Exercise every accessor through the `Platform` trait object,
         // proving the bundle actually satisfies the trait, not just that

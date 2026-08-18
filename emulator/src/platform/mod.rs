@@ -2,10 +2,12 @@
 //! (`DisplaySurface`, `InputSource`, `Clock`, `Storage`, `KeyboardOutput`),
 //! plus a small `Platform` bundle wiring them together.
 //!
-//! [`keyboard::NoopKeyboard`] is the `KeyboardOutput` capability's minimal
-//! placeholder (bead `ai-bitwarden-hw-key-gty.1`, M2 "Type it"'s output
-//! seam) — a real capturing/redacting sink is bead
-//! `ai-bitwarden-hw-key-gty.5`.
+//! [`keyboard::SharedCapturingKeyboard`] is the `KeyboardOutput`
+//! capability's real implementation (bead `ai-bitwarden-hw-key-gty.5`,
+//! M2 "Type it"'s output seam): it records every `type_text` request so
+//! typing is observable/assertable in both host run modes (`GET
+//! /api/typed` headless, a redacted console echo windowed), replacing
+//! `gty.1`'s discard-only `NoopKeyboard` placeholder.
 //!
 //! This is **W4** of the M0 platform migration: it gives the emulator real
 //! adapters for the trait seams `bhk_core::platform` froze in W1, built on
@@ -50,7 +52,7 @@ pub use clock::HostClock;
 pub use headless_surface::{HeadlessSurface, SharedHeadlessSurface};
 pub use host_platform::HostPlatform;
 pub use input::{HttpInput, NoopInput, WindowedInput};
-pub use keyboard::NoopKeyboard;
+pub use keyboard::{CapturingKeyboard, SharedCapturingKeyboard};
 pub use minifb_surface::MinifbSurface;
 pub use remote_verify_png::{framebuffer_bytes_to_png, FramebufferPngError};
 pub use storage::{FileStorage, FileStorageError};

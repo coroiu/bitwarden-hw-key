@@ -28,7 +28,7 @@ use bhk_core::render::ROW_HEIGHT;
 use bhk_core::{run, App, SyncSource, VaultItem};
 use embedded_graphics::prelude::RgbColor;
 use emulator::desktop::{DesktopStorage, SyncServer};
-use emulator::platform::{FileStorage, HostPlatform, HttpInput, SharedHeadlessSurface};
+use emulator::platform::{FileStorage, HostPlatform, HttpInput, SharedCapturingKeyboard, SharedHeadlessSurface};
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 170;
@@ -132,7 +132,8 @@ fn injecting_a_navintent_over_http_moves_the_selection_and_is_observable_in_the_
 
     let kv_storage_path = std::env::temp_dir().join(format!("bhk-headless-http-drive-test-{}.json", uuid::Uuid::new_v4()));
     let kv_storage = FileStorage::new(kv_storage_path).expect("open a temp kv store");
-    let mut platform = HostPlatform::new(surface, HttpInput::new(input_queue), kv_storage);
+    let mut platform =
+        HostPlatform::new(surface, HttpInput::new(input_queue), kv_storage, SharedCapturingKeyboard::new());
 
     // Three items so a moved selection lands on a second, distinguishable
     // row rather than clamping back to the same one.

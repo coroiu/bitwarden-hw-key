@@ -44,7 +44,7 @@ use bhk_core::render::chrome::TITLE_BAR_HEIGHT;
 use bhk_core::render::theme::palette;
 use bhk_core::{run, App, SyncSource, VaultItem};
 use embedded_graphics::prelude::RgbColor;
-use emulator::platform::{FileStorage, HostPlatform, HttpInput, SharedHeadlessSurface};
+use emulator::platform::{FileStorage, HostPlatform, HttpInput, SharedCapturingKeyboard, SharedHeadlessSurface};
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 170;
@@ -101,7 +101,12 @@ fn driving_to_idle_blanks_the_headless_screenshot_and_an_injected_intent_restore
 
     let kv_storage_path = std::env::temp_dir().join(format!("bhk-idle-wake-e2e-test-{}.json", uuid::Uuid::new_v4()));
     let kv_storage = FileStorage::new(kv_storage_path).expect("open a temp kv store");
-    let mut platform = HostPlatform::new(surface, HttpInput::new(Arc::clone(&input_queue)), kv_storage);
+    let mut platform = HostPlatform::new(
+        surface,
+        HttpInput::new(Arc::clone(&input_queue)),
+        kv_storage,
+        SharedCapturingKeyboard::new(),
+    );
 
     let items = vec![vault_item("Bitwarden.com"), vault_item("GitHub")];
     let mut app = App::new(WIDTH, HEIGHT, items.clone());
