@@ -16,6 +16,7 @@ use u8g2_fonts::types::{FontColor, HorizontalAlignment, VerticalPosition};
 use u8g2_fonts::FontRenderer;
 
 use crate::input::NavIntent;
+use crate::platform::HidLinkState;
 
 use super::chrome::ChromeLayout;
 use super::framebuffer::FrameBuffer565;
@@ -47,6 +48,92 @@ fn text_width(font: &FontRenderer, text: &str) -> u32 {
     font.get_rendered_dimensions_aligned(text, Point::zero(), VerticalPosition::Top, HorizontalAlignment::Left)
         .unwrap_or(None)
         .map_or(0, |bbox| bbox.size.width)
+}
+
+/// Draws the title bar's shield mark, left-anchored at `title_left_x +
+/// `[`TITLE_SIDE_MARGIN`], and returns the x position at which the title
+/// text itself should start (the shield's right edge plus
+/// [`TITLE_ELEMENT_GAP`]).
+///
+/// `icon_1x`, not `icon_2x` — see that accessor's doc comment for why
+/// (Andreas's "smaller, more air" tweak). Centered on its own *ink*
+/// bounding box, not `VerticalPosition::Center` (which centers on the
+/// font's line metrics/ascent-descent budget, not this specific glyph's
+/// ink) — the same mismatch `theme::draw_chip`'s doc comment describes for
+/// the chip-letter fix, and the reason the shield reads visibly
+/// off-center at `icon_1x`'s small size even though it looked fine at
+/// `icon_2x`.
+///
+/// Split out of `render` (alongside [`draw_ble_glyph`]) purely to keep
+/// that function's line count in check.
+fn draw_shield_mark(title_left_x: i32, title_mid_y: i32, target: &mut FrameBuffer565) -> i32 {
+    let shield_font = font::icon_1x();
+    let mut shield_buf = [0_u8; 4];
+    let shield_str: &str = icon::SHIELD.encode_utf8(&mut shield_buf);
+    let shield_x = title_left_x + TITLE_SIDE_MARGIN;
+    let shield_ink = shield_font
+        .get_rendered_dimensions_aligned(shield_str, Point::zero(), VerticalPosition::Top, HorizontalAlignment::Left)
+        .unwrap_or(None);
+    let shield_y = shield_ink.map_or(title_mid_y, |ink| title_mid_y - (ink.top_left.y + ink.size.height as i32 / 2));
+    let _ = shield_font.render_aligned(
+        shield_str,
+        Point::new(shield_x, shield_y),
+        VerticalPosition::Top,
+        HorizontalAlignment::Left,
+        FontColor::Transparent(palette::BRAND_BRIGHT),
+        target,
+    );
+    shield_x + text_width(&shield_font, shield_str) as i32 + TITLE_ELEMENT_GAP
+}
+
+/// Draws the keyboard-output-link Bluetooth glyph (bead
+/// `ai-bitwarden-hw-key-gty.7`) immediately left of `right_cursor`, in a
+/// color derived from `link_state`, and returns the updated `right_cursor`
+/// after reserving this glyph's width plus [`TITLE_ELEMENT_GAP`] -- the
+/// same "each title-bar element returns the next available cursor" shape
+/// `Screen::render`'s status-dot/readout blocks use inline. Split out of
+/// `render` itself (rather than inlined alongside those) purely to keep
+/// that function's line count in check; there is nothing else this helper
+/// needs to be independently reusable for.
+///
+/// # Panics
+///
+/// Never in practice: callers (`Screen::render`) always filter
+/// `HidLinkState::Unavailable` out before calling this — see that call
+/// site's `ble.filter(...)`. The `unreachable!` exists only because
+/// `HidLinkState` doesn't have a non-`Unavailable` subset type to express
+/// that at the type level.
+fn draw_ble_glyph(link_state: HidLinkState, right_cursor: i32, title_mid_y: i32, target: &mut FrameBuffer565) -> i32 {
+    let ble_color = match link_state {
+        HidLinkState::Connected => palette::BRAND_BRIGHT,
+        HidLinkState::Pairing => palette::STATUS_WARNING,
+        HidLinkState::Disconnected => palette::TEXT_SECONDARY,
+        HidLinkState::Unavailable => unreachable!("callers filter Unavailable out before calling draw_ble_glyph"),
+    };
+
+    // Same `icon_1x` + ink-bounding-box-centered-on-the-title-bar technique
+    // the shield mark uses in `render` (see its own doc comment for why
+    // `icon_1x`, not `icon_2x`, fits the fixed `TITLE_BAR_HEIGHT`-px bar
+    // with room to spare).
+    let ble_font = font::icon_1x();
+    let mut ble_buf = [0_u8; 4];
+    let ble_str: &str = icon::BLUETOOTH.encode_utf8(&mut ble_buf);
+    let ble_width = text_width(&ble_font, ble_str) as i32;
+    let ble_x = right_cursor - ble_width;
+    let ble_ink = ble_font
+        .get_rendered_dimensions_aligned(ble_str, Point::zero(), VerticalPosition::Top, HorizontalAlignment::Left)
+        .unwrap_or(None);
+    let ble_y = ble_ink.map_or(title_mid_y, |ink| title_mid_y - (ink.top_left.y + ink.size.height as i32 / 2));
+    let _ = ble_font.render_aligned(
+        ble_str,
+        Point::new(ble_x, ble_y),
+        VerticalPosition::Top,
+        HorizontalAlignment::Left,
+        FontColor::Transparent(ble_color),
+        target,
+    );
+
+    right_cursor - ble_width - TITLE_ELEMENT_GAP
 }
 
 pub struct Screen {
@@ -179,8 +266,9 @@ impl Screen {
         }
     }
 
-    /// Draws the title bar (shield mark, title, position readout, sync
-    /// status dot), the content widgets (stacked vertically, sized via
+    /// Draws the title bar (shield mark, title, position readout, the
+    /// keyboard-output-link Bluetooth glyph, sync status dot), the content
+    /// widgets (stacked vertically, sized via
     /// `Widget::measure`), and the hint bar — pulling live overrides from
     /// the focused widget's [`ChromeContribution`] (see
     /// [`Self::chrome_contribution`]) over this screen's static
@@ -213,6 +301,7 @@ impl Screen {
         let title_text = contribution.as_ref().and_then(|c| c.title.as_deref()).unwrap_or(self.title.as_str());
         let readout_text = contribution.as_ref().and_then(|c| c.readout.as_deref());
         let status = contribution.as_ref().and_then(|c| c.status);
+        let ble = contribution.as_ref().and_then(|c| c.ble);
         let hint_text = contribution.as_ref().and_then(|c| c.hint.as_deref()).unwrap_or(self.hint.as_str());
 
         // Vertically centered in the title bar via `VerticalPosition::Center`
@@ -221,32 +310,7 @@ impl Screen {
         // font's own ascent/descent metrics for us.
         let title_mid_y = chrome.title.top_left.y + chrome.title.size.height as i32 / 2;
 
-        // Shield mark: `icon_1x`, not `icon_2x` — see that accessor's doc
-        // comment for why (Andreas's "smaller, more air" tweak). Centered
-        // on its own *ink* bounding box, not `VerticalPosition::Center`
-        // (which centers on the font's line metrics/ascent-descent
-        // budget, not this specific glyph's ink) — the same mismatch
-        // `theme::draw_chip`'s doc comment describes for the chip-letter
-        // fix, and the reason the shield reads visibly off-center at
-        // `icon_1x`'s small size even though it looked fine at `icon_2x`.
-        let shield_font = font::icon_1x();
-        let mut shield_buf = [0_u8; 4];
-        let shield_str: &str = icon::SHIELD.encode_utf8(&mut shield_buf);
-        let shield_x = chrome.title.top_left.x + TITLE_SIDE_MARGIN;
-        let shield_ink = shield_font
-            .get_rendered_dimensions_aligned(shield_str, Point::zero(), VerticalPosition::Top, HorizontalAlignment::Left)
-            .unwrap_or(None);
-        let shield_y =
-            shield_ink.map_or(title_mid_y, |ink| title_mid_y - (ink.top_left.y + ink.size.height as i32 / 2));
-        let _ = shield_font.render_aligned(
-            shield_str,
-            Point::new(shield_x, shield_y),
-            VerticalPosition::Top,
-            HorizontalAlignment::Left,
-            FontColor::Transparent(palette::BRAND_BRIGHT),
-            target,
-        );
-        let title_text_x = shield_x + text_width(&shield_font, shield_str) as i32 + TITLE_ELEMENT_GAP;
+        let title_text_x = draw_shield_mark(chrome.title.top_left.x, title_mid_y, target);
 
         // Right side, built right-to-left so the status dot and readout
         // can each be omitted independently: status dot first (rightmost),
@@ -264,6 +328,17 @@ impl Screen {
                 .into_styled(PrimitiveStyle::with_fill(dot_color))
                 .draw(target)?;
             right_cursor -= STATUS_DOT_DIAMETER as i32 + TITLE_ELEMENT_GAP;
+        }
+
+        // Bluetooth glyph, immediately left of the status dot (Uma's spec,
+        // bead `ai-bitwarden-hw-key-gty.7`). `Unavailable` omits the glyph
+        // entirely -- same as `ble` being `None` -- rather than drawing it
+        // in some "definitely not connected" color: a platform with no
+        // keyboard-output capability at all has nothing meaningful to
+        // report here, distinct from `Disconnected` ("capability exists,
+        // not paired yet").
+        if let Some(link_state) = ble.filter(|state| *state != HidLinkState::Unavailable) {
+            right_cursor = draw_ble_glyph(link_state, right_cursor, title_mid_y, target);
         }
 
         let readout_font = font::title();
@@ -372,5 +447,101 @@ mod tests {
         screen.render(&chrome, &mut fb).unwrap();
         // Title bar was filled with its background color.
         assert_eq!(fb.pixel(Point::new(0, 0)), palette::SURFACE);
+    }
+
+    // --- BLE glyph (bead ai-bitwarden-hw-key-gty.7) ---
+
+    /// A single-purpose focusable widget whose only job is reporting a
+    /// caller-settable `ChromeContribution::ble` -- everything else is
+    /// `None`/default, so a test only ever samples pixels this specific
+    /// glyph rendering could plausibly have painted (no status dot, no
+    /// readout, a one-character title to keep the shield/title text away
+    /// from the right edge this glyph draws into).
+    struct BleOnlyWidget(std::cell::Cell<Option<HidLinkState>>);
+
+    impl Widget for BleOnlyWidget {
+        fn measure(&self, _constraints: Size) -> Size {
+            Size::zero()
+        }
+        fn render(&self, _area: Rectangle, _target: &mut FrameBuffer565) -> Result<(), Infallible> {
+            Ok(())
+        }
+        fn is_focusable(&self) -> bool {
+            true
+        }
+        fn chrome_contribution(&self) -> Option<ChromeContribution> {
+            Some(ChromeContribution { ble: self.0.get(), ..Default::default() })
+        }
+    }
+
+    fn ble_screen(state: Option<HidLinkState>) -> Screen {
+        let mut screen = Screen::new("T", vec![Box::new(BleOnlyWidget(std::cell::Cell::new(state)))]);
+        screen.initialize_focus();
+        screen
+    }
+
+    /// Renders `screen` into a fresh 320x170 framebuffer and reports
+    /// whether `color` appears anywhere in the rightmost 20 columns of the
+    /// title bar -- the glyph's drawing region when (per `ble_screen`)
+    /// there is no status dot/readout ahead of it, so it lands flush
+    /// against the title bar's right margin. Narrow and right-aligned
+    /// enough to never collide with the "T" title text or the shield mark,
+    /// both drawn from the left edge.
+    fn any_pixel_near_the_right_title_edge(screen: &Screen, color: embedded_graphics::pixelcolor::Rgb565) -> bool {
+        let chrome = super::super::chrome::compute_chrome(Size::new(320, 170));
+        let mut fb = FrameBuffer565::new(320, 170);
+        screen.render(&chrome, &mut fb).unwrap();
+        (300..320).any(|x| (0..super::super::chrome::TITLE_BAR_HEIGHT as i32).any(|y| fb.pixel(Point::new(x, y)) == color))
+    }
+
+    #[test]
+    fn connected_link_state_paints_the_glyph_in_the_brand_bright_color() {
+        let screen = ble_screen(Some(HidLinkState::Connected));
+        assert!(
+            any_pixel_near_the_right_title_edge(&screen, palette::BRAND_BRIGHT),
+            "a Connected link should paint the BLE glyph in BRAND_BRIGHT near the title bar's right edge"
+        );
+    }
+
+    #[test]
+    fn pairing_link_state_paints_the_glyph_in_the_warning_color() {
+        let screen = ble_screen(Some(HidLinkState::Pairing));
+        assert!(
+            any_pixel_near_the_right_title_edge(&screen, palette::STATUS_WARNING),
+            "a Pairing link should paint the BLE glyph in STATUS_WARNING"
+        );
+    }
+
+    #[test]
+    fn disconnected_link_state_paints_the_glyph_in_the_muted_secondary_color() {
+        let screen = ble_screen(Some(HidLinkState::Disconnected));
+        assert!(
+            any_pixel_near_the_right_title_edge(&screen, palette::TEXT_SECONDARY),
+            "a Disconnected link should paint the BLE glyph in TEXT_SECONDARY"
+        );
+    }
+
+    #[test]
+    fn unavailable_link_state_omits_the_glyph_entirely() {
+        let connected = ble_screen(Some(HidLinkState::Connected));
+        let unavailable = ble_screen(Some(HidLinkState::Unavailable));
+        let none = ble_screen(None);
+
+        assert!(
+            any_pixel_near_the_right_title_edge(&connected, palette::BRAND_BRIGHT),
+            "sanity check: Connected does paint something to compare against"
+        );
+        assert!(
+            !any_pixel_near_the_right_title_edge(&unavailable, palette::BRAND_BRIGHT)
+                && !any_pixel_near_the_right_title_edge(&unavailable, palette::STATUS_WARNING)
+                && !any_pixel_near_the_right_title_edge(&unavailable, palette::TEXT_SECONDARY),
+            "Unavailable must omit the glyph -- no ble-glyph color anywhere near the right edge"
+        );
+        assert!(
+            !any_pixel_near_the_right_title_edge(&none, palette::BRAND_BRIGHT)
+                && !any_pixel_near_the_right_title_edge(&none, palette::STATUS_WARNING)
+                && !any_pixel_near_the_right_title_edge(&none, palette::TEXT_SECONDARY),
+            "ble: None must omit the glyph exactly like Some(Unavailable)"
+        );
     }
 }

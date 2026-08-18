@@ -66,6 +66,7 @@ use embedded_graphics::{
 use uuid::Uuid;
 
 use crate::input::NavIntent;
+use crate::platform::HidLinkState;
 use crate::render::list::{draw_row, reconcile_top_index, RowChip};
 use crate::render::theme::{icon, palette};
 use crate::render::{Action, ChromeContribution, ChromeStatus, FocusEvent, FrameBuffer565, MessageView, Widget, ROW_HEIGHT};
@@ -149,11 +150,16 @@ pub struct CredentialListView {
     top_index: Cell<usize>,
     focused: bool,
     on_activate: Option<OnActivate>,
+    /// The keyboard-output link state, shared live with `App` (bead
+    /// `ai-bitwarden-hw-key-gty.7`) — read only for `chrome_contribution`'s
+    /// `ble` glyph; this widget has nothing to gate on it itself (that's
+    /// `CredentialDetailView`'s "Type X" rows).
+    link_state: Rc<Cell<HidLinkState>>,
 }
 
 impl CredentialListView {
     #[must_use]
-    pub fn new(store: Rc<RefCell<VaultStore>>) -> Self {
+    pub fn new(store: Rc<RefCell<VaultStore>>, link_state: Rc<Cell<HidLinkState>>) -> Self {
         Self {
             store,
             selected_id: Cell::new(None),
@@ -161,6 +167,7 @@ impl CredentialListView {
             top_index: Cell::new(0),
             focused: false,
             on_activate: None,
+            link_state,
         }
     }
 
@@ -460,6 +467,7 @@ impl Widget for CredentialListView {
             readout: self.readout(),
             hint: Some(hint.to_string()),
             status: Some(self.chrome_status()),
+            ble: Some(self.link_state.get()),
         })
     }
 }
@@ -489,29 +497,38 @@ mod tests {
         store
     }
 
+    /// A fresh, independently-settable `HidLinkState` cell for tests that
+    /// don't care about link state (most of this module) — `Connected` so
+    /// nothing here depends on the exact default; the one test that does
+    /// care (`chrome_contribution_reports_the_live_link_state_as_a_ble_glyph`)
+    /// builds and sets its own.
+    fn stub_link_state() -> Rc<Cell<HidLinkState>> {
+        Rc::new(Cell::new(HidLinkState::Connected))
+    }
+
     const AREA: Rectangle = Rectangle::new(Point::new(0, 0), Size::new(320, 150));
 
     #[test]
     fn is_always_focusable_even_when_the_store_is_empty() {
-        let view = CredentialListView::new(store_with(vec![]));
+        let view = CredentialListView::new(store_with(vec![]), stub_link_state());
         assert!(view.is_focusable());
     }
 
     #[test]
     fn a_fresh_view_resolves_selection_to_the_first_item() {
-        let view = CredentialListView::new(store_with(vec![item("GitHub"), item("AWS")]));
+        let view = CredentialListView::new(store_with(vec![item("GitHub"), item("AWS")]), stub_link_state());
         assert_eq!(view.selected_index(), Some(0));
     }
 
     #[test]
     fn empty_store_resolves_no_selection() {
-        let view = CredentialListView::new(store_with(vec![]));
+        let view = CredentialListView::new(store_with(vec![]), stub_link_state());
         assert_eq!(view.selected_index(), None);
     }
 
     #[test]
     fn next_and_prev_move_selection_and_clamp() {
-        let mut view = CredentialListView::new(store_with(vec![item("A"), item("B"), item("C")]));
+        let mut view = CredentialListView::new(store_with(vec![item("A"), item("B"), item("C")]), stub_link_state());
         assert_eq!(view.selected_index(), Some(0));
 
         view.on_intent(NavIntent::Prev); // clamp below zero
@@ -532,7 +549,7 @@ mod tests {
         let c = item("C");
         let b_id = b.id;
         let store = store_with(vec![a.clone(), b.clone(), c.clone()]);
-        let mut view = CredentialListView::new(Rc::clone(&store));
+        let mut view = CredentialListView::new(Rc::clone(&store), stub_link_state());
 
         view.on_intent(NavIntent::Next); // select B (index 1)
         assert_eq!(view.selected_index(), Some(1));
@@ -555,7 +572,7 @@ mod tests {
     fn a_deleted_selected_id_clamps_to_a_neighbor_instead_of_jumping_to_the_top() {
         let items: Vec<VaultItem> = ["A", "B", "C"].iter().map(|n| item(n)).collect();
         let store = store_with(items.clone());
-        let mut view = CredentialListView::new(Rc::clone(&store));
+        let mut view = CredentialListView::new(Rc::clone(&store), stub_link_state());
 
         view.on_intent(NavIntent::Next);
         view.on_intent(NavIntent::Next);
@@ -571,7 +588,7 @@ mod tests {
     #[test]
     fn resolving_with_no_items_clears_the_selection() {
         let store = store_with(vec![item("A")]);
-        let view = CredentialListView::new(Rc::clone(&store));
+        let view = CredentialListView::new(Rc::clone(&store), stub_link_state());
         assert_eq!(view.selected_index(), Some(0));
 
         store.borrow_mut().apply_sync_ok(vec![]);
@@ -591,7 +608,7 @@ mod tests {
         // still show a selection highlight once items exist — with no
         // further input required.
         let store = store_with(vec![]);
-        let view = CredentialListView::new(Rc::clone(&store));
+        let view = CredentialListView::new(Rc::clone(&store), stub_link_state());
         let screen = crate::render::Screen::new("Vault", vec![Box::new(view)]);
         let mut navigator = Navigator::new(screen); // initialize_focus runs here, store is empty
 
@@ -622,7 +639,7 @@ mod tests {
     #[test]
     fn waiting_state_renders_when_no_sync_has_happened_yet() {
         let store = Rc::new(RefCell::new(VaultStore::new()));
-        let view = CredentialListView::new(store);
+        let view = CredentialListView::new(store, stub_link_state());
         let mut fb = FrameBuffer565::new(320, 170);
         view.render(AREA, &mut fb).unwrap();
 
@@ -638,11 +655,11 @@ mod tests {
     #[test]
     fn empty_vault_state_differs_from_waiting_state() {
         let never_synced = Rc::new(RefCell::new(VaultStore::new()));
-        let view_waiting = CredentialListView::new(never_synced);
+        let view_waiting = CredentialListView::new(never_synced, stub_link_state());
         let mut fb_waiting = FrameBuffer565::new(320, 170);
         view_waiting.render(AREA, &mut fb_waiting).unwrap();
 
-        let view_empty = CredentialListView::new(store_with(vec![]));
+        let view_empty = CredentialListView::new(store_with(vec![]), stub_link_state());
         let mut fb_empty = FrameBuffer565::new(320, 170);
         view_empty.render(AREA, &mut fb_empty).unwrap();
 
@@ -655,7 +672,7 @@ mod tests {
     fn error_state_with_no_prior_items_renders_distinctly_from_empty_state() {
         let store = Rc::new(RefCell::new(VaultStore::new()));
         store.borrow_mut().apply_sync_err("network unreachable".to_string());
-        let view = CredentialListView::new(store);
+        let view = CredentialListView::new(store, stub_link_state());
         let mut fb = FrameBuffer565::new(320, 170);
         view.render(AREA, &mut fb).unwrap();
 
@@ -671,7 +688,7 @@ mod tests {
         // unchanged.
         let items = vec![item("GitHub"), item("AWS")];
         let store = store_with(items.clone());
-        let view = CredentialListView::new(Rc::clone(&store));
+        let view = CredentialListView::new(Rc::clone(&store), stub_link_state());
 
         let mut fb_synced = FrameBuffer565::new(320, 170);
         view.render(AREA, &mut fb_synced).unwrap();
@@ -688,7 +705,7 @@ mod tests {
     #[test]
     fn live_update_after_sync_is_visible_on_the_very_next_render() {
         let store = store_with(vec![]);
-        let view = CredentialListView::new(Rc::clone(&store));
+        let view = CredentialListView::new(Rc::clone(&store), stub_link_state());
 
         let mut fb_before = FrameBuffer565::new(320, 170);
         view.render(AREA, &mut fb_before).unwrap();
@@ -705,7 +722,7 @@ mod tests {
 
     #[test]
     fn activate_without_a_registered_callback_is_a_documented_noop() {
-        let mut view = CredentialListView::new(store_with(vec![item("GitHub")]));
+        let mut view = CredentialListView::new(store_with(vec![item("GitHub")]), stub_link_state());
         let action = view.on_focus(FocusEvent::Activated);
         assert!(matches!(action, Action::None));
     }
@@ -715,7 +732,7 @@ mod tests {
         let item = item("GitHub");
         let expected_id = item.id;
         let store = store_with(vec![item]);
-        let mut view = CredentialListView::new(store).on_activate(move |id| {
+        let mut view = CredentialListView::new(store, stub_link_state()).on_activate(move |id| {
             assert_eq!(id, expected_id);
             Action::PopView
         });
@@ -734,7 +751,7 @@ mod tests {
         // only the selection highlight should move.
         let items: Vec<VaultItem> = (0..10).map(|i| item(&format!("item-{i}"))).collect();
         let store = store_with(items);
-        let mut view = CredentialListView::new(store);
+        let mut view = CredentialListView::new(store, stub_link_state());
         view.on_focus(FocusEvent::Gained);
 
         for _ in 0..4 {
@@ -788,7 +805,7 @@ mod tests {
     #[test]
     fn render_reserves_a_right_edge_scrollbar_gutter_for_a_long_list() {
         let items: Vec<VaultItem> = (0..30).map(|i| item(&format!("item-{i}"))).collect();
-        let view = CredentialListView::new(store_with(items));
+        let view = CredentialListView::new(store_with(items), stub_link_state());
         let mut fb = FrameBuffer565::new(320, 170);
         // A tall-enough list that it overflows the viewport (30 rows, well
         // over what a ~150px content area fits) should paint a thumb
@@ -805,9 +822,29 @@ mod tests {
     #[test]
     fn render_does_not_panic_for_a_small_viewport_with_more_rows_than_fit() {
         let items: Vec<VaultItem> = (0..50).map(|i| item(&format!("item-{i}"))).collect();
-        let view = CredentialListView::new(store_with(items));
+        let view = CredentialListView::new(store_with(items), stub_link_state());
         let mut fb = FrameBuffer565::new(64, 40);
         let area = Rectangle::new(Point::new(0, 0), Size::new(64, 40));
         view.render(area, &mut fb).unwrap();
+    }
+
+    #[test]
+    fn chrome_contribution_reports_the_live_link_state_as_a_ble_glyph() {
+        // Bead `ai-bitwarden-hw-key-gty.7`: `ble` must reflect whatever the
+        // shared `Rc<Cell<HidLinkState>>` currently holds, read fresh on
+        // every call -- not a value snapshotted at construction time (the
+        // same "live, not cached" discipline `chrome_status`/`readout`
+        // already follow for `SyncStatus`/item count).
+        let link_state = Rc::new(Cell::new(HidLinkState::Disconnected));
+        let view = CredentialListView::new(store_with(vec![item("GitHub")]), Rc::clone(&link_state));
+
+        assert_eq!(view.chrome_contribution().unwrap().ble, Some(HidLinkState::Disconnected));
+
+        link_state.set(HidLinkState::Connected);
+        assert_eq!(
+            view.chrome_contribution().unwrap().ble,
+            Some(HidLinkState::Connected),
+            "chrome_contribution must read the cell live, not a snapshot from construction"
+        );
     }
 }

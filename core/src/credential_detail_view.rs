@@ -72,7 +72,7 @@ use u8g2_fonts::{
 use uuid::Uuid;
 
 use crate::input::NavIntent;
-use crate::platform::{OutputRequest, OutputRequestBody};
+use crate::platform::{HidLinkState, OutputRequest, OutputRequestBody};
 use crate::render::theme::{font, icon, palette};
 use crate::render::{
     Action, ChromeContribution, ChromeStatus, FocusEvent, FrameBuffer565, ListItem, MessageView, Screen, SecretField,
@@ -273,7 +273,13 @@ fn available_fields(item: &VaultItem) -> Vec<Field> {
 /// already uses elsewhere in this module, applied here to minimize how
 /// long a plaintext credential field needs to live before being read once
 /// and handed to `Action::Emit`.
-fn field_action_menu_screen(store: Rc<RefCell<VaultStore>>, id: Uuid, field: Field, secret: Rc<SecretField>) -> Screen {
+fn field_action_menu_screen(
+    store: Rc<RefCell<VaultStore>>,
+    link_state: Rc<Cell<HidLinkState>>,
+    id: Uuid,
+    field: Field,
+    secret: Rc<SecretField>,
+) -> Screen {
     let items = match field {
         Field::Password => vec![ListItem::new("Reveal"), ListItem::new("Type password")],
         Field::Username => vec![ListItem::new("Type username")],
@@ -291,13 +297,15 @@ fn field_action_menu_screen(store: Rc<RefCell<VaultStore>>, id: Uuid, field: Fie
             (Field::Password, 0) => {
                 // The safe row: toggle reveal, then return to the detail
                 // view so the (now un/masked) password is immediately
-                // visible there -- never types anything.
+                // visible there -- never types anything. Not gated on
+                // `link_state`: revealing is a display-only action, never
+                // sent over the keyboard-output link.
                 secret.on_focus(FocusEvent::Activated);
                 Action::PopView
             }
-            (Field::Password, 1) => emit_or_cancel(&store, id, |item| Some(item.password.clone())),
-            (Field::Username, 0) => emit_or_cancel(&store, id, |item| Some(item.username.clone())),
-            (Field::Website, 0) => emit_or_cancel(&store, id, |item| item.uri.clone()),
+            (Field::Password, 1) => emit_or_route(&store, &link_state, id, |item| Some(item.password.clone())),
+            (Field::Username, 0) => emit_or_route(&store, &link_state, id, |item| Some(item.username.clone())),
+            (Field::Website, 0) => emit_or_route(&store, &link_state, id, |item| item.uri.clone()),
             // Unreachable: `items` above only ever has the row counts
             // matched above for each `field`, so `on_activate_index` can
             // never actually be called with any other index.
@@ -308,15 +316,51 @@ fn field_action_menu_screen(store: Rc<RefCell<VaultStore>>, id: Uuid, field: Fie
     Screen::new(field.label(), vec![Box::new(list)]).with_hint("Hold to go back")
 }
 
-/// Reads `field_value(store.get(id))` live and emits it as a
-/// `TypeText` `OutputRequest`, or falls back to popping back to the detail
-/// view (which renders its own "this item was removed" state) if the
-/// credential has disappeared out from under the menu since it was opened.
-fn emit_or_cancel(store: &Rc<RefCell<VaultStore>>, id: Uuid, field_value: impl FnOnce(&VaultItem) -> Option<String>) -> Action {
+/// Reads `field_value(store.get(id))` live and emits it as a `TypeText`
+/// `OutputRequest` -- but only when the keyboard-output link is currently
+/// `HidLinkState::Connected` (bead `ai-bitwarden-hw-key-gty.7`). Any other
+/// link state pushes [`not_connected_screen`] instead of silently doing
+/// nothing: per Uma's UX spec, a "Type X" row must never behave like a
+/// dead, greyed-out row that quietly no-ops when pressed (see the module
+/// doc's "field action menu" section). `link_state` is read live, at
+/// activation time, exactly like `store` -- so a link that connects or
+/// drops while this menu is open is reflected the moment the row is
+/// pressed, not whatever it was when the menu was built.
+///
+/// Falls back to popping back to the detail view (which renders its own
+/// "this item was removed" state) if the credential has disappeared out
+/// from under the menu since it was opened -- unchanged from before this
+/// bead, and only reachable once `link_state` has already cleared the
+/// `Connected` gate above.
+fn emit_or_route(
+    store: &Rc<RefCell<VaultStore>>,
+    link_state: &Rc<Cell<HidLinkState>>,
+    id: Uuid,
+    field_value: impl FnOnce(&VaultItem) -> Option<String>,
+) -> Action {
+    if link_state.get() != HidLinkState::Connected {
+        return Action::PushView(Box::new(not_connected_screen));
+    }
     match store.borrow().get(id).and_then(field_value) {
         Some(value) => Action::Emit(OutputRequest { body: OutputRequestBody::TypeText(value) }),
         None => Action::PopView,
     }
+}
+
+/// Pushed by [`emit_or_route`] instead of emitting, when the keyboard-
+/// output link isn't `Connected` -- a real, pushable message screen
+/// (mirrors `app.rs`'s `placeholder_screen` shape: a real `Screen`, not a
+/// disabled row), per Uma's "route to a 'no keyboard connected' affordance,
+/// never a dead row" spec. Deliberately a plain [`MessageView`], not yet
+/// the real pairing flow -- that's bead `ai-bitwarden-hw-key-gty.10`; this
+/// is the proportionate "simple inline message" version the bead
+/// description explicitly calls out as sufficient for now.
+fn not_connected_screen() -> Screen {
+    let view = MessageView::new("No keyboard connected")
+        .with_icon(icon::BLUETOOTH)
+        .with_icon_color(palette::TEXT_SECONDARY)
+        .with_subline("Pair a device, then try again");
+    Screen::new("Not Connected", vec![Box::new(view)]).with_hint("Hold to go back")
 }
 
 /// The credential detail screen's content widget. See the module doc for
@@ -349,6 +393,12 @@ pub struct CredentialDetailView {
     /// methods all take `&self` (its reveal flag is a `Cell`), so `Rc`
     /// alone (no `RefCell`) is enough.
     secret: Rc<SecretField>,
+    /// The keyboard-output link state, shared live with `App` (bead
+    /// `ai-bitwarden-hw-key-gty.7`) -- read for `chrome_contribution`'s
+    /// `ble` glyph, and cloned into each [`field_action_menu_screen`] this
+    /// view pushes so its "Type X" rows can gate on it at activation time
+    /// (see [`emit_or_route`]).
+    link_state: Rc<Cell<HidLinkState>>,
     /// Whether this widget currently holds the screen's top-level focus.
     /// Always `true` in practice once the screen is pushed (this is the
     /// screen's one and only widget — see the module doc), but tracked
@@ -360,13 +410,14 @@ pub struct CredentialDetailView {
 
 impl CredentialDetailView {
     #[must_use]
-    pub fn new(store: Rc<RefCell<VaultStore>>, id: Uuid) -> Self {
+    pub fn new(store: Rc<RefCell<VaultStore>>, link_state: Rc<Cell<HidLinkState>>, id: Uuid) -> Self {
         Self {
             store,
             id,
             focused_field: Cell::new(0),
             scroll_px: Cell::new(0),
             secret: Rc::new(SecretField::new()),
+            link_state,
             focused: false,
         }
     }
@@ -602,9 +653,10 @@ impl Widget for CredentialDetailView {
                     None | Some(Field::Notes) => Action::None,
                     Some(field) => {
                         let store = Rc::clone(&self.store);
+                        let link_state = Rc::clone(&self.link_state);
                         let id = self.id;
                         let secret = Rc::clone(&self.secret);
-                        Action::PushView(Box::new(move || field_action_menu_screen(store, id, field, secret)))
+                        Action::PushView(Box::new(move || field_action_menu_screen(store, link_state, id, field, secret)))
                     }
                 }
             }
@@ -665,6 +717,7 @@ impl Widget for CredentialDetailView {
             readout: None,
             hint: Some(hint),
             status: Some(self.chrome_status()),
+            ble: Some(self.link_state.get()),
         })
     }
 }
@@ -700,6 +753,16 @@ mod tests {
         store
     }
 
+    /// A fresh, independently-settable `HidLinkState` cell for tests that
+    /// don't care about link state -- `Connected`, so every existing "Type
+    /// X" test in this module keeps emitting exactly as it did before bead
+    /// `ai-bitwarden-hw-key-gty.7` added the gate. Tests that specifically
+    /// exercise the gate (see the `link_state_gating_tests` module) build
+    /// and set their own cell instead.
+    fn stub_link_state() -> Rc<Cell<HidLinkState>> {
+        Rc::new(Cell::new(HidLinkState::Connected))
+    }
+
     const AREA: Rectangle = Rectangle::new(Point::new(0, 0), Size::new(320, 150));
 
     #[test]
@@ -715,7 +778,7 @@ mod tests {
     fn is_always_focusable() {
         let store = store_with(vec![item("GitHub")]);
         let id = store.borrow().items()[0].id;
-        let view = CredentialDetailView::new(store, id);
+        let view = CredentialDetailView::new(store, stub_link_state(), id);
         assert!(view.is_focusable());
     }
 
@@ -724,7 +787,7 @@ mod tests {
         let full = full_item("GitHub");
         let id = full.id;
         let store = store_with(vec![full]);
-        let mut view = CredentialDetailView::new(store, id);
+        let mut view = CredentialDetailView::new(store, stub_link_state(), id);
         view.on_focus(FocusEvent::Gained);
 
         assert_eq!(view.resolve_focus(4), Some(0));
@@ -748,7 +811,7 @@ mod tests {
         let full = full_item("GitHub");
         let id = full.id;
         let store = store_with(vec![full]);
-        let mut view = CredentialDetailView::new(store.clone(), id);
+        let mut view = CredentialDetailView::new(store.clone(), stub_link_state(), id);
         view.on_focus(FocusEvent::Gained);
         view.on_intent(NavIntent::Next);
         view.on_intent(NavIntent::Next);
@@ -776,7 +839,7 @@ mod tests {
         let full = full_item("GitHub");
         let id = full.id;
         let store = store_with(vec![full]);
-        let mut view = CredentialDetailView::new(store, id);
+        let mut view = CredentialDetailView::new(store, stub_link_state(), id);
         view.on_focus(FocusEvent::Gained);
         view.on_intent(NavIntent::Next); // Username -> Password
         assert_eq!(view.resolve_focus(4), Some(1));
@@ -793,7 +856,7 @@ mod tests {
         let full = full_item("GitHub");
         let id = full.id;
         let store = store_with(vec![full]);
-        let mut view = CredentialDetailView::new(store, id);
+        let mut view = CredentialDetailView::new(store, stub_link_state(), id);
         view.on_focus(FocusEvent::Gained);
         view.on_intent(NavIntent::Next); // Password
         view.on_intent(NavIntent::Next); // Website
@@ -815,7 +878,7 @@ mod tests {
         let full = full_item("GitHub");
         let id = full.id;
         let store = store_with(vec![full]);
-        let mut view = CredentialDetailView::new(store, id);
+        let mut view = CredentialDetailView::new(store, stub_link_state(), id);
         view.on_focus(FocusEvent::Gained);
         view.on_intent(NavIntent::Next); // Password
         view.secret.on_focus(FocusEvent::Activated);
@@ -830,7 +893,7 @@ mod tests {
         let full = full_item("GitHub");
         let id = full.id;
         let store = store_with(vec![full]);
-        let view = CredentialDetailView::new(store, id);
+        let view = CredentialDetailView::new(store, stub_link_state(), id);
 
         let mut fb = FrameBuffer565::new(320, 170);
         view.render(AREA, &mut fb).unwrap();
@@ -936,7 +999,7 @@ mod tests {
         let full = full_item("GitHub");
         let id = full.id;
         let store = store_with(vec![full]);
-        let mut view = CredentialDetailView::new(store, id);
+        let mut view = CredentialDetailView::new(store, stub_link_state(), id);
         view.on_focus(FocusEvent::Gained);
 
         let short_area = Rectangle::new(Point::new(0, 0), Size::new(320, 90));
@@ -1000,7 +1063,7 @@ mod tests {
         let full = full_item("GitHub");
         let id = full.id;
         let store = store_with(vec![full]);
-        let mut view = CredentialDetailView::new(store, id);
+        let mut view = CredentialDetailView::new(store, stub_link_state(), id);
         view.on_focus(FocusEvent::Gained);
 
         let short_area = Rectangle::new(Point::new(0, 0), Size::new(320, 90));
@@ -1049,7 +1112,7 @@ mod tests {
         let full = full_item("GitHub");
         let id = full.id;
         let store = store_with(vec![full]);
-        let mut view = CredentialDetailView::new(store, id);
+        let mut view = CredentialDetailView::new(store, stub_link_state(), id);
         view.on_focus(FocusEvent::Gained);
 
         let short_area = Rectangle::new(Point::new(0, 0), Size::new(320, 90));
@@ -1071,11 +1134,11 @@ mod tests {
         let sparse = item("GitHub"); // uri: None, notes: None
         let id = sparse.id;
         let store = store_with(vec![sparse.clone()]);
-        let sparse_view = CredentialDetailView::new(Rc::clone(&store), id);
+        let sparse_view = CredentialDetailView::new(Rc::clone(&store), stub_link_state(), id);
 
         let full = full_item("GitHub");
         let full_store = store_with(vec![VaultItem { id, ..full }]);
-        let full_view = CredentialDetailView::new(full_store, id);
+        let full_view = CredentialDetailView::new(full_store, stub_link_state(), id);
 
         let mut fb_sparse = FrameBuffer565::new(320, 170);
         sparse_view.render(AREA, &mut fb_sparse).unwrap();
@@ -1091,7 +1154,7 @@ mod tests {
     fn gone_state_renders_when_the_id_is_absent_from_the_store() {
         let store = store_with(vec![item("GitHub")]); // some other item
         let missing_id = Uuid::new_v4();
-        let view = CredentialDetailView::new(store, missing_id);
+        let view = CredentialDetailView::new(store, stub_link_state(), missing_id);
 
         let mut fb = FrameBuffer565::new(320, 170);
         view.render(AREA, &mut fb).unwrap();
@@ -1105,7 +1168,7 @@ mod tests {
         let full = full_item("GitHub");
         let id = full.id;
         let store = store_with(vec![full]);
-        let view = CredentialDetailView::new(Rc::clone(&store), id);
+        let view = CredentialDetailView::new(Rc::clone(&store), stub_link_state(), id);
 
         let mut fb_present = FrameBuffer565::new(320, 170);
         view.render(AREA, &mut fb_present).unwrap();
@@ -1125,7 +1188,7 @@ mod tests {
         let full = full_item("Bitwarden.com");
         let id = full.id;
         let store = store_with(vec![full]);
-        let mut view = CredentialDetailView::new(store, id);
+        let mut view = CredentialDetailView::new(store, stub_link_state(), id);
         view.on_focus(FocusEvent::Gained);
 
         let contribution = view.chrome_contribution().unwrap();
@@ -1137,7 +1200,7 @@ mod tests {
         let full = full_item("GitHub");
         let id = full.id;
         let store = store_with(vec![full]);
-        let mut view = CredentialDetailView::new(store, id);
+        let mut view = CredentialDetailView::new(store, stub_link_state(), id);
         view.on_focus(FocusEvent::Gained); // Username focused
 
         let hint_on_username = view.chrome_contribution().unwrap().hint.unwrap();
@@ -1160,7 +1223,7 @@ mod tests {
     fn chrome_contribution_on_gone_state_has_no_title_and_a_back_hint() {
         let store = store_with(vec![item("GitHub")]);
         let missing_id = Uuid::new_v4();
-        let mut view = CredentialDetailView::new(store, missing_id);
+        let mut view = CredentialDetailView::new(store, stub_link_state(), missing_id);
         view.on_focus(FocusEvent::Gained);
 
         let contribution = view.chrome_contribution().unwrap();
@@ -1176,7 +1239,7 @@ mod tests {
         let full = full_item("GitHub");
         let id = full.id;
         let store = store_with(vec![full]);
-        let view = CredentialDetailView::new(store, id);
+        let view = CredentialDetailView::new(store, stub_link_state(), id);
         let screen = Screen::new("Credential", vec![Box::new(view)]);
         let navigator = crate::render::Navigator::new(screen);
 
@@ -1205,9 +1268,28 @@ mod tests {
         /// `id`, plus an `Rc` clone of that view's `secret` handle taken
         /// *before* the view is moved into the `Screen` -- the only way a
         /// test can still inspect the shared reveal state after the view
-        /// itself is owned by the navigator stack.
+        /// itself is owned by the navigator stack. Defaults to a
+        /// `Connected` link state (see [`navigator_with_detail_and_link_state`]
+        /// for a caller-controlled one) so every pre-`gty.7` test in this
+        /// module keeps emitting exactly as it did before the gate existed.
         fn navigator_with_detail(store: Rc<RefCell<VaultStore>>, id: Uuid) -> (Navigator, Rc<SecretField>) {
-            let view = CredentialDetailView::new(store, id);
+            navigator_with_detail_and_link_state(store, stub_link_state(), id)
+        }
+
+        /// Like [`navigator_with_detail`], but with a caller-supplied
+        /// `link_state` cell -- the seam bead `ai-bitwarden-hw-key-gty.7`'s
+        /// `link_state_gating_tests` module below uses to prove the "Type
+        /// X" gate against a settable `HidLinkState`, without needing a
+        /// real `Platform`/`KeyboardOutput` in these widget-level tests
+        /// (that plumbing -- `run` copying `Platform::keyboard().link_state()`
+        /// into this exact kind of cell -- is proven separately in
+        /// `crate::run`'s own tests).
+        pub(super) fn navigator_with_detail_and_link_state(
+            store: Rc<RefCell<VaultStore>>,
+            link_state: Rc<Cell<HidLinkState>>,
+            id: Uuid,
+        ) -> (Navigator, Rc<SecretField>) {
+            let view = CredentialDetailView::new(store, link_state, id);
             let secret = Rc::clone(&view.secret);
             let screen = Screen::new("Credential", vec![Box::new(view)]);
             (Navigator::new(screen), secret)
@@ -1352,6 +1434,116 @@ mod tests {
 
             assert_eq!(nav.depth(), 1, "NOTES has no action menu (see the module doc)");
             assert!(nav.take_output().is_empty());
+        }
+    }
+
+    /// Bead `ai-bitwarden-hw-key-gty.7`: proves the "Type X" gate itself --
+    /// a settable `HidLinkState` cell, driven through the same real
+    /// `Navigator` path `field_action_menu_tests` uses (so `Action::Emit`/
+    /// `Action::PushView` are actually observed, not just returned).
+    mod link_state_gating_tests {
+        use super::field_action_menu_tests::navigator_with_detail_and_link_state;
+        use super::*;
+        use crate::platform::{OutputRequest, OutputRequestBody};
+
+        #[test]
+        fn type_username_emits_when_connected() {
+            let full = full_item("GitHub");
+            let id = full.id;
+            let store = store_with(vec![full]);
+            let link_state = Rc::new(Cell::new(HidLinkState::Connected));
+            let (mut nav, _secret) = navigator_with_detail_and_link_state(store, link_state, id);
+
+            nav.dispatch(NavIntent::Activate); // Username's menu ("Type username", default-focused)
+            nav.dispatch(NavIntent::Activate); // runs it
+
+            assert_eq!(nav.take_output(), vec![OutputRequest { body: OutputRequestBody::TypeText("GitHub-user".to_string()) }]);
+        }
+
+        #[test]
+        fn type_username_routes_to_a_not_connected_screen_instead_of_emitting_when_disconnected() {
+            let full = full_item("GitHub");
+            let id = full.id;
+            let store = store_with(vec![full]);
+            let link_state = Rc::new(Cell::new(HidLinkState::Disconnected));
+            let (mut nav, _secret) = navigator_with_detail_and_link_state(store, link_state, id);
+
+            nav.dispatch(NavIntent::Activate); // Username's menu
+            assert_eq!(nav.depth(), 2);
+
+            nav.dispatch(NavIntent::Activate); // "Type username" -- must not emit
+
+            assert!(nav.take_output().is_empty(), "a disconnected link must never emit a TypeText request");
+            assert_eq!(nav.depth(), 3, "must route to a real pushed screen, not silently no-op in place");
+            assert_eq!(nav.current().title, "Not Connected");
+        }
+
+        #[test]
+        fn type_password_also_routes_to_not_connected_when_pairing_or_unavailable() {
+            // Every non-`Connected` state gates identically -- `Pairing`
+            // and `Unavailable` are exercised alongside `Disconnected`
+            // (covered above) so this isn't just a `Disconnected`-shaped
+            // coincidence.
+            for state in [HidLinkState::Pairing, HidLinkState::Unavailable] {
+                let full = full_item("GitHub");
+                let id = full.id;
+                let store = store_with(vec![full]);
+                let link_state = Rc::new(Cell::new(state));
+                let (mut nav, _secret) = navigator_with_detail_and_link_state(store, link_state, id);
+
+                nav.dispatch(NavIntent::Next); // Password
+                nav.dispatch(NavIntent::Activate); // menu: Reveal (0, focused), Type password (1)
+                nav.dispatch(NavIntent::Next); // -> "Type password"
+                nav.dispatch(NavIntent::Activate); // run it
+
+                assert!(nav.take_output().is_empty(), "{state:?} must never emit");
+                assert_eq!(nav.current().title, "Not Connected", "{state:?} must route to the not-connected screen");
+            }
+        }
+
+        #[test]
+        fn reveal_is_never_gated_by_link_state() {
+            // The safe "Reveal" row is a display-only action -- it must
+            // keep working (and never itself emit) regardless of link
+            // state, per `emit_or_route`'s doc comment: only "Type X" rows
+            // are gated.
+            let full = full_item("GitHub");
+            let id = full.id;
+            let store = store_with(vec![full]);
+            let link_state = Rc::new(Cell::new(HidLinkState::Disconnected));
+            let (mut nav, secret) = navigator_with_detail_and_link_state(store, link_state, id);
+
+            nav.dispatch(NavIntent::Next); // Password
+            nav.dispatch(NavIntent::Activate); // menu, Reveal focused
+            nav.dispatch(NavIntent::Activate); // run "Reveal"
+
+            assert!(secret.is_revealed(), "Reveal must still work while disconnected");
+            assert_eq!(nav.depth(), 1, "Reveal must still pop back to the detail view, not route to Not Connected");
+            assert!(nav.take_output().is_empty());
+        }
+
+        #[test]
+        fn reconnecting_after_a_routed_not_connected_screen_lets_a_retried_type_row_emit() {
+            // The gate reads `link_state` live at activation time (see
+            // `emit_or_route`'s doc comment) -- a link that reconnects
+            // between two activations of the same row must be reflected
+            // immediately, with no menu rebuild required.
+            let full = full_item("GitHub");
+            let id = full.id;
+            let store = store_with(vec![full]);
+            let link_state = Rc::new(Cell::new(HidLinkState::Disconnected));
+            let (mut nav, _secret) = navigator_with_detail_and_link_state(store, Rc::clone(&link_state), id);
+
+            nav.dispatch(NavIntent::Activate); // Username's menu
+            nav.dispatch(NavIntent::Activate); // "Type username" while disconnected -> routes
+            assert_eq!(nav.current().title, "Not Connected");
+            assert!(nav.take_output().is_empty());
+
+            nav.dispatch(NavIntent::Back); // back to the USERNAME menu
+            link_state.set(HidLinkState::Connected); // the link comes up
+            nav.dispatch(NavIntent::Activate); // retry "Type username"
+
+            assert_eq!(nav.take_output(), vec![OutputRequest { body: OutputRequestBody::TypeText("GitHub-user".to_string()) }]);
         }
     }
 }
