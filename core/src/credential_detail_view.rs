@@ -28,6 +28,20 @@
 //! - **Gone state**: when `store.get(id)` is `None` (deleted upstream
 //!   while viewing), the field stack is replaced with a centered "this
 //!   item was removed" message — never a panic or a blank screen.
+//! - **Field action menu** (bead `ai-bitwarden-hw-key-gty.4`, per
+//!   `.planning/decisions/2026-08-18-m2-ble-hid-output-seam.md`):
+//!   activating a focused field pushes a small [`field_action_menu_screen`]
+//!   — a normal pushed [`Screen`], not a new gesture or overlay — with
+//!   rows appropriate to the field (Reveal / Type username / Type
+//!   password / Type website). This retires the old direct
+//!   "Activate-on-Password-toggles-reveal" binding: reveal is now that
+//!   menu's default-focused "Reveal" row, so an accidental double-press
+//!   on a field can never type a secret. "Type X" rows read the field's
+//!   value live (`store.get(id)`) at the moment they're activated, not a
+//!   value captured when the menu was opened, to minimize plaintext
+//!   lifetime. NOTES gets no menu at all (nothing to reveal or type
+//!   defined for it yet) — Activate on it remains a no-op, same as
+//!   before this bead.
 
 // Identical allow (and rationale) as `bhk_core::render`/`credential_list_view`:
 // this module does the same `embedded-graphics` `Point`(i32)/`Size`(u32)
@@ -58,8 +72,12 @@ use u8g2_fonts::{
 use uuid::Uuid;
 
 use crate::input::NavIntent;
+use crate::platform::{OutputRequest, OutputRequestBody};
 use crate::render::theme::{font, icon, palette};
-use crate::render::{Action, ChromeContribution, ChromeStatus, FocusEvent, FrameBuffer565, MessageView, SecretField, Widget};
+use crate::render::{
+    Action, ChromeContribution, ChromeStatus, FocusEvent, FrameBuffer565, ListItem, MessageView, Screen, SecretField,
+    VerticalList, Widget,
+};
 use crate::vault_item::VaultItem;
 use crate::vault_store::{SyncStatus, VaultStore};
 
@@ -233,6 +251,74 @@ fn available_fields(item: &VaultItem) -> Vec<Field> {
     fields
 }
 
+/// Builds the field action menu pushed when a focused field is activated
+/// (see the module doc). A normal pushed [`Screen`] like
+/// `credential_detail_screen`'s own list->detail push in `app.rs` — rotate
+/// moves the menu's rows, `Activate` runs whichever row is selected, and a
+/// long-press `Back` cancels back to the detail view via `Navigator`'s
+/// existing pop handling. No new `NavIntent`, no compositing/overlay.
+///
+/// Rows per field, per Uma's UX:
+/// - `PASSWORD`: "Reveal" (row 0, default-focused -- the safe row, so an
+///   accidental double-press on the field can never type the secret) +
+///   "Type password".
+/// - `USERNAME`: "Type username".
+/// - `WEBSITE`: "Type website".
+/// - `NOTES`: never reaches here -- the caller (`on_focus`) doesn't push a
+///   menu for it.
+///
+/// "Type X" rows read `store.get(id)` **at activation time** (inside the
+/// `on_activate_index` closure), not a value snapshotted when this screen
+/// was built -- the live-by-id philosophy `store: Rc<RefCell<VaultStore>>`
+/// already uses elsewhere in this module, applied here to minimize how
+/// long a plaintext credential field needs to live before being read once
+/// and handed to `Action::Emit`.
+fn field_action_menu_screen(store: Rc<RefCell<VaultStore>>, id: Uuid, field: Field, secret: Rc<SecretField>) -> Screen {
+    let items = match field {
+        Field::Password => vec![ListItem::new("Reveal"), ListItem::new("Type password")],
+        Field::Username => vec![ListItem::new("Type username")],
+        Field::Website => vec![ListItem::new("Type website")],
+        // Unreachable in practice (see the doc comment above): kept as a
+        // real, non-panicking case anyway, mirroring `home_screen`'s
+        // `_ => Action::None` choice for "this shouldn't happen, but if
+        // it somehow does, do nothing" over a `panic!`/`unreachable!` in
+        // the render loop.
+        Field::Notes => vec![],
+    };
+
+    let list = VerticalList::new(items).on_activate_index(move |index| {
+        match (field, index) {
+            (Field::Password, 0) => {
+                // The safe row: toggle reveal, then return to the detail
+                // view so the (now un/masked) password is immediately
+                // visible there -- never types anything.
+                secret.on_focus(FocusEvent::Activated);
+                Action::PopView
+            }
+            (Field::Password, 1) => emit_or_cancel(&store, id, |item| Some(item.password.clone())),
+            (Field::Username, 0) => emit_or_cancel(&store, id, |item| Some(item.username.clone())),
+            (Field::Website, 0) => emit_or_cancel(&store, id, |item| item.uri.clone()),
+            // Unreachable: `items` above only ever has the row counts
+            // matched above for each `field`, so `on_activate_index` can
+            // never actually be called with any other index.
+            _ => Action::None,
+        }
+    });
+
+    Screen::new(field.label(), vec![Box::new(list)]).with_hint("Hold to go back")
+}
+
+/// Reads `field_value(store.get(id))` live and emits it as a
+/// `TypeText` `OutputRequest`, or falls back to popping back to the detail
+/// view (which renders its own "this item was removed" state) if the
+/// credential has disappeared out from under the menu since it was opened.
+fn emit_or_cancel(store: &Rc<RefCell<VaultStore>>, id: Uuid, field_value: impl FnOnce(&VaultItem) -> Option<String>) -> Action {
+    match store.borrow().get(id).and_then(field_value) {
+        Some(value) => Action::Emit(OutputRequest { body: OutputRequestBody::TypeText(value) }),
+        None => Action::PopView,
+    }
+}
+
 /// The credential detail screen's content widget. See the module doc for
 /// the full design.
 pub struct CredentialDetailView {
@@ -254,7 +340,15 @@ pub struct CredentialDetailView {
     /// [`reconcile_scroll_px`] — see that function's doc comment for why
     /// this reconciliation belongs in `render`, not `on_intent`.
     scroll_px: Cell<u32>,
-    secret: SecretField,
+    /// `Rc`, not a plain field, so [`field_action_menu_screen`]'s "Reveal"
+    /// row (built in a `PushView` closure that outlives this method call
+    /// and is owned by a *different* `Screen` on the navigator stack) can
+    /// still toggle the exact same reveal state this widget renders from —
+    /// the same "share the handle, not a snapshot" reasoning
+    /// `store: Rc<RefCell<VaultStore>>` already uses. `SecretField`'s own
+    /// methods all take `&self` (its reveal flag is a `Cell`), so `Rc`
+    /// alone (no `RefCell`) is enough.
+    secret: Rc<SecretField>,
     /// Whether this widget currently holds the screen's top-level focus.
     /// Always `true` in practice once the screen is pushed (this is the
     /// screen's one and only widget — see the module doc), but tracked
@@ -272,7 +366,7 @@ impl CredentialDetailView {
             id,
             focused_field: Cell::new(0),
             scroll_px: Cell::new(0),
-            secret: SecretField::new(),
+            secret: Rc::new(SecretField::new()),
             focused: false,
         }
     }
@@ -486,16 +580,33 @@ impl Widget for CredentialDetailView {
                 Action::None
             }
             FocusEvent::Activated => {
-                let store = self.store.borrow();
-                if let Some(item) = store.get(self.id) {
-                    let fields = available_fields(item);
-                    if let Some(index) = self.resolve_focus(fields.len()) {
-                        if fields[index] == Field::Password {
-                            self.secret.on_focus(FocusEvent::Activated);
-                        }
+                // Scoped so the `Ref` (from `store.borrow()`) drops before
+                // this match's other arm needs to move `self.store` (an
+                // `Rc` clone, not the `Ref`) into the pushed screen's
+                // closure -- `resolve_focus` only needs `&self`, which a
+                // live immutable borrow of `self.store` doesn't conflict
+                // with, but there is no reason to hold it any longer than
+                // this lookup needs.
+                let focused_field = {
+                    let store = self.store.borrow();
+                    store.get(self.id).and_then(|item| {
+                        let fields = available_fields(item);
+                        self.resolve_focus(fields.len()).map(|index| fields[index])
+                    })
+                };
+
+                match focused_field {
+                    // NOTES has no menu (see the module doc): nothing is
+                    // defined to reveal or type for it yet, so activating
+                    // it stays the same no-op it always was.
+                    None | Some(Field::Notes) => Action::None,
+                    Some(field) => {
+                        let store = Rc::clone(&self.store);
+                        let id = self.id;
+                        let secret = Rc::clone(&self.secret);
+                        Action::PushView(Box::new(move || field_action_menu_screen(store, id, field, secret)))
                     }
                 }
-                Action::None
             }
         }
     }
@@ -654,7 +765,14 @@ mod tests {
     }
 
     #[test]
-    fn activating_the_password_field_reveals_it_and_activating_again_re_masks() {
+    fn activating_the_password_field_pushes_an_action_menu_instead_of_toggling_reveal_directly() {
+        // Migrated behavior (bead `ai-bitwarden-hw-key-gty.4`): `Activate`
+        // no longer flips the secret reveal flag on the field itself --
+        // it opens the field action menu instead (see the module doc).
+        // The menu's own "Reveal" row is what now performs the toggle --
+        // proved through a real `Navigator` by the
+        // `field_action_menu_tests` module below, since that's the only
+        // way the pushed `Screen` this returns actually gets applied.
         let full = full_item("GitHub");
         let id = full.id;
         let store = store_with(vec![full]);
@@ -663,34 +781,44 @@ mod tests {
         view.on_intent(NavIntent::Next); // Username -> Password
         assert_eq!(view.resolve_focus(4), Some(1));
 
-        view.on_focus(FocusEvent::Activated);
-        assert!(view.secret.is_revealed());
-
-        view.on_focus(FocusEvent::Activated);
-        assert!(!view.secret.is_revealed());
+        let action = view.on_focus(FocusEvent::Activated);
+        assert!(matches!(action, Action::PushView(_)), "activating a field must push its action menu");
+        assert!(!view.secret.is_revealed(), "opening the menu must not itself reveal the secret");
     }
 
     #[test]
-    fn activating_a_non_password_field_does_not_touch_the_secret_state() {
-        let full = full_item("GitHub");
-        let id = full.id;
-        let store = store_with(vec![full]);
-        let mut view = CredentialDetailView::new(store, id);
-        view.on_focus(FocusEvent::Gained); // Username focused (index 0)
-
-        view.on_focus(FocusEvent::Activated);
-        assert!(!view.secret.is_revealed());
-    }
-
-    #[test]
-    fn moving_focus_away_from_the_revealed_password_field_re_masks_it() {
+    fn activating_the_notes_field_remains_a_no_op() {
+        // NOTES gets no menu (see the module doc's "field action menu"
+        // bullet) -- Activate on it is unchanged from before this bead.
         let full = full_item("GitHub");
         let id = full.id;
         let store = store_with(vec![full]);
         let mut view = CredentialDetailView::new(store, id);
         view.on_focus(FocusEvent::Gained);
         view.on_intent(NavIntent::Next); // Password
-        view.on_focus(FocusEvent::Activated);
+        view.on_intent(NavIntent::Next); // Website
+        view.on_intent(NavIntent::Next); // Notes
+        assert_eq!(view.resolve_focus(4), Some(3));
+
+        let action = view.on_focus(FocusEvent::Activated);
+        assert!(matches!(action, Action::None), "activating NOTES must stay a no-op");
+    }
+
+    #[test]
+    fn moving_focus_away_from_the_revealed_password_field_re_masks_it() {
+        // Drives `secret.on_focus(Activated)` directly (the exact call
+        // the menu's "Reveal" row makes) rather than through
+        // `view.on_focus(Activated)`, since that now opens the menu
+        // instead of toggling reveal itself -- this test's real subject
+        // (the auto-re-mask-on-blur behavior in `move_focus`) doesn't
+        // depend on *how* reveal got toggled.
+        let full = full_item("GitHub");
+        let id = full.id;
+        let store = store_with(vec![full]);
+        let mut view = CredentialDetailView::new(store, id);
+        view.on_focus(FocusEvent::Gained);
+        view.on_intent(NavIntent::Next); // Password
+        view.secret.on_focus(FocusEvent::Activated);
         assert!(view.secret.is_revealed());
 
         view.on_intent(NavIntent::Next); // Password -> Website: must re-mask
@@ -1019,7 +1147,11 @@ mod tests {
         let hint_on_password = view.chrome_contribution().unwrap().hint.unwrap();
         assert_eq!(hint_on_password, "Press to reveal");
 
-        view.on_focus(FocusEvent::Activated);
+        // Direct `secret.on_focus` call, not `view.on_focus` -- see
+        // `moving_focus_away_from_the_revealed_password_field_re_masks_it`'s
+        // doc comment: `Activate` on the field now opens the action menu
+        // instead of toggling reveal itself.
+        view.secret.on_focus(FocusEvent::Activated);
         let hint_after_reveal = view.chrome_contribution().unwrap().hint.unwrap();
         assert_eq!(hint_after_reveal, "Press to hide");
     }
@@ -1054,5 +1186,172 @@ mod tests {
 
         let any_value_ink = fb.pixels().any(|p| p.1 == palette::TEXT_PRIMARY);
         assert!(any_value_ink);
+    }
+
+    /// End-to-end proof of the field action menu (bead
+    /// `ai-bitwarden-hw-key-gty.4`), driven through a real `Navigator` --
+    /// unlike the raw `view.on_focus(...)` tests above, this is the only
+    /// way to actually observe `Action::PushView`/`Action::Emit` take
+    /// effect (`Navigator::apply_action` is what applies them), matching
+    /// how `run.rs`'s own `Action::Emit` proof drives a `Screen` through a
+    /// `Navigator`/`App` rather than calling a widget's `Action` return
+    /// directly.
+    mod field_action_menu_tests {
+        use super::*;
+        use crate::platform::{OutputRequest, OutputRequestBody};
+        use crate::render::Navigator;
+
+        /// Builds a `Navigator` rooted at a `CredentialDetailView` for
+        /// `id`, plus an `Rc` clone of that view's `secret` handle taken
+        /// *before* the view is moved into the `Screen` -- the only way a
+        /// test can still inspect the shared reveal state after the view
+        /// itself is owned by the navigator stack.
+        fn navigator_with_detail(store: Rc<RefCell<VaultStore>>, id: Uuid) -> (Navigator, Rc<SecretField>) {
+            let view = CredentialDetailView::new(store, id);
+            let secret = Rc::clone(&view.secret);
+            let screen = Screen::new("Credential", vec![Box::new(view)]);
+            (Navigator::new(screen), secret)
+        }
+
+        #[test]
+        fn activating_the_password_field_pushes_a_menu_titled_password_with_reveal_default_focused() {
+            let full = full_item("GitHub");
+            let id = full.id;
+            let store = store_with(vec![full]);
+            let (mut nav, _secret) = navigator_with_detail(store, id);
+
+            nav.dispatch(NavIntent::Next); // Username -> Password
+            nav.dispatch(NavIntent::Activate); // opens the menu
+
+            assert_eq!(nav.depth(), 2, "activating a field must push the action menu");
+            assert_eq!(nav.current().title, "PASSWORD");
+            // "Reveal" (the safe row) is row 0, and a screen's own
+            // `initialize_focus` always focuses row 0 first -- proving the
+            // safe row is what a bare `Activate` on the freshly opened
+            // menu would run.
+            assert_eq!(nav.current().focused_index(), Some(0));
+        }
+
+        #[test]
+        fn the_reveal_row_toggles_the_shared_secret_state_and_pops_back_to_the_detail_view() {
+            let full = full_item("GitHub");
+            let id = full.id;
+            let store = store_with(vec![full]);
+            let (mut nav, secret) = navigator_with_detail(store, id);
+
+            nav.dispatch(NavIntent::Next); // Password
+            nav.dispatch(NavIntent::Activate); // opens the PASSWORD menu, Reveal focused
+            assert!(!secret.is_revealed());
+
+            nav.dispatch(NavIntent::Activate); // runs "Reveal"
+            assert_eq!(nav.depth(), 1, "Reveal must pop back to the detail view");
+            assert!(secret.is_revealed(), "Reveal must toggle the same secret the detail view renders from");
+            assert!(nav.take_output().is_empty(), "Reveal must never emit an OutputRequest");
+
+            // Re-opening and pressing Reveal again re-masks it (mirrors
+            // the pre-migration "activate again re-masks" behavior, now
+            // one level deeper through the menu).
+            nav.dispatch(NavIntent::Activate);
+            nav.dispatch(NavIntent::Activate);
+            assert!(!secret.is_revealed());
+        }
+
+        #[test]
+        fn type_password_row_emits_the_live_password_value_read_at_activation_time() {
+            let full = full_item("GitHub");
+            let id = full.id;
+            let store = store_with(vec![full]);
+            let (mut nav, _secret) = navigator_with_detail(Rc::clone(&store), id);
+
+            nav.dispatch(NavIntent::Next); // Password
+            nav.dispatch(NavIntent::Activate); // opens the menu, Reveal (row 0) focused
+            nav.dispatch(NavIntent::Next); // -> "Type password" (row 1)
+
+            // Mutate the store's password *after* the menu was opened but
+            // *before* the row is activated -- the emitted value must
+            // reflect this live mutation, not whatever the password was
+            // when the menu was built, per the "read live at emit time"
+            // requirement.
+            let mut updated = store.borrow().get(id).unwrap().clone();
+            updated.password = "correct-horse-battery-staple".to_string();
+            store.borrow_mut().apply_sync_ok(vec![updated]);
+
+            nav.dispatch(NavIntent::Activate); // runs "Type password"
+
+            assert_eq!(nav.depth(), 2, "typing must not itself dismiss the menu (no auto-dismiss yet, bead gty.7)");
+            let output = nav.take_output();
+            assert_eq!(
+                output,
+                vec![OutputRequest { body: OutputRequestBody::TypeText("correct-horse-battery-staple".to_string()) }]
+            );
+        }
+
+        #[test]
+        fn activating_the_username_field_opens_a_single_row_menu_that_types_the_username() {
+            let full = full_item("GitHub");
+            let id = full.id;
+            let store = store_with(vec![full]);
+            let (mut nav, _secret) = navigator_with_detail(store, id);
+
+            nav.dispatch(NavIntent::Activate); // Username is focused by default; opens its menu
+            assert_eq!(nav.current().title, "USERNAME");
+
+            nav.dispatch(NavIntent::Activate); // the menu's only row: "Type username"
+            let output = nav.take_output();
+            assert_eq!(output, vec![OutputRequest { body: OutputRequestBody::TypeText("GitHub-user".to_string()) }]);
+        }
+
+        #[test]
+        fn activating_the_website_field_opens_a_single_row_menu_that_types_the_uri() {
+            let full = full_item("GitHub");
+            let id = full.id;
+            let store = store_with(vec![full]);
+            let (mut nav, _secret) = navigator_with_detail(store, id);
+
+            nav.dispatch(NavIntent::Next); // Password
+            nav.dispatch(NavIntent::Next); // Website
+            nav.dispatch(NavIntent::Activate);
+            assert_eq!(nav.current().title, "WEBSITE");
+
+            nav.dispatch(NavIntent::Activate); // "Type website"
+            let output = nav.take_output();
+            assert_eq!(
+                output,
+                vec![OutputRequest { body: OutputRequestBody::TypeText("https://GitHub.example.com".to_string()) }]
+            );
+        }
+
+        #[test]
+        fn long_press_back_cancels_the_menu_without_emitting_anything() {
+            let full = full_item("GitHub");
+            let id = full.id;
+            let store = store_with(vec![full]);
+            let (mut nav, secret) = navigator_with_detail(store, id);
+
+            nav.dispatch(NavIntent::Next); // Password
+            nav.dispatch(NavIntent::Activate); // opens the menu
+            assert_eq!(nav.depth(), 2);
+
+            nav.dispatch(NavIntent::Back); // cancel
+            assert_eq!(nav.depth(), 1, "Back must return to the detail view");
+            assert!(nav.take_output().is_empty());
+            assert!(!secret.is_revealed(), "cancelling the menu must not have revealed anything");
+        }
+
+        #[test]
+        fn activating_the_notes_field_never_opens_a_menu() {
+            let full = full_item("GitHub");
+            let id = full.id;
+            let store = store_with(vec![full]);
+            let (mut nav, _secret) = navigator_with_detail(store, id);
+
+            nav.dispatch(NavIntent::Next); // Password
+            nav.dispatch(NavIntent::Next); // Website
+            nav.dispatch(NavIntent::Next); // Notes
+            nav.dispatch(NavIntent::Activate);
+
+            assert_eq!(nav.depth(), 1, "NOTES has no action menu (see the module doc)");
+            assert!(nav.take_output().is_empty());
+        }
     }
 }
