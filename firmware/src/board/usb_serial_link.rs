@@ -81,6 +81,37 @@ use esp_idf_hal::usb_serial::{UsbSerialConfig, UsbSerialDriver, USB_SERIAL};
 /// this buffer by two orders of magnitude).
 const TX_BUFFER_SIZE: usize = 2048;
 
+/// Same rationale as [`TX_BUFFER_SIZE`], for the RECEIVE direction.
+/// `esp_idf_hal::usb_serial::config::Config::new()`'s default
+/// `rx_buffer_size` is also only 256 bytes -- far smaller than one
+/// `device_link`-framed `SyncChunk` (`web_companion::transport::
+/// SYNC_CHUNK_LEN` is 1024 bytes of payload alone, before framing
+/// overhead), let alone a whole `SyncBegin`/`SyncChunk*`/`SyncEnd`
+/// sequence for a real vault.
+///
+/// Investigating `ai-bitwarden-hw-key-1u9` (web-companion -> real T-Embed
+/// sync timing out): the host's `UsbSerialTransport::push` writes that
+/// entire sequence in one `write_all` call with no pacing, while this
+/// device's RX thread (`main.rs::serial_sync_rx_loop`) only drains the
+/// USB-Serial-JTAG driver's RX ring buffer once per ~10ms poll tick. At
+/// USB speeds, a multi-KB burst can arrive far faster than a 256-byte
+/// ring buffer can be drained at that cadence -- the ESP-IDF driver drops
+/// whatever doesn't fit once the ring buffer is full, corrupting the byte
+/// stream `device_link::Decoder` sees. Depending on exactly where the
+/// drop lands, that shows up as a `SyncEnd` CRC mismatch, a `SyncEnd` that
+/// never resolves into a valid frame at all (silently absorbed as
+/// framing-layer noise -- see `Decoder`'s module docs), or the device's
+/// own `DEFAULT_SYNC_TIMEOUT` firing with nothing coherent to reply to.
+/// This is a HYPOTHESIS pending real-hardware confirmation (see the bead),
+/// not a confirmed root cause -- but it is a real, load-bearing constraint
+/// regardless: a 256-byte RX ring buffer being drained only every 10ms
+/// cannot keep up with an unpaced multi-KB USB burst under ANY reasonable
+/// framing scheme. Raised well past `SYNC_CHUNK_LEN` plus framing overhead
+/// so a single chunk (the largest atomic unit the host writes before the
+/// RX thread gets another chance to drain) fits with room to spare even
+/// if a tick is briefly delayed.
+const RX_BUFFER_SIZE: usize = 4096;
+
 /// A non-blocking-read, blocking-write byte transport over the ESP32-S3's
 /// native USB-Serial-JTAG peripheral.
 ///
@@ -130,7 +161,9 @@ impl<'d> UsbSerialJtagLink<'d> {
             usb_serial,
             usb_d_minus,
             usb_d_plus,
-            &UsbSerialConfig::new().tx_buffer_size(TX_BUFFER_SIZE),
+            &UsbSerialConfig::new()
+                .tx_buffer_size(TX_BUFFER_SIZE)
+                .rx_buffer_size(RX_BUFFER_SIZE),
         )?;
         Ok(Self { driver })
     }
@@ -154,13 +187,26 @@ impl<'d> UsbSerialJtagLink<'d> {
     /// `esp_idf_hal::delay::BLOCK`) until the underlying USB-CDC TX buffer
     /// has accepted all of them.
     ///
-    /// This is a deliberate choice, not an oversight: `write` is only ever
-    /// called from the sync-receive path (never the display render loop),
-    /// and a bounded/partial-write API would just push the same
-    /// retry-until-complete loop onto every caller for no benefit -- there
-    /// is no meaningful action to take on a partial USB-CDC write. Ties
-    /// up whatever task calls it while the host isn't draining the RX
-    /// buffer; do not call this from the render loop.
+    /// **Do not call this from anything a real host connection can stall,
+    /// including the sync-reply path** -- confirmed on real T-Embed CC1101
+    /// hardware (`ai-bitwarden-hw-key-1u9`): `main.rs`'s
+    /// `serial_sync_rx_loop` used to reply via this method, and a host that
+    /// gave up on a stalled multi-chunk push (its own timeout elapsed, it
+    /// stopped reading) left the device permanently unresponsive to even a
+    /// trivial `Ping` on every later connection, because this call blocked
+    /// forever while holding `SharedUsbLink`'s lock, wedging every other
+    /// user of the link (the RX loop's own next read, the framed logger)
+    /// too. The RX loop now uses [`Self::write_timeout`] in a
+    /// lock-releasing retry loop instead (`main.rs`'s
+    /// `write_reply_with_retry`), the same fix already applied to the
+    /// framebuffer capture path (bead ai-bitwarden-hw-key-2ox.5) -- see
+    /// that fix's doc comment for the general pattern. This method is only
+    /// still used by the `usb-link-echo` Phase-B test harness, which has no
+    /// real host-can-abandon-mid-transfer scenario to wedge on. Kept
+    /// (rather than deleted) for that harness and any future caller that
+    /// genuinely wants "block until sent, no partial-write handling" for a
+    /// context where stalling this thread has no downstream cost.
+    #[cfg_attr(not(feature = "usb-link-echo"), allow(dead_code))]
     pub fn write(&mut self, bytes: &[u8]) -> Result<usize, EspError> {
         self.driver.write(bytes, esp_idf_hal::delay::BLOCK)
     }

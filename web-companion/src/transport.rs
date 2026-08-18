@@ -297,6 +297,20 @@ const USB_SERIAL_BAUD_RATE: u32 = 115_200;
 /// buffer limit.
 const SYNC_CHUNK_LEN: usize = 1024;
 
+/// How many bytes `UsbSerialTransport::push` writes per OS-level write
+/// call before pausing [`PACING_INTER_PIECE_DELAY`] -- see that write
+/// loop's doc comment for the real-hardware byte loss this pacing was
+/// added to fix (ai-bitwarden-hw-key-1u9). Deliberately smaller than
+/// `SYNC_CHUNK_LEN` itself: pacing needs to break up bursts within a
+/// single chunk's bytes too, not just between chunks.
+const PACING_PIECE_LEN: usize = 512;
+
+/// Pause between each [`PACING_PIECE_LEN`]-byte piece `push` writes.
+/// Comfortably longer than the firmware's 10ms RX poll tick
+/// (`main.rs::serial_sync_rx_loop`), giving the device a real chance to
+/// drain what was just written before more arrives.
+const PACING_INTER_PIECE_DELAY: Duration = Duration::from_millis(15);
+
 /// How long `UsbSerialTransportProvider::connect`'s Ping/Pong handshake
 /// waits for a `Pong` before giving up. A Ping/Pong round trip only proves
 /// the link layer is alive and does no real work on the device side, so
@@ -307,7 +321,27 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 /// after writing the full `SyncBegin`/`SyncChunk*`/`SyncEnd` sequence.
 /// Longer than `HANDSHAKE_TIMEOUT` because the device may need to decode
 /// CBOR, persist to NVS, and update its UI before replying.
-const PUSH_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+///
+/// # Must stay strictly greater than the device's own sync timeout
+///
+/// The firmware's `serial_sync_core::SerialSyncReceiver` aborts a
+/// stalled/corrupted in-flight transfer and replies with a
+/// `SyncNack(Timeout)` after its own `DEFAULT_SYNC_TIMEOUT` (`serial-sync-
+/// core/src/receiver.rs`, currently 10s). This constant used to also be
+/// exactly 10s (found investigating `ai-bitwarden-hw-key-1u9`): a
+/// well-behaved device that correctly detects a stall and starts writing
+/// its Timeout `SyncNack` right at the 10s mark has no guaranteed way to
+/// get that reply back to the host before the host's OWN 10s deadline
+/// elapses -- the host would then report a generic "timed out waiting for
+/// device reply" (`TransportError::Unreachable`) instead of the device's
+/// real, more actionable reason (`TransportError::Protocol`), even though
+/// `read_until` already handles `SyncNack` correctly (see its doc comment)
+/// -- there was simply no Nack to see yet. Kept at double the device's
+/// timeout (not just "+1s") so this margin survives comfortably even if
+/// `DEFAULT_SYNC_TIMEOUT` or scheduling jitter changes later; see
+/// `push_reply_timeout_has_margin_over_device_sync_timeout` for the
+/// regression test pinning this relationship.
+const PUSH_REPLY_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// CRC32 (CRC-32/ISO-HDLC) of the whole CBOR `SyncRequest` blob, for
 /// `device_link::SyncEnd::crc32_of_whole_blob`. Was a hand-rolled
@@ -591,9 +625,31 @@ where
         let wire = encode_push_frames(request, SYNC_CHUNK_LEN)?;
 
         let mut port = self.port.lock().await;
-        port.write_all(&wire).await.map_err(|err| {
-            TransportError::Unreachable(format!("failed to write sync frames: {err}"))
-        })?;
+        // Paced write, NOT a single `write_all(&wire)` -- confirmed on real
+        // T-Embed CC1101 hardware (ai-bitwarden-hw-key-1u9): an unpaced
+        // write_all of a multi-chunk sync (tens of KB) reliably reassembled
+        // short on the device side (e.g. "reassembled 5607 bytes but
+        // SyncBegin declared 7655", a loss of exactly one local-read-
+        // buffer's worth of bytes), even after widening the device's
+        // USB-Serial-JTAG RX ring buffer -- the OS-level USB write from
+        // this host simply outruns whatever the device can absorb between
+        // its 10ms poll ticks. Writing in small `PACING_PIECE_LEN` pieces
+        // with a `PACING_INTER_PIECE_DELAY` pause between each -- rather
+        // than one unpaced burst -- eliminated the loss in repeated
+        // real-hardware runs at both 30 and 60 credentials (the sizes that
+        // previously lost bytes). This does NOT fix every real-hardware
+        // failure mode found investigating this bead: a sync large enough
+        // to make the device exhaust heap while reassembling/decoding the
+        // blob crashes and reboots it regardless of write pacing (see the
+        // bead's comments and the follow-up this finding produced) --
+        // pacing only addresses the transport-level byte-loss failure
+        // mode, not a device-side memory ceiling.
+        for chunk in wire.chunks(PACING_PIECE_LEN) {
+            port.write_all(chunk).await.map_err(|err| {
+                TransportError::Unreachable(format!("failed to write sync frames: {err}"))
+            })?;
+            tokio::time::sleep(PACING_INTER_PIECE_DELAY).await;
+        }
 
         read_until(&mut *port, PUSH_REPLY_TIMEOUT, |frame| {
             if frame.msg_type == MessageType::SyncAck {
@@ -1042,6 +1098,93 @@ mod tests {
             assert_eq!(transport.descriptor().id, descriptor.id);
         }
 
+        /// Regression coverage for `ai-bitwarden-hw-key-1u9`: proves the
+        /// `SyncNack` handling in `read_until` (see
+        /// `read_until_sync_nack_maps_to_protocol_error` above) actually
+        /// reaches callers through the full `DeviceTransport::push` path,
+        /// not just the bare `read_until` helper in isolation. Before this
+        /// test, `WS6a`'s only push()-level duplex test
+        /// (`from_stream_transport_pushes_over_an_in_memory_duplex_without_real_hardware`)
+        /// exercised the `SyncAck` success path exclusively -- a real
+        /// device's reject reply during `push()` was never proven to
+        /// surface as anything other than a raw byte stream `read_until`
+        /// happens to also understand.
+        #[tokio::test]
+        async fn push_surfaces_device_sync_nack_as_protocol_error() {
+            let (client, mut server) = tokio::io::duplex(8192);
+            let descriptor = DeviceDescriptor {
+                id: "sim".to_string(),
+                name: "Simulated T-Embed".to_string(),
+                kind: DeviceKind::UsbSerial,
+            };
+            let transport = UsbSerialTransport::from_stream(client, descriptor);
+
+            let nack = SyncNack {
+                code: 3,
+                message: "sync blob CRC mismatch".to_string(),
+            };
+            let nack_payload = device_link::to_cbor(&nack).unwrap();
+            let nack_frame = encode_frame(MessageType::SyncNack, 0, &nack_payload).unwrap();
+            server.write_all(&nack_frame).await.unwrap();
+
+            let result = transport.push(&sample_sync_request()).await;
+
+            match result {
+                Err(TransportError::Protocol(msg)) => {
+                    assert!(
+                        msg.contains("sync blob CRC mismatch"),
+                        "expected the device's own Nack message, got: {msg}"
+                    );
+                }
+                other => panic!(
+                    "expected TransportError::Protocol carrying the device's Nack reason, got {other:?}"
+                ),
+            }
+        }
+
+        /// Regression coverage for `ai-bitwarden-hw-key-1u9`'s second
+        /// finding: even with `SyncNack` handling correct end-to-end
+        /// (previous test), the OLD `PUSH_REPLY_TIMEOUT` (10s, identical to
+        /// the device's own `DEFAULT_SYNC_TIMEOUT`) raced a well-behaved
+        /// device that only starts writing its Timeout `SyncNack` right at
+        /// the 10s boundary. Uses `start_paused` virtual time (not a real
+        /// ~10s sleep) to simulate the device's reply landing at 10.5s --
+        /// after the old timeout, within the new one -- and asserts it
+        /// still surfaces as the device's real reason, not a generic
+        /// timeout.
+        #[tokio::test(start_paused = true)]
+        async fn push_reply_timeout_has_margin_over_device_sync_timeout() {
+            let (client, mut server) = tokio::io::duplex(8192);
+            let descriptor = DeviceDescriptor {
+                id: "sim".to_string(),
+                name: "Simulated T-Embed".to_string(),
+                kind: DeviceKind::UsbSerial,
+            };
+            let transport = UsbSerialTransport::from_stream(client, descriptor);
+
+            tokio::spawn(async move {
+                // Mirrors serial_sync_core::DEFAULT_SYNC_TIMEOUT (10s) plus
+                // a little slack for the device to notice, build, and
+                // start writing its reply.
+                tokio::time::sleep(Duration::from_millis(10_500)).await;
+                let nack = SyncNack { code: 2, message: "sync timed out".to_string() };
+                let nack_payload = device_link::to_cbor(&nack).unwrap();
+                let nack_frame = encode_frame(MessageType::SyncNack, 0, &nack_payload).unwrap();
+                server.write_all(&nack_frame).await.unwrap();
+            });
+
+            let result = transport.push(&sample_sync_request()).await;
+
+            match result {
+                Err(TransportError::Protocol(msg)) => {
+                    assert!(msg.contains("sync timed out"), "expected the device's real reason, got: {msg}");
+                }
+                other => panic!(
+                    "expected the device's delayed Timeout SyncNack to still surface as Protocol, got {other:?} -- PUSH_REPLY_TIMEOUT no longer has margin over the device's own timeout"
+                ),
+            }
+        }
+
         #[test]
         fn usb_serial_provider_list_targets_does_not_panic_with_no_device_attached() {
             // No assertion on contents (this host may or may not have
@@ -1050,6 +1193,77 @@ mod tests {
             // present.
             let provider = UsbSerialTransportProvider::new();
             let _ = provider.list_targets();
+        }
+
+        /// True end-to-end against a REAL T-Embed CC1101 (the gap the doc
+        /// comment on this `mod usb_serial` block calls out as WS6's job) --
+        /// written while investigating `ai-bitwarden-hw-key-1u9`. Makes a
+        /// real Ping/Pong handshake, then a real `push()`, over a real
+        /// `/dev/cu.usbmodem*` port. `#[ignore]`d by default (same
+        /// convention as `bogus_credentials_login_maps_to_401` in
+        /// `src/lib.rs` for the other kind of "needs something outside this
+        /// process" test) -- CI has no board plugged in. Run manually with
+        /// the board connected and nothing else holding the port:
+        /// `SYNC_TEST_PORT=/dev/cu.usbmodem101 cargo test --test-threads=1 -- --ignored real_hardware_push_survives_a_multi_chunk_sync`
+        ///
+        /// Deliberately generates enough credentials that the encoded CBOR
+        /// blob spans several `SYNC_CHUNK_LEN` (1024B) chunks -- a
+        /// single-chunk push was never the reported failure mode; this
+        /// exercises the actual multi-chunk burst the byte-loss bug this
+        /// bead found and fixed (see `push`'s pacing doc comment) was
+        /// about. This test proves the device-to-host sync PROTOCOL
+        /// round-trips over the real link; it does not (and cannot, from
+        /// this crate) drive a real Bitwarden login -- see this bead's
+        /// comments for why that's out of scope here, and for the
+        /// separate confirmation that the credential list actually
+        /// renders on the physical panel afterward.
+        ///
+        /// Default count (50) is deliberately within the range confirmed
+        /// safe on real hardware -- see this bead's comments for a SEPARATE,
+        /// unresolved finding: somewhere between 60 and 80 credentials with
+        /// these field lengths, the device's own heap allocation fails
+        /// ("memory allocation of 32768 bytes failed", captured from a real
+        /// boot-log transcript) and it aborts and reboots, regardless of
+        /// write pacing. `SYNC_TEST_CRED_COUNT` is overridable (e.g. to `1`
+        /// for the single-chunk case, or higher to deliberately reproduce
+        /// that crash) for anyone following up on that finding, but running
+        /// this test with a value known to cross that threshold WILL reboot
+        /// the board.
+        #[tokio::test]
+        #[ignore = "needs a real T-Embed plugged in; see doc comment for how to run it"]
+        async fn real_hardware_push_survives_a_multi_chunk_sync() {
+            let port = std::env::var("SYNC_TEST_PORT")
+                .unwrap_or_else(|_| "/dev/cu.usbmodem101".to_string());
+
+            let provider = UsbSerialTransportProvider::new();
+            let transport = provider
+                .connect(&port)
+                .await
+                .unwrap_or_else(|err| panic!("failed to connect/handshake with {port}: {err}"));
+
+            let cred_count: usize = std::env::var("SYNC_TEST_CRED_COUNT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(50);
+            let credentials: Vec<Credential> = (0..cred_count)
+                .map(|i| Credential {
+                    id: Uuid::new_v4(),
+                    name: format!("Test Service {i} - a moderately long display name"),
+                    username: format!("user{i}@example.com"),
+                    password: format!("Sup3r-S3cr3t-P@ssw0rd-Number-{i}-XyzAbc123"),
+                    uri: Some(format!("https://service-{i}.example.com/login")),
+                    notes: Some("Some notes text to pad out the payload a bit more.".to_string()),
+                })
+                .collect();
+            let request = SyncRequest { credentials };
+
+            let response = transport
+                .push(&request)
+                .await
+                .unwrap_or_else(|err| panic!("push to real device failed: {err}"));
+
+            assert_eq!(response.synced, cred_count);
+            assert_eq!(response.status, "ok");
         }
     }
 }

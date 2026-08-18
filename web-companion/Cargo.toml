@@ -169,6 +169,13 @@ rustls = { version = "0.23", default-features = false, features = ["ring"] }
 # `serial-sync` itself (which adds `bhk-core` back) -- see
 # `serial-sync-core/Cargo.toml` for the full split rationale.
 serial-sync-core = { path = "../serial-sync-core" }
+# `start_paused = true` + virtual `sleep`/`advance` for
+# `push_reply_timeout_has_margin_over_device_sync_timeout`
+# (src/transport.rs, ai-bitwarden-hw-key-1u9) -- proves the >10s
+# host/device timeout race without a real ~10s sleep in the test suite.
+# Dev-only: adding `test-util` here does not affect the shipped binary
+# (dev-dependency features aren't unified into a plain `cargo build`).
+tokio = { version = "1", features = ["test-util"] }
 # In-process router testing (tower::ServiceExt::oneshot) without binding a
 # real socket — see the `tests` module in src/main.rs.
 http-body-util = "0.1"
