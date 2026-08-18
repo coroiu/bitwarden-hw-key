@@ -159,6 +159,22 @@ WS3 and WS6 have been re-sliced into host-first (mergeable now) and hardware-gat
 - **WS6a** (2ox.8): MERGED (host duplex device-simulator harness, above). Resolved crate-pollution snag by splitting `serial-sync` into bhk-core-free `serial-sync-core` (pure `SerialSyncReceiver`) + `serial-sync` wrapper.
 - **WS6b** (2ox.6): On-hardware acceptance testing only
 
+### M1.5 Phase 2: WS2 + WS3b MERGED, Real Hardware Sync Confirmed (2026-08-18)
+
+**WS2 (2ox.2, MERGED)** — Firmware `UsbSerialJtagLink` byte driver + console reroute, hardware-confirmed on the real T-Embed CC1101 (raw byte round-trip, framed logging coexists with flash+monitor).
+
+**WS3b (2ox.3, MERGED)** — Firmware RX thread + `SerialSyncReceiver`/`SerialSyncSource` + `main.rs` wiring. **Real host->device vault sync is hardware-confirmed**: a push over the real USB-Serial-JTAG link produced `SyncAck { status: "ok", synced: 1, ... }` and the device's `SerialSyncSource` reflected the synced credential.
+
+The home-menu IA (credential list + home menu navigation) is merged. Phase 2 remaining after this: WS5 (agent verify-seam, below, now reshaped) and WS6b (on-hardware visual acceptance, human-gated).
+
+**WS5 (2ox.5, bead ai-bitwarden-hw-key-2ox.5) — reshaped: injection seam + write/logger safety fixes KEPT; framebuffer capture DEFERRED to bead `ai-bitwarden-hw-key-zmu`.**
+
+Implemented Ada's accepted design behind a new off-by-default `remote-verify` cargo feature (mirrors `demo-seed`; default/`demo-seed`/`usb-link-echo` firmware builds untouched): `serial-sync-core`'s `SerialSyncReceiver::feed` non-breakingly split into `tick()` + `pub handle_frame()` so a caller can own its own `device_link::Decoder`; the WS3b RX thread (under `remote-verify`) routes `InputInject` frames to a new `board::remote_verify::inject_handler`/`CompositeInput` alongside the existing sync protocol; `BoardPlatform` made generic (`BoardPlatform<D, I>`, mirroring `HostPlatform`).
+
+**On-hardware finding, and the descope it led to:** the framebuffer-capture half of this seam (`FramebufferRequest` -> `capture_handler` -> `FramebufferData`) reboot-looped a real T-Embed CC1101 on first attempt (FACT: `Ping`/`Pong` worked, then the device went unresponsive to further `Ping` and to `espflash` immediately after one `FramebufferRequest`). Root-caused by reading the actual source (not just correlation): `esp-idf-hal`'s `UsbSerialDriver::write` uses an unbounded `BLOCK` timeout and the default TX ring buffer is 256 bytes, while `capture_handler` wrote 8 KiB chunks in one `BLOCK` call each while holding the `SharedUsbLink` mutex the framed logger also needs — freezing the whole device, not just the capture. A fix (bounded `write_timeout`, 1 KiB chunks, a lock-releasing retry loop, and fixing the SAME pre-existing bug in the framed logger) was applied and reduced the failure from an indefinite freeze to a reboot loop on the very next hardware attempt, but was not confirmed working before the decision was made to **descope capture entirely** (tracked in `ai-bitwarden-hw-key-zmu`) rather than keep chasing it — its value (agent-drivable screenshots) is already covered by the emulator's headless-over-HTTP screenshot endpoint plus WS6b's human-gated on-hardware acceptance.
+
+**KEPT and hardware-confirmed:** the injection seam (`InputInject` -> `CompositeInput`, real rotary encoder + agent-injected `NavIntent` queue) and, independent of capture, the **write/logger safety fixes** — `UsbSerialJtagLink::write_timeout` (bounded, not `BLOCK`), TX buffer raised 256 -> 2048 bytes, and `FramedUsbLogger::log` switched to the bounded write. That logger fix corrects a real latent bug in the already-merged WS2/WS3b code (its own doc comment claimed "must not hang" but used an unbounded blocking write under the same lock every other link user needs) — independently valuable regardless of capture's fate. `board::remote_verify`'s `CapturingSurface`/`capture_handler` are left in the tree (`#[allow(dead_code)]`, clearly doc-commented) as a starting point for `zmu`, not deleted; the RX thread now answers `FramebufferRequest` with a logged no-op so it can never crash the device again. All four firmware feature combos (default, `demo-seed`, `usb-link-echo`, `remote-verify`) build clean; all host tests green.
+
 ### M1 Device Display: Scroll Polish (2026-08-17)
 
 **8kx (MERGED)** — Edge-triggered detail-view auto-scroll
@@ -312,10 +328,12 @@ Next: W2-W7 (foundation implementation) proceed in parallel; W8 (spike) runs ind
 
 **Host-side COMPLETE:** WS1, WS3a, WS4, and WS6a all merged. USB-serial vault-sync protocol proven end-to-end on the host.
 
-**Hardware-gated (pending physical T-Embed validation):**
-- **WS2** (2ox.2): Firmware USB-Serial-JTAG byte driver (ROM CDC). Must confirm the load-bearing USB-Serial-JTAG assumption on the real board first before more firmware work builds on it.
-- **WS3b** (2ox.3): Firmware device-link message receiver + sync state machine + main.rs wiring. Depends on WS2.
-- **WS6b** (2ox.6): On-hardware acceptance testing.
+**WS2 + WS3b MERGED and hardware-confirmed (2026-08-18):** real host->device vault sync verified on the T-Embed CC1101 (`SyncAck`, `synced: 1`). See the "WS2 + WS3b MERGED, Real Hardware Sync Confirmed" section above.
+
+**Remaining:**
+- **WS5** (2ox.5): Agent verify-seam over serial (`InputInject`, `remote-verify` feature) — reshaped and pending hardware smoke-test after descoping framebuffer capture to `ai-bitwarden-hw-key-zmu`; see that section above.
+- **WS6b** (2ox.6): On-hardware acceptance testing, human-gated.
+- **zmu**: Framebuffer capture over serial (agent screenshot verification) — deferred follow-up to WS5, not started.
 
 ### dje Screensaver Epic (Idle Timeout)
 

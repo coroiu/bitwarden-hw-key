@@ -53,6 +53,21 @@ demo-seed = ["dep:uuid", "bhk-core/frame-timing"]
 # transport (no `device-link` framing, no display, no run loop), only a
 # hardware probe.
 usb-link-echo = []
+# Agent verify-seam over serial (WS5, bead ai-bitwarden-hw-key-2ox.2 ->
+# 2ox.5), OFF by default: adds a `CompositeInput` (real rotary encoder +
+# an agent-injected `NavIntent` queue) and a `CapturingSurface` (retains
+# the last flushed frame) around `BoardPlatform`'s display/input, and
+# teaches the WS3b serial-sync RX thread to route `InputInject` /
+# `FramebufferRequest` device-link frames to them, alongside (not instead
+# of) the real vault-sync protocol on the same USB-Serial-JTAG link. Lets
+# an agent drive + screenshot real hardware exactly like the emulator's
+# headless-over-HTTP protocol drives/observes the desktop build -- see
+# `board::remote_verify`'s module doc. Mirrors `demo-seed`'s posture:
+# must never be part of `default` -- this is a verification/testability
+# aid, not a product feature, and combining it with `demo-seed` or
+# `usb-link-echo` is not a meaningful configuration (mirrors those two
+# features' own "not meaningful together" notes elsewhere in this file).
+remote-verify = []
 
 [dependencies]
 bhk-core = { path = "../core" }

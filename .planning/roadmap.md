@@ -112,6 +112,8 @@ becomes a fallback/dev aid rather than the product path.
 
 **Done when (Phase 2):** Device transport in place and tested on T-Embed with M2 work.
 
+**Phase 2 status (2026-08-18):** Firmware sync handler (WS2 byte driver + WS3b RX thread/state-machine wiring) MERGED and hardware-confirmed — real host->device vault sync verified on the T-Embed CC1101 (`SyncAck`, `synced: 1`). The home-menu IA is merged. WS5 (agent verify-seam over serial) is reshaped: the `InputInject` half plus write/logger safety fixes are kept (a `FramebufferRequest`-triggered reboot loop on real hardware led to descoping framebuffer capture entirely to a follow-up, `ai-bitwarden-hw-key-zmu` — its value is covered by the emulator's headless HTTP screenshot endpoint plus WS6b). Remaining: WS5 (hardware smoke-test of the reshaped scope) and WS6b (on-hardware visual acceptance, human-gated). See `.planning/progress.md` for the full finding.
+
 **Decision**: [2026-08-12-web-companion-local-server.md](./decisions/2026-08-12-web-companion-local-server.md)
 
 ### M2: Type it (portable vault payoff)

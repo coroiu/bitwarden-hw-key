@@ -33,6 +33,11 @@ pub mod headless_surface;
 pub mod host_platform;
 pub mod input;
 pub mod minifb_surface;
+// Host-side half of the agent verify-seam over serial (WS5, bead
+// ai-bitwarden-hw-key-2ox.5): converts a captured real-T-Embed framebuffer
+// (raw wire bytes) into a PNG. See the module doc for how this relates to
+// `headless_surface`'s own PNG path.
+pub mod remote_verify_png;
 pub mod storage;
 
 pub use clock::HostClock;
@@ -40,4 +45,5 @@ pub use headless_surface::{HeadlessSurface, SharedHeadlessSurface};
 pub use host_platform::HostPlatform;
 pub use input::{HttpInput, NoopInput, WindowedInput};
 pub use minifb_surface::MinifbSurface;
+pub use remote_verify_png::{framebuffer_bytes_to_png, FramebufferPngError};
 pub use storage::{FileStorage, FileStorageError};

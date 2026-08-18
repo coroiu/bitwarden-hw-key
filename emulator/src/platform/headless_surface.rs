@@ -25,9 +25,33 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
 use bhk_core::platform::{DisplayPower, DisplaySurface, FrameBuffer565};
-use embedded_graphics::pixelcolor::Rgb565;
-use embedded_graphics::prelude::RgbColor;
+use embedded_graphics::pixelcolor::{IntoStorage, Rgb565};
 use embedded_graphics::Pixel;
+
+/// Expands one packed Rgb565 raw value (`RRRRRGGGGGGBBBBB`, as produced by
+/// `Rgb565::into_storage()` or decoded straight off the wire via
+/// `u16::from_be_bytes` -- both are the *same* bit layout, just reached by
+/// different paths) into 8-bit-per-channel RGB888 by left-shifting each
+/// channel to fill its byte -- the "expand each Rgb565 channel to 8 bits"
+/// convention already proven in `core/tests/render_png_dump.rs` and
+/// `core/examples/render_scene.rs`.
+///
+/// Shared between this module's own [`HeadlessSurface::encode_png`]
+/// (operating on in-memory `Rgb565` values, reached via `into_storage()`)
+/// and `emulator::platform::remote_verify_png::framebuffer_bytes_to_png`
+/// (operating on raw big-endian wire bytes captured over serial from a
+/// real T-Embed, reached via `u16::from_be_bytes`) so a screenshot taken
+/// over HTTP (headless) and one taken over serial (the agent verify-seam,
+/// bead ai-bitwarden-hw-key-2ox.5) are pixel-identical for the same
+/// underlying color, not two independently-derived conversions that could
+/// silently drift apart.
+#[must_use]
+pub(crate) fn rgb565_raw_to_rgb888(raw: u16) -> [u8; 3] {
+    let r5 = ((raw >> 11) & 0x1F) as u8;
+    let g6 = ((raw >> 5) & 0x3F) as u8;
+    let b5 = (raw & 0x1F) as u8;
+    [r5 << 3, g6 << 2, b5 << 3]
+}
 
 struct CapturedFrame {
     width: u32,
@@ -82,7 +106,7 @@ impl HeadlessSurface {
                 let index = index as u32;
                 let x = index % frame.width;
                 let y = index / frame.width;
-                image.put_pixel(x, y, image::Rgb([color.r() << 3, color.g() << 2, color.b() << 3]));
+                image.put_pixel(x, y, image::Rgb(rgb565_raw_to_rgb888(color.into_storage())));
             }
         }
         // else: `image::RgbImage::new` already zero-fills every pixel to
@@ -173,7 +197,7 @@ impl DisplaySurface for SharedHeadlessSurface {
 mod tests {
     use super::*;
     use embedded_graphics::pixelcolor::WebColors;
-    use embedded_graphics::prelude::{Point, Size};
+    use embedded_graphics::prelude::{Point, RgbColor, Size};
     use embedded_graphics::primitives::{PrimitiveStyle, Rectangle};
     use embedded_graphics::{draw_target::DrawTarget, prelude::Primitive, Drawable};
 

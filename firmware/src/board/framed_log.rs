@@ -109,10 +109,19 @@ impl log::Log for FramedUsbLogger {
         // every call would make diagnosing the ORIGINAL panic much
         // harder, not easier.
         let mut link = self.link.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Write errors (e.g. host not connected, TX buffer stuck) are
-        // deliberately swallowed for the same reason: logging must not be
-        // able to bring down or hang the app it's trying to help debug.
-        let _ = link.write(&frame);
+        // Bounded write, NOT `Self::write` (bead ai-bitwarden-hw-key-2ox.5's
+        // on-hardware finding): `write`'s unbounded `BLOCK` timeout, held
+        // across this same lock, does NOT actually satisfy this method's
+        // own "must not hang" contract above whenever the host isn't
+        // draining the TX ring buffer fast enough -- confirmed on a real
+        // T-Embed CC1101 as a whole-device freeze once the agent
+        // verify-seam's `FramebufferData` capture (`board::remote_verify`)
+        // started pushing large payloads through the same link. A dropped
+        // or partially-sent log line (this never retries a partial write:
+        // the decoder resyncs past a truncated frame exactly like a
+        // dropped one, see `device_link::decoder`'s docs) is an acceptable
+        // price; a frozen device is not.
+        let _ = link.write_timeout(&frame, esp_idf_hal::delay::TickType::new_millis(50).ticks());
     }
 
     fn flush(&self) {}
