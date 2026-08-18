@@ -230,6 +230,17 @@ pub fn capture_handler(last_frame: &Arc<Mutex<Vec<u8>>>, link: &SharedUsbLink) {
                 guard.write_timeout(&chunk_frame[offset..], TickType::new_millis(WRITE_ATTEMPT_TIMEOUT_MS).ticks())
             };
             match write_result {
+                // `n == 0` (no space freed within the attempt timeout) must
+                // still yield before retrying: if `write_timeout` ever
+                // returns quickly rather than genuinely waiting the full
+                // timeout (its exact internal wait behavior on a full ring
+                // buffer isn't something this code can assume without
+                // hardware confirmation), skipping this sleep would busy-spin
+                // re-locking `link` as fast as the CPU allows -- starving
+                // whatever else needs this thread/core and a plausible
+                // contributor to the task-watchdog-reboot loop this bead
+                // observed on real hardware after this fix's first attempt.
+                Ok(0) => std::thread::sleep(Duration::from_millis(WRITE_ATTEMPT_TIMEOUT_MS)),
                 Ok(n) => offset += n,
                 Err(e) => {
                     log::error!("remote-verify: framebuffer chunk write failed: {e:?}");
