@@ -41,9 +41,29 @@ embassy = [
 # convenient rather than requiring two separate `--features` flags for
 # what's currently always used together during this investigation.
 demo-seed = ["dep:uuid", "bhk-core/frame-timing"]
+# TEMPORARY hardware-test aid (bead ai-bitwarden-hw-key-2ox.2, WS2 Phase
+# B), OFF by default: replaces `main()` with a standalone
+# `UsbSerialJtagLink` echo+heartbeat harness (see `main.rs`'s
+# `#[cfg(feature = "usb-link-echo")] fn main` doc comment) used to confirm
+# on real T-Embed CC1101 hardware that (1) host<->device raw bytes
+# round-trip over USB-Serial-JTAG and (2) installing this driver doesn't
+# break the flash+monitor dev loop that already shares the same
+# peripheral -- the load-bearing risk this bead exists to resolve. Must
+# never be part of `default`: it is not the product's actual sync
+# transport (no `device-link` framing, no display, no run loop), only a
+# hardware probe.
+usb-link-echo = []
 
 [dependencies]
 bhk-core = { path = "../core" }
+# WS2 Phase C (bead ai-bitwarden-hw-key-2ox.2): `board::framed_log` frames
+# `log` crate records as `device_link::MessageType::Log` messages instead
+# of letting them hit the ESP-IDF console as raw text sharing the same
+# USB-Serial-JTAG byte stream as real sync/framebuffer data. Path dep, no
+# added transitive weight beyond what device-link itself needs (serde,
+# ciborium, crc, push-protocol) -- all already proven to build for this
+# xtensa target via bhk-core's own dependency graph or push-protocol.
+device-link = { path = "../device-link" }
 log = { version = "0.4", default-features = false }
 embedded-graphics = "0.8.1"
 esp-idf-svc = { version = "0.51", default-features = false }

@@ -16,10 +16,12 @@
 
 pub mod board_config;
 pub mod clock;
+pub mod framed_log;
 pub mod nvs_storage;
 pub mod platform;
 pub mod rotary_input;
 pub mod st7789_surface;
+pub mod usb_serial_link;
 
 // Only re-exported at this level if `main.rs` names it directly. This is a
 // `bin` crate with no external consumer of `board`'s `pub` items, so an
@@ -34,3 +36,11 @@ pub use nvs_storage::NvsStorage;
 pub use platform::BoardPlatform;
 pub use rotary_input::RotaryEncoderInput;
 pub use st7789_surface::St7789Surface;
+// Only used today by `main.rs`'s `#[cfg(feature = "usb-link-echo")]`
+// harness (WS2 Phase B) -- the default (non-harness) `main` doesn't
+// construct a `UsbSerialJtagLink` yet, that's WS3b's job (bead
+// ai-bitwarden-hw-key-2ox.3). `#[allow(unused_imports)]` rather than
+// leaving the default build with a warning for functionality that is
+// real and feature-gated, not actually dead.
+#[allow(unused_imports)]
+pub use usb_serial_link::UsbSerialJtagLink;
