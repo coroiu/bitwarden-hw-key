@@ -1,0 +1,29 @@
+[package]
+name = "hid-keymap"
+version = "0.1.0"
+authors = ["Andreas Coroiu <andreas.coroiu@gmail.com>"]
+edition = "2021"
+rust-version = "1.77"
+
+# Pure US-QWERTY keymap crate for M2 (Type it: BLE HID keyboard output),
+# ai-bitwarden-hw-key-gty.2. Maps US-ASCII text to a sequence of USB HID
+# boot-keyboard input reports (Keyboard/Keypad Usage Page 0x07).
+# Deliberately depends on nothing but `log` (a zero-cost, no_std-friendly
+# logging facade with a no-op default), so it builds unmodified on both
+# the host (this crate's own unit tests, run on aarch64-apple-darwin) and
+# the xtensa firmware target -- same dependency-lightness principle as
+# `push-protocol`/`device-link`/`serial-sync-core`.
+#
+# Deliberately NO path dep on bhk-core, and no dependency on esp-idf or
+# embedded-graphics: this crate is the layout/scancode layer only. The
+# firmware's BLE HID actuator (ai-bitwarden-hw-key-gty.9, a later bead)
+# consumes this crate directly; bhk-core (the shared core/GUI library)
+# never does -- the core stays layout-agnostic, per the gty epic's
+# converged KeyboardOutput-seam design (bd comment on ai-bitwarden-hw-key-gty,
+# 2026-08-18).
+#
+# See: .planning/decisions/2026-08-18-m2-ble-hid-output-seam.md (landing in
+# parallel with this bead).
+
+[dependencies]
+log = "0.4"
