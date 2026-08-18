@@ -272,6 +272,17 @@ pub fn run<P: Platform, S: SyncSource>(
         let frame_start = platform.clock().now();
 
         let intents = platform.input().poll();
+
+        // Published every iteration, asleep or not, and before this
+        // iteration's own input is dispatched below (bead
+        // `ai-bitwarden-hw-key-gty.7`) -- a "Type X" row activated in this
+        // same frame must gate on the link state as of *this* frame, not
+        // whatever `set_link_state` last saw. Mirrors `app.step`'s own
+        // "runs every iteration regardless of power state" contract (see
+        // the module doc); `set_link_state` itself only marks the app
+        // dirty when the value actually changed.
+        app.set_link_state(platform.keyboard().link_state());
+
         if !intents.is_empty() {
             last_input = frame_start;
             match power_state {
@@ -374,7 +385,7 @@ mod tests {
     use crate::input::NavIntent;
     use crate::platform::FrameBuffer565;
     use crate::vault_item::VaultItem;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::convert::Infallible;
     use std::rc::Rc;
     use std::time::Instant;
@@ -475,6 +486,26 @@ mod tests {
         }
         fn link_state(&self) -> crate::platform::HidLinkState {
             crate::platform::HidLinkState::Connected
+        }
+    }
+
+    /// A `KeyboardOutput` stub whose `link_state` is *settable* from the
+    /// test body (via a shared `Rc<Cell<_>>` handle), for
+    /// `run_publishes_the_platforms_link_state_into_the_app_every_iteration`
+    /// below (bead `ai-bitwarden-hw-key-gty.7`) — unlike `RecordingKeyboard`,
+    /// which always reports a fixed `Connected` and is used by every other
+    /// test in this module that doesn't care about link state.
+    /// `type_text` is never exercised by that test, so it's a bare no-op
+    /// stub (always accepts, never records) rather than duplicating
+    /// `RecordingKeyboard`'s recording machinery.
+    #[derive(Clone)]
+    struct SettableLinkKeyboard(Rc<Cell<crate::platform::HidLinkState>>);
+    impl KeyboardOutput for SettableLinkKeyboard {
+        fn type_text(&mut self, _request: crate::platform::OutputRequest) -> bool {
+            true
+        }
+        fn link_state(&self) -> crate::platform::HidLinkState {
+            self.0.get()
         }
     }
 
@@ -1043,6 +1074,94 @@ mod tests {
             keyboard_calls.borrow().len(),
             ITERATIONS,
             "every Activate must still attempt an enqueue even though every one was rejected"
+        );
+    }
+
+    // --- Link state seam (bead ai-bitwarden-hw-key-gty.7) ---
+
+    /// Mirrors `StubPlatform`, but with a settable [`SettableLinkKeyboard`]
+    /// in place of the always-`Connected` `RecordingKeyboard` — used only
+    /// by the link-state-plumbing test below.
+    struct LinkStatePlatform {
+        display: StubDisplay,
+        input: QueuedInput,
+        clock: StubClock,
+        storage: StubStorage,
+        keyboard: SettableLinkKeyboard,
+    }
+    impl Platform for LinkStatePlatform {
+        type Display = StubDisplay;
+        type Input = QueuedInput;
+        type Clock = StubClock;
+        type Storage = StubStorage;
+        type Keyboard = SettableLinkKeyboard;
+
+        fn display(&mut self) -> &mut Self::Display {
+            &mut self.display
+        }
+        fn input(&mut self) -> &mut Self::Input {
+            &mut self.input
+        }
+        fn clock(&self) -> &Self::Clock {
+            &self.clock
+        }
+        fn keyboard(&mut self) -> &mut Self::Keyboard {
+            &mut self.keyboard
+        }
+        fn storage(&mut self) -> &mut Self::Storage {
+            &mut self.storage
+        }
+    }
+
+    #[test]
+    fn run_publishes_the_platforms_link_state_into_the_app_every_iteration() {
+        // The plumbing half of bead `ai-bitwarden-hw-key-gty.7`'s BLE
+        // chrome-glyph/Type-row-gating seam: `run` must copy whatever
+        // `Platform::keyboard().link_state()` currently reports into `App`
+        // (via `App::set_link_state`) every iteration. The rendering half
+        // (glyph color/presence) is proven separately in
+        // `render::screen`'s tests; the gating half in
+        // `credential_detail_view`'s `link_state_gating_tests` -- both
+        // drive the shared `Rc<Cell<HidLinkState>>` directly rather than
+        // through a real `Platform`, since that plumbing is what *this*
+        // test exists to cover on its own.
+        let link_state = Rc::new(Cell::new(crate::platform::HidLinkState::Unavailable));
+        let mut platform = LinkStatePlatform {
+            display: StubDisplay { flush_count: Rc::new(RefCell::new(0)) },
+            input: QueuedInput(vec![Vec::new(), Vec::new()]),
+            clock: StubClock,
+            storage: StubStorage,
+            keyboard: SettableLinkKeyboard(Rc::clone(&link_state)),
+        };
+        let mut app = App::new(320, 170, Vec::new());
+        assert_eq!(
+            app.link_state(),
+            crate::platform::HidLinkState::Unavailable,
+            "App::new defaults to Unavailable before run has ever called set_link_state"
+        );
+        let mut sync = EmptySyncSource;
+
+        let mut iterations = 0;
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, || {
+            iterations += 1;
+            iterations <= 1
+        });
+        assert_eq!(
+            app.link_state(),
+            crate::platform::HidLinkState::Unavailable,
+            "still Unavailable: the stub hasn't reported anything else yet"
+        );
+
+        link_state.set(crate::platform::HidLinkState::Connected);
+        let mut iterations2 = 0;
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, || {
+            iterations2 += 1;
+            iterations2 <= 1
+        });
+        assert_eq!(
+            app.link_state(),
+            crate::platform::HidLinkState::Connected,
+            "run must copy the platform's newly reported link state into App on the very next iteration"
         );
     }
 }

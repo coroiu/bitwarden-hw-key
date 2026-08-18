@@ -22,14 +22,14 @@
 //! documented no-op (`Navigator::pop` already refuses to pop the root
 //! screen — no new behavior was needed here, just a new root).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::credential_detail_view::CredentialDetailView;
 use crate::credential_list_view::CredentialListView;
 use crate::home_menu::HomeMenu;
 use crate::input::NavIntent;
-use crate::platform::OutputRequest;
+use crate::platform::{HidLinkState, OutputRequest};
 use crate::render::{Action, FrameBuffer565, MessageView, Navigator, Screen};
 use crate::sync_source::SyncSource;
 use crate::vault_item::VaultItem;
@@ -50,12 +50,13 @@ use crate::vault_store::{SyncStatus, VaultStore};
 /// gives "Vault is one press away" (per the ADR's rationale) without
 /// auto-entering it on boot — Home is still what's on screen first, so
 /// Pair device/Settings stay discoverable.
-fn home_screen(store: Rc<RefCell<VaultStore>>) -> Screen {
+fn home_screen(store: Rc<RefCell<VaultStore>>, link_state: Rc<Cell<HidLinkState>>) -> Screen {
     let store_for_activate = Rc::clone(&store);
     let menu = HomeMenu::new(store, move |index| match index {
         0 => {
             let store = Rc::clone(&store_for_activate);
-            Action::PushView(Box::new(move || credential_list_screen(store)))
+            let link_state = Rc::clone(&link_state);
+            Action::PushView(Box::new(move || credential_list_screen(store, link_state)))
         }
         1 => Action::PushView(Box::new(|| placeholder_screen("Pair device", "BLE pairing is coming soon"))),
         2 => Action::PushView(Box::new(|| placeholder_screen("Settings", "Settings are coming soon"))),
@@ -109,11 +110,13 @@ fn placeholder_screen(title: &str, message: &str) -> Screen {
 /// practice (see `Screen::render`) — kept non-empty anyway so a screen
 /// somehow rendered before its widget is focused still shows sane control
 /// legend text instead of a blank hint bar.
-fn credential_list_screen(store: Rc<RefCell<VaultStore>>) -> Screen {
+fn credential_list_screen(store: Rc<RefCell<VaultStore>>, link_state: Rc<Cell<HidLinkState>>) -> Screen {
     let store_for_activate = Rc::clone(&store);
-    let list = CredentialListView::new(store).on_activate(move |id| {
+    let link_state_for_activate = Rc::clone(&link_state);
+    let list = CredentialListView::new(store, link_state).on_activate(move |id| {
         let store = Rc::clone(&store_for_activate);
-        Action::PushView(Box::new(move || credential_detail_screen(store, id)))
+        let link_state = Rc::clone(&link_state_for_activate);
+        Action::PushView(Box::new(move || credential_detail_screen(store, link_state, id)))
     });
     // The fallback hint here is effectively dead in practice (see the doc
     // comment above) — kept in sync with `CredentialListView::chrome_
@@ -129,8 +132,8 @@ fn credential_list_screen(store: Rc<RefCell<VaultStore>>) -> Screen {
 /// gone-state design. The `.with_hint(...)` fallback follows the same
 /// rationale as `credential_list_screen`'s: `CredentialDetailView`'s own
 /// `ChromeContribution::hint` overrides this in practice.
-fn credential_detail_screen(store: Rc<RefCell<VaultStore>>, id: uuid::Uuid) -> Screen {
-    let detail = CredentialDetailView::new(store, id);
+fn credential_detail_screen(store: Rc<RefCell<VaultStore>>, link_state: Rc<Cell<HidLinkState>>, id: uuid::Uuid) -> Screen {
+    let detail = CredentialDetailView::new(store, link_state, id);
     Screen::new("Credential", vec![Box::new(detail)]).with_hint("Hold to go back")
 }
 
@@ -139,6 +142,17 @@ fn credential_detail_screen(store: Rc<RefCell<VaultStore>>, id: uuid::Uuid) -> S
 /// screen, and the single [`FrameBuffer565`] it renders into.
 pub struct App {
     store: Rc<RefCell<VaultStore>>,
+    /// The keyboard-output link's connection state, shared with whichever
+    /// content widgets were built from it (`HomeMenu`'s Vault row ->
+    /// `CredentialListView` -> `CredentialDetailView`, see `home_screen`/
+    /// `credential_list_screen`/`credential_detail_screen`) — the same
+    /// "own it in `App`, hand out `Rc` clones to live-reading widgets"
+    /// shape `store` already uses. [`App::set_link_state`] is the only
+    /// writer (called from `crate::run::run` every frame); widgets only
+    /// ever read it (via their own `Rc` clone, e.g. for
+    /// `ChromeContribution::ble`, or to gate a "Type X" row on
+    /// `HidLinkState::Connected` — bead `ai-bitwarden-hw-key-gty.7`).
+    link_state: Rc<Cell<HidLinkState>>,
     navigator: Navigator,
     framebuffer: FrameBuffer565,
     /// Whether the current screen state has changed since the last
@@ -173,9 +187,16 @@ impl App {
         let store = Rc::new(RefCell::new(VaultStore::new()));
         store.borrow_mut().apply_sync_ok(items);
 
-        let navigator = Navigator::new(home_screen(Rc::clone(&store)));
+        // `Unavailable` until the first `crate::run::run` iteration calls
+        // `set_link_state` with whatever `Platform::keyboard().link_state()`
+        // actually reports — a conservative "no signal yet" default rather
+        // than assuming any particular capability exists.
+        let link_state = Rc::new(Cell::new(HidLinkState::Unavailable));
+
+        let navigator = Navigator::new(home_screen(Rc::clone(&store), Rc::clone(&link_state)));
         Self {
             store,
+            link_state,
             navigator,
             framebuffer: FrameBuffer565::new(width, height),
             dirty: true,
@@ -190,6 +211,31 @@ impl App {
     #[must_use]
     pub fn sync_status(&self) -> Option<SyncStatus> {
         self.store.borrow().status().cloned()
+    }
+
+    /// The current keyboard-output link state, as last published by
+    /// [`App::set_link_state`] — `HidLinkState::Unavailable` if `run` has
+    /// never called it yet. Exposed for tests/diagnostics (mirrors
+    /// `sync_status`); widgets don't call this accessor themselves — they
+    /// read the same value live from their own `Rc<Cell<HidLinkState>>`
+    /// clone (see the `link_state` field's doc comment).
+    #[must_use]
+    pub fn link_state(&self) -> HidLinkState {
+        self.link_state.get()
+    }
+
+    /// Publishes a freshly polled keyboard-output link state into the
+    /// shared cell every link-state-aware widget was constructed with,
+    /// marking the app dirty only when the state actually changed — the
+    /// same "no redundant redraw" discipline [`App::step`]'s `SyncStatus`
+    /// handling already follows. Called from `crate::run::run` every
+    /// iteration, asleep or not (mirrors `step`'s own "always runs"
+    /// contract) — see that module's doc comment.
+    pub fn set_link_state(&mut self, state: HidLinkState) {
+        if self.link_state.get() != state {
+            self.link_state.set(state);
+            self.dirty = true;
+        }
     }
 
     /// How many screens are on the navigator's stack (>= 1). Exposed for

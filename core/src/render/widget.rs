@@ -26,7 +26,7 @@ use embedded_graphics::prelude::Size;
 use embedded_graphics::primitives::Rectangle;
 
 use crate::input::NavIntent;
-use crate::platform::OutputRequest;
+use crate::platform::{HidLinkState, OutputRequest};
 
 use super::framebuffer::FrameBuffer565;
 use super::screen::Screen;
@@ -127,6 +127,16 @@ pub struct ChromeContribution {
     /// A status-dot color to paint in the title bar, if this widget has an
     /// app-wide status worth surfacing there.
     pub status: Option<ChromeStatus>,
+    /// The keyboard-output link's connection state, if this widget has one
+    /// worth surfacing (bead `ai-bitwarden-hw-key-gty.7`) — rendered as a
+    /// Bluetooth glyph immediately left of the `status` dot (see
+    /// `super::screen::Screen::render`). A separate field rather than
+    /// folding into `status`, per Fern's review: link connectivity and
+    /// vault-sync health are independent axes of "state" that must be able
+    /// to read differently on screen at the same time (e.g. synced *and*
+    /// disconnected). `None` omits the glyph, same as
+    /// `Some(HidLinkState::Unavailable)` — see `Screen::render`'s handling.
+    pub ble: Option<HidLinkState>,
 }
 
 /// A retained-mode UI element. Implementors own their own state (selection
