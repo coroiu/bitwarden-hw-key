@@ -21,9 +21,16 @@ use super::screen::Screen;
 use super::theme::palette;
 use super::widget::Action;
 use crate::input::NavIntent;
+use crate::platform::OutputRequest;
 
 pub struct Navigator {
     stack: Vec<Screen>,
+    /// Requests emitted by widgets via `Action::Emit`, accumulated here
+    /// (see `apply_action`) rather than acted on directly — `Navigator`
+    /// only owns the screen stack, not the keyboard-output link. Drained
+    /// by [`Navigator::take_output`]; `App::handle_input` is the caller
+    /// that does so, folding this into its own pending-output buffer.
+    pending_output: Vec<OutputRequest>,
 }
 
 impl Navigator {
@@ -32,7 +39,7 @@ impl Navigator {
     #[must_use]
     pub fn new(mut root: Screen) -> Self {
         root.initialize_focus();
-        Self { stack: vec![root] }
+        Self { stack: vec![root], pending_output: Vec::new() }
     }
 
     /// The currently visible screen.
@@ -81,8 +88,22 @@ impl Navigator {
             Action::PopView | Action::Back => {
                 self.pop();
             }
+            // Not a stack op: forwarded into `pending_output` rather than
+            // consumed as navigation. See `Navigator::take_output`.
+            Action::Emit(request) => self.pending_output.push(request),
             Action::None => {}
         }
+    }
+
+    /// Drains and returns any `OutputRequest`s emitted by widgets (via
+    /// `Action::Emit`) since the last call, in emission order. Uses
+    /// `mem::take` so a call with nothing new emitted returns an empty
+    /// `Vec` rather than replaying old requests — the same one-shot-drain
+    /// shape as `App::take_output`, which is this method's only caller
+    /// (from `App::handle_input`, right after dispatching each batch of
+    /// intents).
+    pub fn take_output(&mut self) -> Vec<OutputRequest> {
+        std::mem::take(&mut self.pending_output)
     }
 
     /// Dispatches a semantic navigation intent to the current screen.

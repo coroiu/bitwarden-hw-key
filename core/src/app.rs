@@ -29,6 +29,7 @@ use crate::credential_detail_view::CredentialDetailView;
 use crate::credential_list_view::CredentialListView;
 use crate::home_menu::HomeMenu;
 use crate::input::NavIntent;
+use crate::platform::OutputRequest;
 use crate::render::{Action, FrameBuffer565, MessageView, Navigator, Screen};
 use crate::sync_source::SyncSource;
 use crate::vault_item::VaultItem;
@@ -144,6 +145,13 @@ pub struct App {
     /// [`App::render`] call. The run loop uses this to skip
     /// `DisplaySurface::flush` on frames where nothing changed.
     dirty: bool,
+    /// `OutputRequest`s emitted by widgets (via `Action::Emit`) that
+    /// haven't yet been drained by [`App::take_output`]. Accumulated in
+    /// [`App::handle_input`] from `Navigator::take_output`, the same
+    /// "accessor style like `dirty()`/`sync_status()`" pattern this
+    /// struct already uses elsewhere. See
+    /// `.planning/decisions/2026-08-18-m2-ble-hid-output-seam.md`.
+    pending_output: Vec<OutputRequest>,
 }
 
 impl App {
@@ -171,6 +179,7 @@ impl App {
             navigator,
             framebuffer: FrameBuffer565::new(width, height),
             dirty: true,
+            pending_output: Vec::new(),
         }
     }
 
@@ -201,7 +210,32 @@ impl App {
         for intent in intents {
             self.navigator.dispatch(intent);
         }
+        self.pending_output.extend(self.navigator.take_output());
         self.dirty = true;
+    }
+
+    /// Drains and returns any `OutputRequest`s accumulated since the last
+    /// call, in emission order — the run loop's seam for forwarding typed
+    /// output to `Platform::keyboard()` (see `crate::run::run`). Uses
+    /// `mem::take` so a call with nothing pending returns an empty `Vec`
+    /// rather than replaying old requests, mirroring
+    /// `Navigator::take_output` (which this method drains from, inside
+    /// [`App::handle_input`]).
+    pub fn take_output(&mut self) -> Vec<OutputRequest> {
+        std::mem::take(&mut self.pending_output)
+    }
+
+    /// Test-only seam: pushes an arbitrary `Screen` directly onto the
+    /// navigator, bypassing `App`'s fixed Home/Vault/Detail screen
+    /// hierarchy. Exists so `crate::run`'s tests (a different module, with
+    /// no access to this struct's private `navigator` field) can exercise
+    /// a widget that returns `Action::Emit` without needing bead
+    /// `ai-bitwarden-hw-key-gty.4`'s still-unbuilt field-action-menu to be
+    /// the only production trigger. `#[cfg(test)]`-gated: never compiled
+    /// into a real binary.
+    #[cfg(test)]
+    pub(crate) fn push_screen_for_test(&mut self, screen: Screen) {
+        self.navigator.push(screen);
     }
 
     /// Pulls the latest vault snapshot from `sync` and writes it into the
@@ -267,7 +301,9 @@ mod tests {
     use super::*;
     use std::convert::Infallible;
 
+    use crate::platform::{OutputRequest, OutputRequestBody};
     use crate::render::chrome::TITLE_BAR_HEIGHT;
+    use crate::render::list::{ListItem, VerticalList};
     use crate::render::theme::palette;
     use crate::render::ROW_HEIGHT;
     use embedded_graphics::pixelcolor::Rgb565;
@@ -514,5 +550,51 @@ mod tests {
         assert_eq!(app.navigator_depth(), 2, "activating the Settings row should push a placeholder screen");
         app.handle_input(vec![NavIntent::Back]);
         assert_eq!(app.navigator_depth(), 1);
+    }
+
+    /// Builds a single-widget `Screen` whose only row emits `body` via
+    /// `Action::Emit` when activated — the M2 output-seam proof's stand-in
+    /// for bead `ai-bitwarden-hw-key-gty.4`'s not-yet-built field-action
+    /// menu (the eventual real production trigger for `Action::Emit`).
+    fn emit_screen(body: OutputRequestBody) -> Screen {
+        let list = VerticalList::new(vec![ListItem::new("type")]).on_activate(move |_item| Action::Emit(OutputRequest { body: body.clone() }));
+        Screen::new("emit", vec![Box::new(list)])
+    }
+
+    #[test]
+    fn handle_input_accumulates_emitted_output_requests_into_take_output() {
+        // Proves the forward-up path end to end: a widget's Action::Emit
+        // -> Navigator::apply_action (not a stack op, see its match arm)
+        // -> Navigator::take_output -> App::handle_input folds it into its
+        // own pending buffer -> App::take_output hands it to the (future)
+        // run-loop caller. `push_screen_for_test` is the test-only seam
+        // that stands in for the real production trigger (bead gty.4,
+        // not yet built).
+        let mut app = App::new(320, 170, vec![]);
+        app.push_screen_for_test(emit_screen(OutputRequestBody::TypeText("hunter2".to_string())));
+
+        app.handle_input(vec![NavIntent::Activate]);
+
+        let output = app.take_output();
+        assert_eq!(output, vec![OutputRequest { body: OutputRequestBody::TypeText("hunter2".to_string()) }]);
+    }
+
+    #[test]
+    fn take_output_drains_so_a_second_call_returns_nothing_new() {
+        let mut app = App::new(320, 170, vec![]);
+        app.push_screen_for_test(emit_screen(OutputRequestBody::TypeText("hunter2".to_string())));
+
+        app.handle_input(vec![NavIntent::Activate]);
+        assert_eq!(app.take_output().len(), 1);
+        assert!(app.take_output().is_empty(), "a second take_output with nothing newly emitted must be empty");
+    }
+
+    #[test]
+    fn handle_input_with_no_emit_leaves_take_output_empty() {
+        // Ordinary navigation (no Action::Emit anywhere in the real
+        // Home/Vault/Detail tree yet) must not spuriously produce output.
+        let mut app = App::new(320, 170, vec![item("GitHub")]);
+        app.handle_input(vec![NavIntent::Next, NavIntent::Activate, NavIntent::Back]);
+        assert!(app.take_output().is_empty());
     }
 }

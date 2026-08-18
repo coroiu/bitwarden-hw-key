@@ -84,7 +84,7 @@
 use std::time::Duration;
 
 use crate::app::App;
-use crate::platform::{Clock, DisplayPower, DisplaySurface, InputSource, Platform};
+use crate::platform::{Clock, DisplayPower, DisplaySurface, InputSource, KeyboardOutput, Platform};
 use crate::sync_source::SyncSource;
 
 /// Rolling-average frame-timing accumulator, active only behind the
@@ -175,6 +175,23 @@ enum PowerState {
     Asleep,
 }
 
+/// The `Debug` value [`FlushErrorTracker::on_err`] logs when
+/// `Platform::keyboard().type_text()` returns `false`. `KeyboardOutput::
+/// type_text` reports failure as a plain `bool`, not a `Result<_, E>`
+/// (see its doc comment — this is a non-blocking enqueue, not a fallible
+/// I/O call with a rich error type), so there is no real error value to
+/// pass `on_err`; this marker exists only to give the shared
+/// `FlushErrorTracker` (see its doc comment on why `DisplaySurface::
+/// flush`/`set_power` failures are tracked the same way) something
+/// `Debug` to log.
+struct KeyboardEnqueueFailed;
+
+impl core::fmt::Debug for KeyboardEnqueueFailed {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "type_text returned false (link not Connected, or its outbound queue is full)")
+    }
+}
+
 #[cfg(feature = "frame-timing")]
 impl FrameTiming {
     const WINDOW: u32 = 30;
@@ -246,6 +263,7 @@ pub fn run<P: Platform, S: SyncSource>(
     let mut frame_timing = FrameTiming::new();
     let mut flush_errors = FlushErrorTracker::new("DisplaySurface::flush");
     let mut power_errors = FlushErrorTracker::new("DisplaySurface::set_power");
+    let mut keyboard_errors = FlushErrorTracker::new("KeyboardOutput::type_text");
 
     let mut power_state = PowerState::Active;
     let mut last_input = platform.clock().now();
@@ -271,7 +289,23 @@ pub fn run<P: Platform, S: SyncSource>(
                     power_state = PowerState::Active;
                     app.mark_dirty();
                 }
-                PowerState::Active => app.handle_input(intents),
+                PowerState::Active => {
+                    app.handle_input(intents);
+
+                    // Drain any `Action::Emit`s the just-dispatched intents
+                    // produced and forward each to the platform's keyboard
+                    // sink. Only reachable here (not in the `Asleep` arm
+                    // above): the wake-triggering intent is never forwarded
+                    // to `app.handle_input`, so it can never itself produce
+                    // output.
+                    for request in app.take_output() {
+                        if platform.keyboard().type_text(request) {
+                            keyboard_errors.on_ok();
+                        } else {
+                            keyboard_errors.on_err(&KeyboardEnqueueFailed);
+                        }
+                    }
+                }
             }
         } else if let Some(idle_timeout) = idle_timeout {
             if power_state == PowerState::Active && frame_start.saturating_duration_since(last_input) >= idle_timeout {
@@ -416,17 +450,47 @@ mod tests {
         }
     }
 
+    /// A `KeyboardOutput` stub that records every `type_text` request it's
+    /// handed (via a shared `Rc<RefCell<_>>` handle, so a test can inspect
+    /// it after the platform has been moved into `run`) and always reports
+    /// `HidLinkState::Connected`. `accept` controls what `type_text`
+    /// itself returns — `true` for the "happy path" tests, `false` for the
+    /// "an erroring sink must not panic the loop" test — independent of
+    /// whether the request was recorded (a rejected enqueue is still
+    /// recorded: `run` is expected to have *attempted* it either way).
+    #[derive(Clone)]
+    struct RecordingKeyboard {
+        calls: Rc<RefCell<Vec<crate::platform::OutputRequest>>>,
+        accept: bool,
+    }
+    impl RecordingKeyboard {
+        fn new(accept: bool) -> Self {
+            Self { calls: Rc::new(RefCell::new(Vec::new())), accept }
+        }
+    }
+    impl KeyboardOutput for RecordingKeyboard {
+        fn type_text(&mut self, request: crate::platform::OutputRequest) -> bool {
+            self.calls.borrow_mut().push(request);
+            self.accept
+        }
+        fn link_state(&self) -> crate::platform::HidLinkState {
+            crate::platform::HidLinkState::Connected
+        }
+    }
+
     struct StubPlatform {
         display: StubDisplay,
         input: QueuedInput,
         clock: StubClock,
         storage: StubStorage,
+        keyboard: RecordingKeyboard,
     }
     impl Platform for StubPlatform {
         type Display = StubDisplay;
         type Input = QueuedInput;
         type Clock = StubClock;
         type Storage = StubStorage;
+        type Keyboard = RecordingKeyboard;
 
         fn display(&mut self) -> &mut Self::Display {
             &mut self.display
@@ -436,6 +500,9 @@ mod tests {
         }
         fn clock(&self) -> &Self::Clock {
             &self.clock
+        }
+        fn keyboard(&mut self) -> &mut Self::Keyboard {
+            &mut self.keyboard
         }
         fn storage(&mut self) -> &mut Self::Storage {
             &mut self.storage
@@ -452,12 +519,14 @@ mod tests {
         input: QueuedInput,
         clock: StubClock,
         storage: StubStorage,
+        keyboard: RecordingKeyboard,
     }
     impl Platform for FailingStubPlatform {
         type Display = FailingStubDisplay;
         type Input = QueuedInput;
         type Clock = StubClock;
         type Storage = StubStorage;
+        type Keyboard = RecordingKeyboard;
 
         fn display(&mut self) -> &mut Self::Display {
             &mut self.display
@@ -467,6 +536,9 @@ mod tests {
         }
         fn clock(&self) -> &Self::Clock {
             &self.clock
+        }
+        fn keyboard(&mut self) -> &mut Self::Keyboard {
+            &mut self.keyboard
         }
         fn storage(&mut self) -> &mut Self::Storage {
             &mut self.storage
@@ -527,6 +599,7 @@ mod tests {
             input: QueuedInput(vec![vec![NavIntent::Next]; ITERATIONS]),
             clock: StubClock,
             storage: StubStorage,
+            keyboard: RecordingKeyboard::new(true),
         };
         let items = vec![
             VaultItem { id: Uuid::new_v4(), name: "a".into(), username: "a".into(), password: String::new(), uri: None, notes: None },
@@ -556,6 +629,7 @@ mod tests {
             input: QueuedInput(Vec::new()),
             clock: StubClock,
             storage: StubStorage,
+            keyboard: RecordingKeyboard::new(true),
         };
         let mut app = App::new(10, 10, Vec::new());
         let mut sync = EmptySyncSource;
@@ -580,6 +654,7 @@ mod tests {
             input: QueuedInput(vec![vec![], vec![NavIntent::Next], vec![]]),
             clock: StubClock,
             storage: StubStorage,
+            keyboard: RecordingKeyboard::new(true),
         };
         let items = vec![
             VaultItem { id: Uuid::new_v4(), name: "a".into(), username: "a".into(), password: String::new(), uri: None, notes: None },
@@ -660,12 +735,14 @@ mod tests {
         input: QueuedInput,
         clock: ControllableClock,
         storage: StubStorage,
+        keyboard: RecordingKeyboard,
     }
     impl Platform for RecordingPlatform {
         type Display = RecordingDisplay;
         type Input = QueuedInput;
         type Clock = ControllableClock;
         type Storage = StubStorage;
+        type Keyboard = RecordingKeyboard;
 
         fn display(&mut self) -> &mut Self::Display {
             &mut self.display
@@ -675,6 +752,9 @@ mod tests {
         }
         fn clock(&self) -> &Self::Clock {
             &self.clock
+        }
+        fn keyboard(&mut self) -> &mut Self::Keyboard {
+            &mut self.keyboard
         }
         fn storage(&mut self) -> &mut Self::Storage {
             &mut self.storage
@@ -693,28 +773,46 @@ mod tests {
         clock: ControllableClock,
         power_calls: Rc<RefCell<Vec<crate::platform::DisplayPower>>>,
         flush_count: Rc<RefCell<u32>>,
+        /// Every `OutputRequest` `run` has forwarded to `platform.keyboard()`
+        /// so far, in order — the "drain forwards to the sink" proof the
+        /// output-seam tests below need. `RecordingKeyboard::new(true)`
+        /// (accept) is the default here; use [`recording_platform_with_keyboard`]
+        /// for a test that needs a rejecting sink instead.
+        keyboard_calls: Rc<RefCell<Vec<crate::platform::OutputRequest>>>,
     }
 
     /// `inputs` is the exact per-iteration `NavIntent` script `QueuedInput`
-    /// will hand back, one `Vec` per `poll()` call.
+    /// will hand back, one `Vec` per `poll()` call. Always wires an
+    /// accepting (`accept: true`) `RecordingKeyboard` — see
+    /// [`recording_platform_with_keyboard`] for control over that.
     fn recording_platform(inputs: Vec<Vec<NavIntent>>) -> RecordingSetup {
+        recording_platform_with_keyboard(inputs, RecordingKeyboard::new(true))
+    }
+
+    /// Like [`recording_platform`], but with a caller-supplied
+    /// `RecordingKeyboard` (e.g. `RecordingKeyboard::new(false)`, an
+    /// always-rejecting sink) instead of always constructing an accepting
+    /// one.
+    fn recording_platform_with_keyboard(inputs: Vec<Vec<NavIntent>>, keyboard: RecordingKeyboard) -> RecordingSetup {
         let clock = ControllableClock::new();
         let power_calls = Rc::new(RefCell::new(Vec::new()));
         let flush_count = Rc::new(RefCell::new(0));
+        let keyboard_calls = Rc::clone(&keyboard.calls);
         let platform = RecordingPlatform {
             display: RecordingDisplay { power_calls: Rc::clone(&power_calls), flush_count: Rc::clone(&flush_count) },
             input: QueuedInput(inputs),
             clock: clock.clone(),
             storage: StubStorage,
+            keyboard,
         };
-        RecordingSetup { platform, clock, power_calls, flush_count }
+        RecordingSetup { platform, clock, power_calls, flush_count, keyboard_calls }
     }
 
     #[test]
     fn no_input_past_the_idle_timeout_blanks_the_display_exactly_once_and_stops_flushing() {
         let idle_timeout = Duration::from_secs(120);
         // Never any input at all -- every poll returns empty.
-        let RecordingSetup { mut platform, clock, power_calls, flush_count } = recording_platform(vec![Vec::new(); 3]);
+        let RecordingSetup { mut platform, clock, power_calls, flush_count, keyboard_calls: _ } = recording_platform(vec![Vec::new(); 3]);
         let mut app = App::new(320, 170, Vec::new());
         let mut sync = EmptySyncSource;
 
@@ -750,7 +848,7 @@ mod tests {
         // the clock jumps past the timeout first -> Off. Iteration 3: a
         // `Next` intent arrives while Asleep -> should wake (On) and be
         // dropped, NOT reach `app.handle_input`.
-        let RecordingSetup { mut platform, clock, power_calls, flush_count: _ } = recording_platform(vec![Vec::new(), Vec::new(), vec![NavIntent::Next]]);
+        let RecordingSetup { mut platform, clock, power_calls, flush_count: _, keyboard_calls: _ } = recording_platform(vec![Vec::new(), Vec::new(), vec![NavIntent::Next]]);
         let mut app = App::new(320, 170, items.clone());
         // `EmptySyncSource` would be wrong here: `app.step` runs every
         // iteration regardless of idle/wake state, and an always-empty
@@ -800,7 +898,7 @@ mod tests {
         // the same "call `run` more than once on the same `App`/`Platform`
         // to get an inspection point mid-scenario" technique
         // `emulator/tests/headless_http_drive.rs` already uses.
-        let RecordingSetup { mut platform, clock: _, power_calls: power_calls2, flush_count: _ } = recording_platform(vec![vec![NavIntent::Next]]);
+        let RecordingSetup { mut platform, clock: _, power_calls: power_calls2, flush_count: _, keyboard_calls: _ } = recording_platform(vec![vec![NavIntent::Next]]);
         // Reuse the same `App` (navigator/selection state carries over);
         // only the platform is fresh, matching call 1's already-awake
         // ending state. Shadows the outer `platform`/`clock` bindings from
@@ -826,7 +924,7 @@ mod tests {
         let idle_timeout = Duration::from_secs(120);
 
         // No input, ever -- only the sync source changes.
-        let RecordingSetup { mut platform, clock, power_calls, flush_count } = recording_platform(vec![Vec::new(); 4]);
+        let RecordingSetup { mut platform, clock, power_calls, flush_count, keyboard_calls: _ } = recording_platform(vec![Vec::new(); 4]);
         let mut app = App::new(320, 170, Vec::new());
         let item = VaultItem { id: Uuid::new_v4(), name: "a".into(), username: "a".into(), password: String::new(), uri: None, notes: None };
         // Iteration 1: unchanged (empty -> empty). Iteration 2: still
@@ -858,7 +956,7 @@ mod tests {
         // `DEFAULT_IDLE_TIMEOUT`-sized step (well past any timeout that
         // would matter) -- with `idle_timeout: None`, none of that may
         // ever result in a `set_power` call.
-        let RecordingSetup { mut platform, clock, power_calls, flush_count: _ } = recording_platform(vec![Vec::new(); 10]);
+        let RecordingSetup { mut platform, clock, power_calls, flush_count: _, keyboard_calls: _ } = recording_platform(vec![Vec::new(); 10]);
         let mut app = App::new(320, 170, Vec::new());
         let mut sync = EmptySyncSource;
 
@@ -870,5 +968,81 @@ mod tests {
         });
 
         assert!(power_calls.borrow().is_empty(), "idle_timeout: None must disable the screensaver entirely");
+    }
+
+    // --- Output seam (bead ai-bitwarden-hw-key-gty.1) ---
+    //
+    // Proves `run`'s drain-and-forward half of the M2 output seam: once
+    // `App::handle_input` accumulates an `Action::Emit` (see `app.rs`'s
+    // own tests for that half), `run` must drain it via `app.take_output()`
+    // and hand it to `platform.keyboard().type_text()` -- and must NOT
+    // panic or stop the loop when that sink rejects the request.
+
+    /// Builds a single-widget `Screen` whose only row emits a
+    /// `TypeText(body)` request when activated -- `App::
+    /// push_screen_for_test`'s payload for these `run`-level tests, mirroring
+    /// `app.rs`'s own `emit_screen` test helper (duplicated rather than
+    /// shared: it's a few lines, and the two live in different modules with
+    /// no existing shared test-support module to put it in).
+    fn emit_screen(body: &str) -> crate::render::Screen {
+        let body = body.to_string();
+        let list = crate::render::list::VerticalList::new(vec![crate::render::list::ListItem::new("type")])
+            .on_activate(move |_item| crate::render::Action::Emit(crate::platform::OutputRequest { body: crate::platform::OutputRequestBody::TypeText(body.clone()) }));
+        crate::render::Screen::new("emit", vec![Box::new(list)])
+    }
+
+    #[test]
+    fn active_input_that_emits_output_is_forwarded_to_platform_keyboard() {
+        let RecordingSetup { mut platform, clock: _, power_calls: _, flush_count: _, keyboard_calls } =
+            recording_platform(vec![vec![NavIntent::Activate]]);
+        let mut app = App::new(320, 170, Vec::new());
+        app.push_screen_for_test(emit_screen("hunter2"));
+        let mut sync = EmptySyncSource;
+
+        let mut iterations = 0;
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, || {
+            iterations += 1;
+            iterations <= 1
+        });
+
+        let recorded = keyboard_calls.borrow();
+        assert_eq!(recorded.len(), 1, "the Activate that triggered Action::Emit must reach platform.keyboard().type_text() exactly once");
+        assert_eq!(
+            recorded[0],
+            crate::platform::OutputRequest { body: crate::platform::OutputRequestBody::TypeText("hunter2".to_string()) }
+        );
+    }
+
+    #[test]
+    fn an_erroring_keyboard_sink_does_not_panic_and_the_loop_keeps_running() {
+        // Mirrors `a_persistently_failing_flush_does_not_panic_and_the_loop_
+        // keeps_running` above, for the keyboard capability instead of the
+        // display one: `RecordingKeyboard::new(false)` rejects every
+        // `type_text` call (returns `false`), which `run` must absorb via
+        // `FlushErrorTracker` (see `KeyboardEnqueueFailed`) exactly like a
+        // `DisplaySurface::flush` failure -- never propagating into a panic
+        // or stopping the loop.
+        const ITERATIONS: usize = 5;
+        let RecordingSetup { mut platform, clock: _, power_calls: _, flush_count: _, keyboard_calls } =
+            recording_platform_with_keyboard(vec![vec![NavIntent::Activate]; ITERATIONS], RecordingKeyboard::new(false));
+        let mut app = App::new(320, 170, Vec::new());
+        app.push_screen_for_test(emit_screen("hunter2"));
+        let mut sync = EmptySyncSource;
+
+        let mut iterations = 0;
+        // The absence of a panic across every one of these iterations IS
+        // part of the assertion, mirroring the display-flush-failure test's
+        // own framing.
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, || {
+            iterations += 1;
+            iterations <= ITERATIONS
+        });
+
+        assert_eq!(iterations, ITERATIONS + 1, "should_continue is checked once more after the last real iteration");
+        assert_eq!(
+            keyboard_calls.borrow().len(),
+            ITERATIONS,
+            "every Activate must still attempt an enqueue even though every one was rejected"
+        );
     }
 }

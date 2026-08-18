@@ -26,6 +26,7 @@ use embedded_graphics::prelude::Size;
 use embedded_graphics::primitives::Rectangle;
 
 use crate::input::NavIntent;
+use crate::platform::OutputRequest;
 
 use super::framebuffer::FrameBuffer565;
 use super::screen::Screen;
@@ -65,6 +66,14 @@ pub enum Action {
     /// the frozen `Action` shape so the two intents don't have to be
     /// conflated if a future widget needs to distinguish them.
     Back,
+    /// Emits an [`OutputRequest`] (e.g. "type this password") for the run
+    /// loop to forward to `Platform::keyboard()` (bead
+    /// `ai-bitwarden-hw-key-gty.1`, per
+    /// `.planning/decisions/2026-08-18-m2-ble-hid-output-seam.md`).
+    /// **Not** a navigation-stack operation — `Navigator::apply_action`
+    /// forwards it into its own pending-output buffer instead of pushing/
+    /// popping anything; see `Navigator::take_output`.
+    Emit(OutputRequest),
     /// No navigation-stack action.
     #[default]
     None,

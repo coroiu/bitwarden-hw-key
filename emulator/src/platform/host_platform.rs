@@ -16,6 +16,7 @@
 use bhk_core::platform::{DisplaySurface, InputSource, Platform};
 
 use super::clock::HostClock;
+use super::keyboard::NoopKeyboard;
 use super::storage::FileStorage;
 
 pub struct HostPlatform<D: DisplaySurface, I: InputSource> {
@@ -23,12 +24,19 @@ pub struct HostPlatform<D: DisplaySurface, I: InputSource> {
     input: I,
     clock: HostClock,
     storage: FileStorage,
+    /// The `KeyboardOutput` capability. Concrete (not a third generic
+    /// parameter like `D`/`I`), mirroring `clock`/`storage` above: today
+    /// there is exactly one host `KeyboardOutput` impl
+    /// ([`NoopKeyboard`] — a real capturing/redacting sink is bead
+    /// `ai-bitwarden-hw-key-gty.5`), shared by both the headless and
+    /// windowed run modes, the same way `HostClock`/`FileStorage` are.
+    keyboard: NoopKeyboard,
 }
 
 impl<D: DisplaySurface, I: InputSource> HostPlatform<D, I> {
     #[must_use]
     pub fn new(display: D, input: I, storage: FileStorage) -> Self {
-        Self { display, input, clock: HostClock::new(), storage }
+        Self { display, input, clock: HostClock::new(), storage, keyboard: NoopKeyboard::new() }
     }
 }
 
@@ -37,6 +45,7 @@ impl<D: DisplaySurface, I: InputSource> Platform for HostPlatform<D, I> {
     type Input = I;
     type Clock = HostClock;
     type Storage = FileStorage;
+    type Keyboard = NoopKeyboard;
 
     fn display(&mut self) -> &mut Self::Display {
         &mut self.display
@@ -53,13 +62,17 @@ impl<D: DisplaySurface, I: InputSource> Platform for HostPlatform<D, I> {
     fn storage(&mut self) -> &mut Self::Storage {
         &mut self.storage
     }
+
+    fn keyboard(&mut self) -> &mut Self::Keyboard {
+        &mut self.keyboard
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::platform::{HeadlessSurface, NoopInput};
-    use bhk_core::platform::{Clock, Storage};
+    use bhk_core::platform::{Clock, HidLinkState, KeyboardOutput, OutputRequest, OutputRequestBody, Storage};
     use bhk_core::render::{FrameBuffer565, Navigator, Screen};
 
     #[test]
@@ -77,6 +90,8 @@ mod tests {
         assert!(platform.input().poll().is_empty());
         let _now = platform.clock().now();
         assert_eq!(platform.storage().get("missing"), None);
+        assert_eq!(platform.keyboard().link_state(), HidLinkState::Connected);
+        assert!(platform.keyboard().type_text(OutputRequest { body: OutputRequestBody::TypeText("hunter2".to_string()) }));
 
         let navigator = Navigator::new(Screen::new("Test", vec![]));
         let mut framebuffer = FrameBuffer565::new(10, 10);
