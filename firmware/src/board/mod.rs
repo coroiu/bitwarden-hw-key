@@ -1,8 +1,13 @@
 //! Lilygo T-Embed (ESP32-S3) board adapter: concrete implementations of
-//! `bhk_core::platform`'s four traits (`DisplaySurface`, `InputSource`,
-//! `Clock`, `Storage`) for the real hardware target, assembled by
-//! [`platform::BoardPlatform`] and driven by the unified
+//! `bhk_core::platform`'s five traits (`DisplaySurface`, `InputSource`,
+//! `Clock`, `Storage`, `KeyboardOutput`) for the real hardware target,
+//! assembled by [`platform::BoardPlatform`] and driven by the unified
 //! `bhk_core::run` loop from `main.rs` (W7).
+//!
+//! [`keyboard::UnavailableKeyboard`] is a placeholder for the
+//! `KeyboardOutput` capability (bead `ai-bitwarden-hw-key-gty.1`, M2 "Type
+//! it"'s output seam) — the real BLE HID actuator is bead
+//! `ai-bitwarden-hw-key-gty.9`.
 //!
 //! # What is and isn't verified
 //!
@@ -17,6 +22,7 @@
 pub mod board_config;
 pub mod clock;
 pub mod framed_log;
+pub mod keyboard;
 pub mod nvs_storage;
 pub mod platform;
 // WS5 (bead ai-bitwarden-hw-key-2ox.5), gated entirely behind the
