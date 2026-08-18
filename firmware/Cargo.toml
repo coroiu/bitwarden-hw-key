@@ -64,6 +64,16 @@ bhk-core = { path = "../core" }
 # ciborium, crc, push-protocol) -- all already proven to build for this
 # xtensa target via bhk-core's own dependency graph or push-protocol.
 device-link = { path = "../device-link" }
+# WS3b (bead ai-bitwarden-hw-key-2ox.2 -> 2ox.3): the RX-thread + main.rs
+# wiring that turns WS2's raw `UsbSerialJtagLink` byte driver + WS3a's
+# pure `SerialSyncReceiver`/`SerialSyncSource` (host-tested in isolation,
+# ai-bitwarden-hw-key-2ox.7) into a real on-device sync path. This is the
+# FIRST time this exact dependency chain (device-link + ciborium + crc,
+# via serial-sync -> serial-sync-core -> device-link) is exercised for the
+# xtensa-esp32s3-espidf target -- device-link/serial-sync-core/serial-sync
+# were previously only host-tested (Ada flagged this as unverified until
+# this build, see bead ai-bitwarden-hw-key-2ox.3's RE-SCOPE comment).
+serial-sync = { path = "../serial-sync" }
 log = { version = "0.4", default-features = false }
 embedded-graphics = "0.8.1"
 esp-idf-svc = { version = "0.51", default-features = false }

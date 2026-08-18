@@ -36,11 +36,7 @@ pub use nvs_storage::NvsStorage;
 pub use platform::BoardPlatform;
 pub use rotary_input::RotaryEncoderInput;
 pub use st7789_surface::St7789Surface;
-// Only used today by `main.rs`'s `#[cfg(feature = "usb-link-echo")]`
-// harness (WS2 Phase B) -- the default (non-harness) `main` doesn't
-// construct a `UsbSerialJtagLink` yet, that's WS3b's job (bead
-// ai-bitwarden-hw-key-2ox.3). `#[allow(unused_imports)]` rather than
-// leaving the default build with a warning for functionality that is
-// real and feature-gated, not actually dead.
-#[allow(unused_imports)]
+// Used by both `main.rs`'s `#[cfg(feature = "usb-link-echo")]` harness
+// (WS2 Phase B) and, since WS3b (bead ai-bitwarden-hw-key-2ox.3), the
+// default (non-harness) `main`'s real serial-sync RX thread wiring.
 pub use usb_serial_link::UsbSerialJtagLink;

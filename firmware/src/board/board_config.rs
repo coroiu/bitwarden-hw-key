@@ -184,17 +184,19 @@ pub struct BoardPeripherals {
     /// that calls it; any consumer needing these fields (`WS3b`'s main.rs
     /// wiring) must get them from this same struct.
     ///
-    /// `#[allow(dead_code)]`: genuinely unread today -- the default
-    /// (non-harness) `main()` doesn't construct a `UsbSerialJtagLink` yet
-    /// (`WS3b`, bead ai-bitwarden-hw-key-2ox.3), and the `usb-link-echo`
-    /// Phase B harness deliberately bypasses `BoardPeripherals` entirely
-    /// (see `main.rs`'s harness doc comment) in favor of its own
-    /// `Peripherals::take()`. Not dead code to delete -- `WS3b` needs it.
-    #[allow(dead_code)]
+    /// Consumed by the true-default (non-`usb-link-echo`, non-`demo-seed`)
+    /// `main()`'s WS3b wiring (bead ai-bitwarden-hw-key-2ox.3) to construct
+    /// the real `UsbSerialJtagLink` the serial-sync RX thread reads from.
+    /// The `usb-link-echo` Phase B harness deliberately bypasses
+    /// `BoardPeripherals` entirely (see `main.rs`'s harness doc comment) in
+    /// favor of its own `Peripherals::take()`, and the `demo-seed`
+    /// hardware-test aid has no sync transport of its own (unchanged by
+    /// WS3b), so only the true-default build ever reads these fields.
+    #[cfg_attr(feature = "demo-seed", allow(dead_code))]
     pub usb_serial: USB_SERIAL,
-    #[allow(dead_code)]
+    #[cfg_attr(feature = "demo-seed", allow(dead_code))]
     pub usb_d_minus: Gpio19,
-    #[allow(dead_code)]
+    #[cfg_attr(feature = "demo-seed", allow(dead_code))]
     pub usb_d_plus: Gpio20,
 }
 

@@ -9,15 +9,17 @@
 //! in this bead) — see `board`'s module doc for what is and isn't verified
 //! about the new wiring.
 //!
-//! # No sync transport on real hardware yet
+//! # Vault sync: USB-Serial-JTAG (WS3b, bead ai-bitwarden-hw-key-2ox.3)
 //!
-//! There is no BLE/USB companion-push transport implemented for the
-//! T-Embed yet (see
-//! `.planning/decisions/2026-08-11-sync-direction-companion-push.md`) —
-//! `emulator`'s `PushSyncSource` wraps an HTTP server that only exists on
-//! the host. [`NoSyncSource`] below is an honest placeholder: an always-
-//! empty vault, not a fake one, so the render pipeline stays real (the
-//! M0 "empty-but-real" shell) while there is nothing yet to sync from.
+//! The default (non-`usb-link-echo`) build below wires a real sync
+//! transport: `serial_sync::SerialSyncReceiver` (a pure, byte-fed state
+//! machine, host-unit-tested in WS3a) is fed bytes off
+//! `board::UsbSerialJtagLink` by a dedicated RX thread, and
+//! `serial_sync::SerialSyncSource` (built from the receiver's shared vault
+//! handle) is what `bhk_core::run` polls each frame -- see this module's
+//! `main` for the wiring. Until a sync actually lands, the vault is
+//! honestly empty (the render pipeline stays real, the M0
+//! "empty-but-real" shell), not fake placeholder data.
 //!
 //! # Build-only
 //!
@@ -28,22 +30,33 @@
 
 mod board;
 
-// `Infallible`/`SyncSource`/`VaultItem`: used by `NoSyncSource` and/or
-// `DemoSeedSyncSource` below, both gated the same way -- needed whenever
-// `usb-link-echo` is off (the default `main`'s `NoSyncSource` path), OR
-// whenever `demo-seed` is on regardless of `usb-link-echo` (though
-// combining the two is not a meaningful configuration in practice, since
-// `usb-link-echo` replaces `main` wholesale and never looks at any
-// `SyncSource`).
+// `SyncSource`: needed whenever `usb-link-echo` is off (the default
+// `main`'s call to `SerialSyncSource::sync()` -- the trait must be in
+// scope to call its method), OR whenever `demo-seed` is on regardless of
+// `usb-link-echo` (`DemoSeedSyncSource`'s `impl SyncSource`; though
+// combining `demo-seed` with `usb-link-echo` is not a meaningful
+// configuration in practice, since `usb-link-echo` replaces `main`
+// wholesale and never looks at any `SyncSource`).
 #[cfg(any(not(feature = "usb-link-echo"), feature = "demo-seed"))]
+use bhk_core::SyncSource;
+// Only spelled directly by the `demo-seed` hardware-test aid below
+// (`demo_vault_items`'s return type, `DemoSeedSyncSource`'s field) --
+// WS3b's real `SerialSyncSource` path (bead ai-bitwarden-hw-key-2ox.3)
+// never names `VaultItem` itself, it just lets `App::new`'s parameter
+// type infer it.
+#[cfg(feature = "demo-seed")]
+use bhk_core::VaultItem;
+// Only `DemoSeedSyncSource`'s `type Error = Infallible` names this
+// directly now that `NoSyncSource` (WS3b's `SerialSyncSource` replaces
+// it, see that section below) is gone.
+#[cfg(feature = "demo-seed")]
 use std::convert::Infallible;
 
-#[cfg(any(not(feature = "usb-link-echo"), feature = "demo-seed"))]
-use bhk_core::{SyncSource, VaultItem};
-// This whole block is only used by the default (non-harness) `main` below
-// -- gated the same way so a `usb-link-echo` build (which replaces `main`
-// entirely with its own, unrelated imports/consts, see that `fn main`'s
-// doc comment) doesn't warn about every one of these being unused.
+// This block is used by both flavors of the default (non-harness) `main`
+// below (`demo-seed` on or off) -- gated the same way so a `usb-link-echo`
+// build (which replaces `main` entirely with its own, unrelated
+// imports/consts, see that `fn main`'s doc comment) doesn't warn about
+// every one of these being unused.
 #[cfg(not(feature = "usb-link-echo"))]
 use std::time::Duration;
 #[cfg(not(feature = "usb-link-echo"))]
@@ -55,34 +68,28 @@ use esp_idf_svc::sys::EspError;
 #[cfg(not(feature = "usb-link-echo"))]
 use crate::board::{BoardPeripherals, BoardPlatform, NvsStorage, RotaryEncoderInput, St7789Surface, DISPLAY_HEIGHT, DISPLAY_WIDTH};
 
+// WS3b (bead ai-bitwarden-hw-key-2ox.3): only the TRUE default build
+// (neither `usb-link-echo` nor `demo-seed`) constructs a real
+// `UsbSerialJtagLink`/`SerialSyncReceiver`/`SerialSyncSource` -- the
+// `demo-seed` hardware-test aid stays exactly as it was pre-WS3b (plain
+// `EspLogger`, `DemoSeedSyncSource`, no serial transport at all), so these
+// are gated out of that build too rather than just `usb-link-echo`.
+#[cfg(not(any(feature = "usb-link-echo", feature = "demo-seed")))]
+use std::sync::{Arc, Mutex};
+#[cfg(not(any(feature = "usb-link-echo", feature = "demo-seed")))]
+use std::time::Instant;
+#[cfg(not(any(feature = "usb-link-echo", feature = "demo-seed")))]
+use device_link::DeviceDescriptor;
+#[cfg(not(any(feature = "usb-link-echo", feature = "demo-seed")))]
+use serial_sync::{encode_reply, SerialSyncReceiver, SerialSyncSource};
+#[cfg(not(any(feature = "usb-link-echo", feature = "demo-seed")))]
+use crate::board::{framed_log, UsbSerialJtagLink};
+
 /// ~30fps, matching the emulator's `FRAME_BUDGET` — no product reason yet
 /// for the two to differ (no animation, nothing latency-sensitive in this
 /// bead's credential-list shell).
 #[cfg(not(feature = "usb-link-echo"))]
 const FRAME_BUDGET: Duration = Duration::from_millis(33);
-
-/// Placeholder `SyncSource` until a real companion-push transport
-/// (BLE/USB) exists for the board. Always reports an empty vault rather
-/// than fabricating data.
-///
-/// `#[cfg(not(feature = "demo-seed"))]`: the `demo-seed` build uses
-/// `DemoSeedSyncSource` instead (see its doc comment for why `NoSyncSource`
-/// specifically -- always-empty -- can't just have its initial items
-/// overridden), so this type would otherwise be unused dead code under
-/// that feature. Also `#[cfg(not(feature = "usb-link-echo"))]`: that
-/// harness replaces `main` entirely (see its doc comment) and never
-/// constructs a `SyncSource` of any kind.
-#[cfg(not(any(feature = "demo-seed", feature = "usb-link-echo")))]
-struct NoSyncSource;
-
-#[cfg(not(any(feature = "demo-seed", feature = "usb-link-echo")))]
-impl SyncSource for NoSyncSource {
-    type Error = Infallible;
-
-    fn sync(&mut self) -> Result<Vec<VaultItem>, Self::Error> {
-        Ok(Vec::new())
-    }
-}
 
 /// **TEMPORARY hardware-test aid** (bead ai-bitwarden-hw-key-ekd), gated
 /// behind the off-by-default `demo-seed` cargo feature. Seeds a handful
@@ -92,10 +99,11 @@ impl SyncSource for NoSyncSource {
 /// on real hardware while there is still no sync transport to populate
 /// the vault for real.
 ///
-/// This does **not** relax the "`NoSyncSource` is honest" principle in
-/// this module's doc comment above: `main`'s default build (this
-/// feature OFF) still starts from an empty vault. This function only
-/// exists, and is only called, when `demo-seed` is explicitly enabled.
+/// This does **not** relax the "honestly empty until a real sync lands"
+/// principle in this module's doc comment above: `main`'s default build
+/// (this feature OFF) still starts from an empty vault. This function
+/// only exists, and is only called, when `demo-seed` is explicitly
+/// enabled.
 #[cfg(feature = "demo-seed")]
 fn demo_vault_items() -> Vec<VaultItem> {
     fn item(name: &str, username: &str) -> VaultItem {
@@ -126,11 +134,12 @@ fn demo_vault_items() -> Vec<VaultItem> {
 /// `app.step(sync)` — which lands in `VaultStore::apply_sync_ok`,
 /// replacing the store's items whenever they differ from the sync
 /// result — on *every* frame, starting with frame 1, before the first
-/// render. `NoSyncSource::sync()` always returns `Ok(Vec::new())`, which
-/// differs from the 5 seeded items, so the very first loop iteration
-/// wiped them back to empty before anything ever rendered. Confirmed on
-/// real hardware: the boot-time seed warning fired but the list still
-/// showed empty.
+/// render. The always-empty placeholder `SyncSource` this build used
+/// before WS3b (now replaced by the real `SerialSyncSource` below)
+/// always returned `Ok(Vec::new())`, which differs from the 5 seeded
+/// items, so the very first loop iteration wiped them back to empty
+/// before anything ever rendered. Confirmed on real hardware: the
+/// boot-time seed warning fired but the list still showed empty.
 ///
 /// The fix is to seed through the same path the emulator's
 /// `PushSyncSource` uses (see `emulator/src/desktop/push_sync_source.rs`):
@@ -154,18 +163,114 @@ impl SyncSource for DemoSeedSyncSource {
     }
 }
 
+/// The device-side half of WS3b's serial-sync RX loop (bead
+/// `ai-bitwarden-hw-key-2ox.3`): feeds bytes read off the shared
+/// `UsbSerialJtagLink` into `receiver.feed`, and writes back whatever
+/// `SyncReply`s that produces.
+///
+/// Runs on a dedicated thread (spawned by `main` below with a generous
+/// stack -- CBOR decode/chunk-reassembly is stack-heavier than it looks in
+/// an unoptimized debug build; recall the detail-view stack overflow, bead
+/// `ai-bitwarden-hw-key-1k8`) rather than inline in the render loop:
+/// `receiver.feed` can block on nothing itself, but this keeps a slow or
+/// misbehaving host completely decoupled from frame timing regardless.
+///
+/// `link` is locked ONLY around the `read_nonblocking`/`write` calls
+/// themselves, never across `receiver.feed` -- the same lock-ordering rule
+/// the `usb-link-echo` harness's loop documents (this link is also shared
+/// with `board::framed_log`'s logger, and `feed` never logs internally
+/// today, but keeping the lock scope minimal here is the correct
+/// discipline regardless of what happens to log inside `feed` later).
+#[cfg(not(any(feature = "usb-link-echo", feature = "demo-seed")))]
+fn serial_sync_rx_loop(mut receiver: SerialSyncReceiver, link: framed_log::SharedUsbLink) -> ! {
+    let mut buf = [0u8; 512];
+    loop {
+        let read_result = {
+            let mut guard = link.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.read_nonblocking(&mut buf)
+        };
+        let bytes: &[u8] = match &read_result {
+            Ok(n) => &buf[..*n],
+            Err(e) => {
+                log::error!("serial-sync RX: read_nonblocking failed: {e:?}");
+                &[]
+            }
+        };
+
+        for reply in receiver.feed(bytes, Instant::now()) {
+            let frame = encode_reply(&reply);
+            let write_result = {
+                let mut guard = link.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.write(&frame)
+            };
+            if let Err(e) = write_result {
+                log::error!("serial-sync RX: reply write failed: {e:?}");
+            }
+        }
+
+        // Not a render loop, but still yield instead of busy-spinning
+        // `read_nonblocking` -- mirrors the `usb-link-echo` harness's own
+        // loop for the same reason (don't starve the FreeRTOS idle
+        // task/watchdog for no benefit).
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[cfg(not(feature = "usb-link-echo"))]
 fn main() -> Result<(), EspError> {
     // It is necessary to call this function once. Otherwise some patches to the runtime
     // implemented by esp-idf-sys might not link properly. See https://github.com/esp-rs/esp-idf-template/issues/71
     esp_idf_svc::sys::link_patches();
 
-    // Bind the log crate to the ESP Logging facilities
+    let peripherals = BoardPeripherals::take()?;
+
+    // Install the framed-log sink (WS3b, bead ai-bitwarden-hw-key-2ox.3)
+    // BEFORE the first `log::info!` call below: `log::set_logger` may only
+    // succeed once per process, so whichever logger wins that race is what
+    // every later `log::` call in this binary goes through -- there is no
+    // switching loggers mid-boot. Using `EspLogger` (raw console text) for
+    // the default build would corrupt the framed byte stream real sync
+    // traffic needs (see `board::framed_log`'s doc comment for the Phase B
+    // hardware evidence that motivated this), so `link_patches()` and
+    // `BoardPeripherals::take()` above are deliberately the only things
+    // that run before this point -- neither one logs.
+    //
+    // Only the TRUE default build (`demo-seed` off too) installs the
+    // framed sink / touches the USB-Serial-JTAG peripheral at all --
+    // `demo-seed` is a credential-list-scrolling hardware-test aid with no
+    // sync transport of its own (unchanged by WS3b), so it keeps the plain
+    // `EspLogger` it always used.
+    #[cfg(not(feature = "demo-seed"))]
+    let shared_usb_link: Option<framed_log::SharedUsbLink> =
+        match UsbSerialJtagLink::new(peripherals.usb_serial, peripherals.usb_d_minus, peripherals.usb_d_plus) {
+            Ok(link) => {
+                let shared: framed_log::SharedUsbLink = Arc::new(Mutex::new(link));
+                framed_log::install(Arc::clone(&shared), log::LevelFilter::Info).expect(
+                    "framed_log::install must only be called once per process, and nothing else installs a logger first in this binary",
+                );
+                Some(shared)
+            }
+            Err(e) => {
+                // Can't frame logs over a link that failed to install --
+                // fall back to plain-text `EspLogger` so this failure is at
+                // least visible on the monitor, mirroring the
+                // `usb-link-echo` harness's own fallback (see that `fn
+                // main`'s doc comment). Vault sync is simply unavailable
+                // for the rest of this boot (no RX thread is spawned
+                // below, and `SerialSyncSource` never sees anything land in
+                // its shared vault); the app still starts with an honestly
+                // empty vault, matching this module's doc comment.
+                esp_idf_svc::log::EspLogger::initialize_default();
+                log::error!(
+                    "UsbSerialJtagLink::new FAILED: {e:?} -- vault sync unavailable this boot, see bead ai-bitwarden-hw-key-2ox.3"
+                );
+                None
+            }
+        };
+    #[cfg(feature = "demo-seed")]
     esp_idf_svc::log::EspLogger::initialize_default();
 
     log::info!("Bitwarden HW Key - T-Embed firmware starting");
-
-    let peripherals = BoardPeripherals::take()?;
 
     let display = St7789Surface::new(
         peripherals.lcd_spi,
@@ -197,8 +302,50 @@ fn main() -> Result<(), EspError> {
         log::info!("demo-seed: sync produced {} placeholder item(s)", initial_items.len());
         (sync, initial_items)
     };
+    // WS3b (bead ai-bitwarden-hw-key-2ox.3): the real vault-sync transport,
+    // replacing the always-empty `NoSyncSource` placeholder this branch
+    // used to construct. `SerialSyncReceiver` (WS3a, host-unit-tested) is
+    // a pure byte-fed state machine that never touches the wire itself --
+    // `serial_sync_rx_loop` above, run on its own dedicated thread, is what
+    // feeds it real bytes off `UsbSerialJtagLink` and writes its replies
+    // back. `SerialSyncSource`, built from the same shared vault handle
+    // (`receiver.vault_ref()`), is what `bhk_core::run` below actually
+    // polls each frame -- exactly the `SyncServer`/`PushSyncSource` split
+    // `emulator` already uses, just with the receiver playing the
+    // `SyncServer` role.
     #[cfg(not(feature = "demo-seed"))]
-    let (mut sync, initial_items): (NoSyncSource, Vec<VaultItem>) = (NoSyncSource, Vec::new());
+    let (mut sync, initial_items) = {
+        let descriptor = DeviceDescriptor {
+            name: "Lilygo T-Embed CC1101".to_string(),
+            fw_version: env!("CARGO_PKG_VERSION").to_string(),
+            panel_w: DISPLAY_WIDTH,
+            panel_h: DISPLAY_HEIGHT,
+        };
+        let receiver = SerialSyncReceiver::new(descriptor);
+        let mut sync = SerialSyncSource::new(receiver.vault_ref());
+        let initial_items = sync.sync().expect("SerialSyncSource::sync is Infallible");
+
+        if let Some(link) = shared_usb_link.clone() {
+            // Generous stack (recall bead ai-bitwarden-hw-key-1k8's main-task
+            // stack overflow): this board has hundreds of KB of SRAM free,
+            // so a dedicated 48 KiB stack for this thread is cheap
+            // insurance, not a tightly tuned minimum. This is a SEPARATE
+            // FreeRTOS task stack from `CONFIG_ESP_MAIN_TASK_STACK_SIZE`
+            // (the render/app-loop task `1k8` raised to 32768) -- the two
+            // don't share a budget.
+            std::thread::Builder::new()
+                .name("serial-sync-rx".into())
+                .stack_size(48 * 1024)
+                .spawn(move || serial_sync_rx_loop(receiver, link))
+                .expect("failed to spawn the serial-sync RX thread");
+        } else {
+            log::warn!(
+                "no USB-Serial-JTAG link available -- serial vault sync will never receive anything this boot"
+            );
+        }
+
+        (sync, initial_items)
+    };
 
     let mut platform = BoardPlatform::new(display, input, storage);
     let mut app = App::new(u32::from(DISPLAY_WIDTH), u32::from(DISPLAY_HEIGHT), initial_items);
