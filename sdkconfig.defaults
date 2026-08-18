@@ -80,3 +80,68 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=32768
 # that point goes out as a framed `MessageType::Log` message instead, via
 # `board::framed_log` (WS2 Phase C) -- see that module's doc comment.
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+# --- M2 "Type it" BLE HID build-config prerequisites (bead
+# ai-bitwarden-hw-key-gty.8) ---
+#
+# STAGING NOTE: this bead only makes the BUILD config BLE-ready. NimBLE is
+# NOT initialized anywhere in Rust yet -- `board::keyboard_output`'s
+# `UnavailableKeyboard` stub (gty.1) remains the only `KeyboardOutput`
+# impl. The real `BLEHIDDevice` actuator lands in gty.9. Enabling these
+# Kconfig options with no Rust code calling into NimBLE was measured safe
+# in the gty.3 spike (+17.8KB flash for the Kconfig component alone, no
+# link/init errors, no runtime behavior change since nothing calls it).
+
+# Custom partition table: REQUIRED, not optional -- the gty.3 spike
+# measured product+NimBLE at 1,284,416 bytes against the stock single-app
+# table's 1,048,576-byte app partition (does not fit). See partitions.csv
+# at the workspace root for the replacement table's layout and sizing
+# rationale.
+#
+# IMPORTANT: unlike sdkconfig.defaults' own path (resolved by esp-idf-sys
+# relative to the Cargo workspace root), this bare filename is resolved by
+# ESP-IDF's OWN cmake (components/partition_table/project_include.cmake,
+# via the cmake PROJECT_DIR build property) relative to the ephemeral
+# per-build `target/.../esp-idf-sys-<hash>/out/` directory that esp-idf-sys
+# generates as its synthetic cmake project -- NOT the workspace root.
+# Confirmed by an actual build failure (ninja looking for
+# `.../out/partitions.csv`) before this was understood. Getting the real
+# workspace-root partitions.csv copied into that directory is handled
+# separately, via the `ESP_IDF_GLOB_PARTITIONS_BASE`/`_CSV` env vars in
+# `.cargo/config.toml` (see that file's comment for the full mechanism).
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# T-Embed CC1101 has 16MB of flash (confirmed, not the 2MB the ESP-IDF
+# template default implies -- gty.3 flagged CONFIG_ESPTOOLPY_FLASHSIZE=2MB
+# as an unverified template leftover; this bead's dispatch confirms 16MB
+# as fact). This MUST be set consistently with partitions.csv's total
+# size: ESP-IDF's gen_esp32part.py (`verify_size_fits`) checks the
+# partition table against this configured flash size at BUILD time (not
+# just at flash time), so leaving this at the stock 2MB would fail the
+# build outright once the ~3.07MB custom table above is in place.
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+
+# NimBLE sdkconfig working set, verified in the gty.3 spike's generated
+# sdkconfig.h after a genuine `cargo clean -p esp-idf-sys` reconfigure
+# (see that bead's comments for the exact confirmation). Two keys the
+# spike's initial guess included but which do NOT exist as Kconfig
+# options for esp32s3 in ESP-IDF v5.3.3 (esp32s3's radio is BLE-only
+# hardware already; classic-ESP32 BTDM dual-mode toggles don't apply) are
+# deliberately OMITTED here: CONFIG_BT_BLE_ENABLED and the
+# CONFIG_BTDM_CTRL_MODE_* family.
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_BLUEDROID_ENABLED=n
+CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+# Persists BLE bond/LTK records to the default NVS partition (the same
+# partition `board::nvs_storage::NvsStorage` uses for the synced-credential
+# cache -- see partitions.csv's nvs sizing note). Bond-persistence-across-
+# reboot from Rust is a real device+pairing question, deliberately
+# DEFERRED to a hardware session (gty.9/gty.10) -- this key only confirms
+# the Kconfig intent, it does not itself prove reboot persistence works.
+CONFIG_BT_NIMBLE_NVS_PERSIST=y
+# Bumped from NimBLE's own stock default (4096) to the value the gty.3
+# spike verified building+linking without a host-task stack overflow.
+CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=7000

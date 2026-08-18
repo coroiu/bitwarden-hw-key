@@ -1,0 +1,61 @@
+# Custom partition table (bead ai-bitwarden-hw-key-gty.8, M2 "Type it" BLE
+# HID work). Replaces ESP-IDF's built-in default single-app table
+# (CONFIG_PARTITION_TABLE_SINGLE_APP / partitions_singleapp.csv, a 1MB
+# factory app + 24KB nvs + 4KB phy_init sized for a bare 2MB flash chip)
+# because that table is too small once NimBLE is linked in.
+#
+# CONFIRMED by the gty.3 spike (host-side, no board; see that bead's
+# comments): product + esp32-nimble (BLEHIDDevice + advertising, the
+# minimal spike probe) measured 1,284,416 bytes against the default
+# 1,048,576-byte app partition -- ~230KB OVER, espflash refused to
+# produce an image. gty.9 (the real BLEHIDDevice actuator: typing-worker
+# task, hid-keymap integration, passkey-display UI) will be larger still,
+# so this table is sized with real headroom above the spike measurement,
+# not the bare minimum.
+#
+# This file lives at the Cargo WORKSPACE ROOT for convenience/discoverability
+# (alongside sdkconfig.defaults), but that location is NOT what makes
+# ESP-IDF's cmake find it -- CONFIG_PARTITION_TABLE_CUSTOM_FILENAME is
+# resolved by ESP-IDF's own cmake (project_include.cmake) relative to its
+# cmake PROJECT_DIR *build property*, which is the ephemeral per-build
+# `target/.../esp-idf-sys-<hash>/out/` directory esp-idf-sys generates as
+# its synthetic cmake project -- NOT the Cargo workspace root (confirmed by
+# an actual build failure looking for `.../out/partitions.csv` before this
+# was understood; the env var PROJECT_DIR esp-idf-sys's build script
+# exports, which IS the workspace root, is an unrelated variable used only
+# for that build script's own components-lock bookkeeping). What actually
+# gets this file copied into that ephemeral directory is the
+# `ESP_IDF_GLOB_PARTITIONS_BASE`/`ESP_IDF_GLOB_PARTITIONS_CSV` env var pair
+# in `.cargo/config.toml` (esp-idf-sys's documented glob-copy mechanism,
+# see that file's comment) -- moving this CSV without updating those globs
+# would silently break the build the same way.
+#
+# Flash size: the T-Embed CC1101 has 16MB of flash (see
+# CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y in sdkconfig.defaults, bumped from the
+# stock 2MB template default the gty.3 spike flagged as unverified and
+# this bead's dispatch confirms as fact) -- ample room for this table
+# (~3.07MB total) plus bootloader/partition-table overhead, with over
+# 12MB left unused for future growth (OTA slots, larger NVS, etc.).
+#
+# Name,   Type, SubType, Offset,  Size, Flags
+# nvs: bumped from the stock 0x6000 (24KB) to 0x10000 (64KB). This
+# partition backs BOTH `board::nvs_storage::NvsStorage` (the existing
+# synced-credential cache, via `EspNvs`'s `RawStorage` impl) and, once
+# gty.9/gty.10 land, NimBLE's own bond/LTK records
+# (CONFIG_BT_NIMBLE_NVS_PERSIST=y persists these to the SAME default NVS
+# partition via the NimBLE host's own nvs component). Sized generously so
+# neither starves the other as the credential set or bond count grows --
+# still under 0.4% of the 16MB flash.
+nvs,      data, nvs,     ,        0x10000,
+# phy_init: unchanged from the stock default (RF calibration data; ESP-IDF
+# expects exactly this type/subtype/size regardless of app size).
+phy_init, data, phy,     ,        0x1000,
+# factory: bumped from the stock 1M (1,048,576B) to 3M (3,145,728B) --
+# ~2.45x the gty.3 spike's measured 1,284,416B product+NimBLE size, ample
+# headroom for gty.9's larger real actuator while still leaving the vast
+# majority of the 16MB chip untouched. No OTA partitions are defined
+# (single factory app, matching the stock table's "no OTA" posture) --
+# this bead's scope is BLE HID typing, not an OTA update mechanism; OTA
+# can be added as its own future partition-table revision if the roadmap
+# calls for it.
+factory,  app,  factory, ,        3M,

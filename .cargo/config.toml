@@ -19,3 +19,40 @@ MCU="esp32s3"
 # Note: this variable is not used by the pio builder (`cargo build --features pio`)
 ESP_IDF_VERSION = "v5.3.3"
 LDPROXY_LINKER="xtensa-esp32s3-elf-gcc"
+
+# Custom partition table wiring (bead ai-bitwarden-hw-key-gty.8, M2 "Type it"
+# BLE HID work -- see partitions.csv at the workspace root for the layout
+# and sizing rationale).
+#
+# CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv" in sdkconfig.defaults
+# is NOT resolved relative to the Cargo workspace root, despite that being
+# the resolution rule for sdkconfig.defaults itself. Confirmed by reading
+# ESP-IDF's own components/partition_table/project_include.cmake: it resolves
+# the filename via `idf_build_get_property(project_dir PROJECT_DIR)`, and
+# that cmake PROJECT_DIR *build property* is set (tools/cmake/project.cmake)
+# to `CMAKE_CURRENT_LIST_DIR` at the point the synthetic `project(libespidf)`
+# CMakeLists.txt esp-idf-sys generates is processed -- i.e. the ephemeral
+# per-build `target/.../esp-idf-sys-<hash>/out/` directory, NOT the
+# workspace root (confirmed by an actual build failure: ninja looked for
+# `.../esp-idf-sys-<hash>/out/partitions.csv`, which doesn't exist, even
+# though sdkconfig.h correctly showed CONFIG_PARTITION_TABLE_CUSTOM_FILENAME).
+#
+# The env-var PROJECT_DIR that esp-idf-sys's own build script exports
+# (workspace root) is a DIFFERENT, unrelated variable used only for that
+# build script's own components-lock bookkeeping -- ESP-IDF's cmake never
+# reads it for this purpose.
+#
+# The esp-idf-sys-documented, sanctioned mechanism to get an arbitrary
+# workspace file copied into that ephemeral cmake project directory is the
+# `$ESP_IDF_GLOB[_XXX]_BASE` / `$ESP_IDF_GLOB[_XXX]_YYY` env var pair (see
+# esp-idf-sys's BUILD-OPTIONS.md and build/native/cargo_driver.rs's
+# `tracked_env_globs_iter` call): `_BASE` names a root directory, and any
+# other var sharing the `_XXX` infix is a glob pattern (relative to that
+# root) of files to copy into the cmake project dir, preserving their
+# glob-relative path. `relative = true` below is Cargo's own
+# config-relative-path feature (see the Cargo Book's "Configuration
+# Environment" section): it resolves "." to this file's parent directory
+# (the workspace root) as an ABSOLUTE path at cargo-invocation time, so no
+# machine-specific absolute path needs to be hardcoded/committed.
+ESP_IDF_GLOB_PARTITIONS_BASE = { value = ".", relative = true }
+ESP_IDF_GLOB_PARTITIONS_CSV = "partitions.csv"
