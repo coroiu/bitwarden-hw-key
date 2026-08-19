@@ -145,3 +145,85 @@ CONFIG_BT_NIMBLE_NVS_PERSIST=y
 # Bumped from NimBLE's own stock default (4096) to the value the gty.3
 # spike verified building+linking without a host-task stack overflow.
 CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=7000
+
+# --- PSRAM (bead ai-bitwarden-hw-key-gty.9 hardware-test follow-up) ---
+#
+# ROOT CAUSE this section fixes: the gty.9 hardware test reboot-looped on
+# a heap-OOM abort allocating a 108,800-byte buffer right after BLE
+# advertising started. PSRAM was never enabled, so BLE/NimBLE's own
+# buffers and BOTH of this product's ~108,800-byte Rgb565/byte
+# framebuffers (`bhk_core::render::FrameBuffer565` in `core`, CPU-only,
+# never DMA'd; `board::st7789_surface::St7789Surface`'s `frame_bytes`,
+# the real SPI-DMA source) were all fighting over the same ~288KB of
+# internal DRAM. The T-Embed CC1101 has 8MB of PSRAM (confirmed OCTAL,
+# not quad -- see CONFIG_SPIRAM_MODE_OCT's comment below) that was simply
+# never turned on.
+#
+# Enabling PSRAM here only makes it AVAILABLE to the heap allocator --
+# it does not, by itself, decide which specific allocation lands where.
+# `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL` (below) is what makes `core`'s
+# `FrameBuffer565` auto-route to PSRAM (it's a plain `Vec<Rgb565>`
+# allocation via the global Rust allocator, safely over this threshold)
+# with NO code change to `core` -- keeping the core/firmware
+# platform-neutral seam intact. `frame_bytes`, in contrast, is the literal
+# DMA source the SPI peripheral reads from and must stay in internal
+# DMA-capable RAM regardless of size -- that one is pinned explicitly via
+# `heap_caps_malloc(MALLOC_CAP_DMA | MALLOC_CAP_8BIT)` in
+# `board::st7789_surface` (see that module's `DmaBuffer` type), not left
+# to this threshold.
+CONFIG_SPIRAM=y
+# T-Embed CC1101 = ESP32-S3R8 (octal PSRAM), NOT quad. Confirmed from
+# LilyGo's own upstream repo, two independent sources: (1)
+# `boards/T_Embed_PN532.json`'s PlatformIO board definition sets
+# `"memory_type": "qio_opi"` (flash=QIO, **PSRAM=OPI/octal** -- "opi"
+# unambiguously means octal here, PlatformIO's espressif32 platform
+# memory_type naming is `<flash_mode>_<psram_mode>` and "qspi"/"quad"
+# would appear instead if this were quad PSRAM); (2) the repo's own
+# `README.md` Arduino IDE settings table states `PSRAM: OPI PSRAM`
+# explicitly, and separately confirms `Partition Scheme: 16M Flash(3M
+# APP/9.9MB FATFS)` -- the same 3M app-partition sizing this project
+# independently arrived at in bead gty.8, cross-validating both facts
+# against the same upstream source. Deliberately NOT setting
+# `CONFIG_SPIRAM_IGNORE_NOTFOUND`: if this mode guess is somehow wrong for
+# the specific board revision, boot should fail loudly (an early PSRAM
+# init error in the boot log) rather than silently falling back to no
+# PSRAM at all and reproducing this exact OOM.
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+# Routes the C heap allocator (what `Vec`/`Box`/etc. use via
+# `esp-idf-svc`'s global allocator) through PSRAM-aware `heap_caps`
+# allocation in the first place -- without this, `CONFIG_SPIRAM=y` alone
+# only makes PSRAM available via `heap_caps_malloc(MALLOC_CAP_SPIRAM)`
+# directly, not through ordinary `malloc`/the Rust global allocator.
+CONFIG_SPIRAM_USE_MALLOC=y
+# Allocations smaller than 16KB always come from internal RAM even once
+# PSRAM is enabled (small allocations are latency-sensitive and/or
+# numerous; PSRAM access is slower and has its own cache-coherency
+# overhead) -- this is the Kconfig default value, set explicitly here so
+# it's a documented, version-bump-proof fact rather than an implicit
+# default, since the exact number matters for reasoning about where
+# things land (e.g. `frame_bytes`/`FrameBuffer565` are each ~108,800
+# bytes, comfortably over this threshold, so this setting alone would
+# have been enough to push BOTH into PSRAM if `board::st7789_surface`
+# hadn't separately pinned `frame_bytes` to internal RAM -- see this
+# block's intro comment).
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=16384
+# Reserves 32KB of internal DRAM that `malloc` (PSRAM-routed once
+# `CONFIG_SPIRAM_USE_MALLOC=y`) will never hand out, keeping it free for
+# internal-RAM-only consumers (DMA buffers, WiFi/BT internals, etc.) even
+# under PSRAM-heap memory pressure -- Kconfig's own documented default,
+# set explicitly for the same "documented fact, not implicit default"
+# reason as the threshold above.
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
+# This product has no WiFi/lwIP usage -- explicit `n` (rather than relying
+# on whatever this Kconfig option's own default is) documents that this
+# is a deliberate "not applicable" rather than an unconsidered default.
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=n
+# NimBLE's own internal allocations (connection/GATT bookkeeping, host
+# stack buffers) come from PSRAM rather than competing with this
+# product's own internal-RAM consumers (the pinned `frame_bytes` DMA
+# buffer, FreeRTOS task stacks, etc.) for the same ~288KB of internal
+# DRAM -- this is the load-bearing fix for the actual OOM the gty.9
+# hardware test hit (BLE's own allocations were part of what starved
+# internal RAM once advertising started).
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
