@@ -14,7 +14,22 @@ rust-version = "1.77"
 # emulator` never touches this package's dependency graph at all.
 
 [features]
-default = ["std", "esp-idf-svc/native"]
+# "esp-idf-svc/experimental" (bead ai-bitwarden-hw-key-46o.3): required to
+# use `esp_idf_svc::partition::EspPartition` -- that module is gated
+# `#[cfg(feature = "experimental")]` in esp-idf-svc itself (see its
+# `src/lib.rs`), alongside `esp_idf_comp_esp_partition_enabled`/
+# `esp_idf_comp_spi_flash_enabled` (always on -- ESP-IDF always builds
+# the partition-table/spi_flash components). Enabling it here just
+# widens esp-idf-svc's own compile-time API surface (forwards to
+# `embedded-svc/experimental` + `esp-idf-hal/experimental` per that
+# crate's Cargo.toml) -- it is a Cargo feature toggle, not a runtime
+# behavior change, and `board::vault_blob_storage::VaultBlobStorage`
+# (this feature's only consumer) needs it unconditionally in the default
+# build, so it's listed directly here rather than gated behind this
+# crate's own opt-in `experimental` alias feature below (mirrors why
+# "esp-idf-svc/native" is already listed directly rather than through an
+# alias).
+default = ["std", "esp-idf-svc/native", "esp-idf-svc/experimental"]
 
 pio = ["esp-idf-svc/pio"]
 std = ["alloc", "esp-idf-svc/binstart", "esp-idf-svc/std"]
@@ -163,6 +178,10 @@ esp32-nimble = "0.11.1"
 # calls to turn a `TypeText` request's `String` into the HID boot-
 # keyboard report sequence it writes over BLE.
 hid-keymap = { path = "../hid-keymap" }
+# `board::vault_blob_storage::VaultBlobStorage`'s pure header/CRC framing
+# (bead ai-bitwarden-hw-key-46o.3), factored out so it's host-unit-tested
+# without a board -- see that crate's own Cargo.toml doc comment.
+vault-blob-framing = { path = "../vault-blob-framing" }
 
 [build-dependencies]
 embuild = { version = "0.33", features = ["espidf"] }

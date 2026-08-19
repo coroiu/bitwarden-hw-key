@@ -1,0 +1,266 @@
+//! Pure `{magic, version, len, crc32}` blob framing for
+//! `firmware::board::vault_blob_storage::VaultBlobStorage` (bead
+//! `ai-bitwarden-hw-key-46o.3`). No `esp` dependency, no I/O -- this crate
+//! only turns a payload `&[u8]` into the bytes that belong at the front of
+//! the `vault` partition, and validates what a caller read back off real
+//! (possibly corrupt, possibly partially-written) flash. See the crate's
+//! `Cargo.toml` doc comment for why this split exists (host-testability).
+//!
+//! # Wire layout
+//!
+//! ```text
+//! offset  size  field
+//! 0       4     magic    (little-endian u32, MAGIC)
+//! 4       4     version  (little-endian u32, VERSION)
+//! 8       4     len      (little-endian u32, payload length in bytes)
+//! 12      4     crc32    (little-endian u32, CRC-32/ISO-HDLC of the payload)
+//! 16      len   payload  (the caller's raw bytes, e.g. a CBOR-encoded vault)
+//! ```
+//!
+//! [`HEADER_LEN`] (16) is the size of everything before `payload`.
+//!
+//! # Corruption / partial-write handling
+//!
+//! [`BlobHeader::decode`] rejects a header whose `magic`/`version` don't
+//! match (covers: freshly-erased flash, which reads back as all `0xFF` and
+//! will never coincidentally equal [`MAGIC`]; a completely different or
+//! future blob format). [`validate_payload`] additionally rejects a
+//! `payload` whose length or CRC-32 don't match what the header claims
+//! (covers: a write that was interrupted -- e.g. by power loss -- after
+//! the header landed but before the payload finished). Both failure modes
+//! are surfaced identically to callers (`None`/`false`) -- deliberately
+//! not distinguished, since `VaultBlobStorage::get`'s contract (per Ada's
+//! design) is "corrupt or partial looks exactly like absent", so
+//! `bhk_core::vault_persistence::load` falls back to its existing
+//! graceful "start empty, re-sync" path either way. There is no A/B
+//! buffering or generation counter here -- out of scope for this `PoC`
+//! per that design comment.
+
+#![forbid(unsafe_code)]
+
+/// Magic value identifying a valid vault blob header. Chosen so a
+/// freshly-erased flash sector (`0xFF` bytes) can never coincidentally
+/// decode as this value. Read as bytes (little-endian) this spells
+/// `"1LBV"` -- "Vault `BLob` v1", reversed by endianness; the mnemonic
+/// only matters for a human hex-dumping the partition, the value itself
+/// is arbitrary.
+pub const MAGIC: u32 = 0x3142_4C56;
+
+/// Current blob format version. [`BlobHeader::decode`] rejects any other
+/// value -- there is no cross-version migration logic (nor any other
+/// version to migrate from yet); a mismatch is treated the same as any
+/// other corruption (see the module doc comment).
+pub const VERSION: u32 = 1;
+
+/// Size in bytes of the fixed header ([`MAGIC`] + [`VERSION`] + `len` +
+/// `crc32`, each a little-endian `u32`) that precedes the payload on the
+/// `vault` partition. Already a multiple of 4, so writing exactly a
+/// header's worth of bytes never itself violates flash write-alignment.
+pub const HEADER_LEN: usize = 16;
+
+/// The fixed-size header that precedes a vault blob's payload on flash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlobHeader {
+    /// Length of the payload in bytes (NOT including any word-alignment
+    /// padding [`encode_blob`] may have appended after it on flash --
+    /// callers read back exactly this many payload bytes, never more).
+    pub len: u32,
+    /// CRC-32/ISO-HDLC (the common "CRC-32" / zlib / PNG variant --
+    /// reflected input/output, polynomial `0xEDB88320`, initial value and
+    /// final XOR both `0xFFFF_FFFF`) of the payload bytes, computed by
+    /// [`crc32`].
+    pub crc32: u32,
+}
+
+impl BlobHeader {
+    /// Encodes this header as its on-flash byte representation
+    /// ([`HEADER_LEN`] bytes: `magic`, [`VERSION`], `len`, `crc32`, each
+    /// little-endian).
+    #[must_use]
+    pub fn encode(self) -> [u8; HEADER_LEN] {
+        let mut out = [0u8; HEADER_LEN];
+        out[0..4].copy_from_slice(&MAGIC.to_le_bytes());
+        out[4..8].copy_from_slice(&VERSION.to_le_bytes());
+        out[8..12].copy_from_slice(&self.len.to_le_bytes());
+        out[12..16].copy_from_slice(&self.crc32.to_le_bytes());
+        out
+    }
+
+    /// Decodes a header from exactly [`HEADER_LEN`] bytes, returning
+    /// `None` if `magic` or `version` don't match the values this crate
+    /// currently writes (see the module doc comment's "Corruption /
+    /// partial-write handling" section -- this covers freshly-erased
+    /// flash and any other format mismatch identically).
+    ///
+    /// Does **not** validate `len`/`crc32` against a payload -- callers
+    /// that have a payload in hand should follow this with
+    /// [`validate_payload`].
+    ///
+    /// Does not panic: `bytes` is a fixed-size `[u8; HEADER_LEN]`, so
+    /// every field read below is a plain array index at a constant,
+    /// in-bounds offset -- there is no `unwrap`/`expect` on this path.
+    #[must_use]
+    pub fn decode(bytes: &[u8; HEADER_LEN]) -> Option<Self> {
+        let read_u32 = |offset: usize| u32::from_le_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]]);
+
+        let magic = read_u32(0);
+        let version = read_u32(4);
+        if magic != MAGIC || version != VERSION {
+            return None;
+        }
+
+        let len = read_u32(8);
+        let crc32 = read_u32(12);
+        Some(Self { len, crc32 })
+    }
+}
+
+/// Computes the CRC-32/ISO-HDLC checksum of `data` (see [`BlobHeader::
+/// crc32`]'s doc comment for the exact variant). A plain bit-by-bit
+/// implementation, not a lookup table -- this runs at most once per
+/// `VaultBlobStorage::set`/`get` call (not in any render/input hot path),
+/// over at most a couple hundred KB, so the simpler, more obviously
+/// correct implementation is preferred over a table-driven one.
+#[must_use]
+pub fn crc32(data: &[u8]) -> u32 {
+    const POLY: u32 = 0xEDB8_8320;
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = 0u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (POLY & mask);
+        }
+    }
+    !crc
+}
+
+/// Builds the full on-flash byte sequence for `payload`: [`HEADER_LEN`]
+/// bytes of header (see [`BlobHeader::encode`]) followed by `payload`
+/// verbatim, with **no trailing padding** -- callers that need the total
+/// write length word-aligned (real flash writes on the `vault` partition
+/// do, per `VaultBlobStorage`'s doc comment) are responsible for padding
+/// the result themselves; this crate has no opinion on flash alignment.
+#[must_use]
+pub fn encode_blob(payload: &[u8]) -> Vec<u8> {
+    let header = BlobHeader { len: u32::try_from(payload.len()).unwrap_or(u32::MAX), crc32: crc32(payload) };
+    let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
+    out.extend_from_slice(&header.encode());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Returns `true` if `payload`'s length and CRC-32 match what `header`
+/// claims -- the second half of validating a blob read back off flash
+/// (see [`BlobHeader::decode`] for the first half, and the module doc
+/// comment's "Corruption / partial-write handling" section for why a
+/// mismatch here is treated identically to a bad magic/version).
+#[must_use]
+pub fn validate_payload(header: &BlobHeader, payload: &[u8]) -> bool {
+    u32::try_from(payload.len()).map(|len| len == header.len).unwrap_or(false) && crc32(payload) == header.crc32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{crc32, encode_blob, validate_payload, BlobHeader, HEADER_LEN, MAGIC, VERSION};
+
+    #[test]
+    fn crc32_matches_known_vector() {
+        // "123456789" -> 0xCBF43926 is the standard CRC-32/ISO-HDLC check
+        // value (the one every CRC-32 reference table quotes) -- confirms
+        // this implementation picked the right polynomial/init/refin/
+        // refout/xorout combination, not just "a" CRC-32 variant.
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn crc32_empty_input() {
+        assert_eq!(crc32(b""), 0);
+    }
+
+    #[test]
+    fn header_round_trips_through_encode_decode() {
+        let header = BlobHeader { len: 12345, crc32: 0xDEAD_BEEF };
+        let encoded = header.encode();
+        assert_eq!(encoded.len(), HEADER_LEN);
+        let decoded = BlobHeader::decode(&encoded).expect("valid header must decode");
+        assert_eq!(decoded, header);
+    }
+
+    #[test]
+    fn decode_rejects_bad_magic() {
+        let mut bytes = BlobHeader { len: 0, crc32: 0 }.encode();
+        bytes[0] ^= 0xFF; // corrupt one byte of the magic
+        assert!(BlobHeader::decode(&bytes).is_none());
+    }
+
+    #[test]
+    fn decode_rejects_bad_version() {
+        let mut bytes = BlobHeader { len: 0, crc32: 0 }.encode();
+        bytes[4..8].copy_from_slice(&(VERSION + 1).to_le_bytes());
+        assert!(BlobHeader::decode(&bytes).is_none());
+    }
+
+    #[test]
+    fn decode_rejects_erased_flash() {
+        // A freshly-erased NOR flash sector reads back as all 0xFF --
+        // must never be mistaken for a valid header.
+        let erased = [0xFFu8; HEADER_LEN];
+        assert!(BlobHeader::decode(&erased).is_none());
+    }
+
+    #[test]
+    fn encode_blob_round_trips_via_manual_parse() {
+        let payload = b"hello vault blob, this stands in for a CBOR-encoded credential list";
+        let framed = encode_blob(payload);
+        assert_eq!(framed.len(), HEADER_LEN + payload.len());
+
+        let header_bytes: [u8; HEADER_LEN] = framed[..HEADER_LEN].try_into().expect("framed has at least HEADER_LEN bytes");
+        let header = BlobHeader::decode(&header_bytes).expect("encode_blob produces a valid header");
+        let read_payload = &framed[HEADER_LEN..];
+        assert!(validate_payload(&header, read_payload));
+        assert_eq!(read_payload, payload);
+    }
+
+    #[test]
+    fn encode_blob_empty_payload() {
+        let framed = encode_blob(b"");
+        assert_eq!(framed.len(), HEADER_LEN);
+        let header_bytes: [u8; HEADER_LEN] = framed[..HEADER_LEN].try_into().unwrap();
+        let header = BlobHeader::decode(&header_bytes).unwrap();
+        assert_eq!(header.len, 0);
+        assert!(validate_payload(&header, b""));
+    }
+
+    #[test]
+    fn validate_payload_rejects_truncated_payload() {
+        let payload = b"a realistic-length payload that will be truncated to simulate a partial write";
+        let header = BlobHeader { len: u32::try_from(payload.len()).unwrap(), crc32: crc32(payload) };
+        let truncated = &payload[..payload.len() / 2];
+        assert!(!validate_payload(&header, truncated));
+    }
+
+    #[test]
+    fn validate_payload_rejects_bit_flip() {
+        let payload = b"another realistic payload to corrupt a single byte of";
+        let header = BlobHeader { len: u32::try_from(payload.len()).unwrap(), crc32: crc32(payload) };
+        let mut corrupted = payload.to_vec();
+        corrupted[3] ^= 0x01;
+        assert!(!validate_payload(&header, &corrupted));
+    }
+
+    #[test]
+    fn validate_payload_accepts_exact_match() {
+        let payload = b"exact match payload";
+        let header = BlobHeader { len: u32::try_from(payload.len()).unwrap(), crc32: crc32(payload) };
+        assert!(validate_payload(&header, payload));
+    }
+
+    #[test]
+    fn magic_never_equals_erased_flash_pattern() {
+        // Sanity-check the "erased flash can never coincidentally match"
+        // property MAGIC's doc comment claims.
+        assert_ne!(MAGIC, 0xFFFF_FFFF);
+        assert_ne!(MAGIC.to_le_bytes(), [0xFFu8; 4]);
+    }
+}

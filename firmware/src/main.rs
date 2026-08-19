@@ -76,13 +76,20 @@ use std::convert::Infallible;
 use std::time::Duration;
 #[cfg(not(feature = "usb-link-echo"))]
 use bhk_core::{run, App, IdlePowerSetting};
+// Bead ai-bitwarden-hw-key-46o.3: brings `Storage::remove` into scope for
+// the one-shot stale-NVS-key cleanup call below (`storage.remove(...)`) --
+// `NvsStorage` implements the trait but doesn't inherently expose its
+// methods without it in scope.
+#[cfg(not(feature = "usb-link-echo"))]
+use bhk_core::platform::Storage;
 #[cfg(not(feature = "usb-link-echo"))]
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::sys::EspError;
 
 #[cfg(not(feature = "usb-link-echo"))]
 use crate::board::{
-    BoardPeripherals, BoardPlatform, BoardPowerControl, NvsStorage, RotaryEncoderInput, St7789Surface, DISPLAY_HEIGHT, DISPLAY_WIDTH,
+    BoardPeripherals, BoardPlatform, BoardPowerControl, NvsStorage, RotaryEncoderInput, St7789Surface, VaultBlobStorage, DISPLAY_HEIGHT,
+    DISPLAY_WIDTH,
 };
 
 // WS3b (bead ai-bitwarden-hw-key-2ox.3): only the TRUE default build
@@ -218,6 +225,38 @@ fn vault_item_to_credential(item: &VaultItem) -> device_link::Credential {
         uri: item.uri.clone(),
         notes: item.notes.clone(),
     }
+}
+
+/// Opens the dedicated `vault` partition (bead ai-bitwarden-hw-key-46o.3)
+/// and, first, cleans up the stale pre-46o.3 NVS `vault` key: the vault
+/// blob used to live under that key (bead ai-bitwarden-hw-key-46o.1's
+/// temporary alias) before this bead gave it its own dedicated partition
+/// (see `board::vault_blob_storage`'s module doc). Removing it here is
+/// safe on every boot, not just the first -- `Storage::remove` is a
+/// documented no-op if the key is already absent -- so this reclaims the
+/// stale NVS slot exactly once in practice (the first boot after this
+/// bead is flashed) without needing any actual "have I already done
+/// this" flag. Both steps are factored out of `main` to keep that
+/// function's line count down (`clippy::too_many_lines`), not because
+/// either is reused anywhere.
+///
+/// # Panics
+///
+/// Panics if no partition named `"vault"` exists in the flashed
+/// partition table (see [`VaultBlobStorage::new`]'s docs) -- an
+/// unrecoverable misconfiguration (built/flashed against a
+/// `partitions.csv` missing bead ai-bitwarden-hw-key-46o.2's entry), not
+/// something to silently degrade around, mirroring how `main` already
+/// treats other failed hardware/config init as a boot failure.
+#[cfg(not(feature = "usb-link-echo"))]
+fn open_vault_storage(storage: &mut NvsStorage) -> VaultBlobStorage {
+    if let Err(e) = storage.remove(bhk_core::vault_persistence::VAULT_STORAGE_KEY) {
+        log::warn!("failed to remove stale NVS '{}' key: {e:?}", bhk_core::vault_persistence::VAULT_STORAGE_KEY);
+    }
+
+    VaultBlobStorage::new().expect(
+        "failed to open the 'vault' partition -- see VaultBlobStorage::new's docs (bead ai-bitwarden-hw-key-46o.3): likely built/flashed against a partitions.csv missing the 46o.2 'vault' entry",
+    )
 }
 
 // The following (through `write_reply_with_retry`) back BOTH
@@ -561,7 +600,9 @@ fn main() -> Result<(), EspError> {
     let input = CompositeInput::new(input, Arc::clone(&injected));
 
     let nvs_partition = EspDefaultNvsPartition::take()?;
-    let storage = NvsStorage::new(nvs_partition)?;
+    let mut storage = NvsStorage::new(nvs_partition)?;
+    // Bead ai-bitwarden-hw-key-46o.3: see `open_vault_storage`'s doc comment.
+    let vault_storage = open_vault_storage(&mut storage);
 
     // The single persisted idle-power toggle (epic `ai-bitwarden-hw-key-194`)
     // covering both the screensaver and (once armed -- see `bhk_core::
@@ -571,21 +612,20 @@ fn main() -> Result<(), EspError> {
     // existed) if never explicitly saved.
     let idle_power = IdlePowerSetting::load(&storage);
 
-    // Bead ai-bitwarden-hw-key-dh9: the persisted vault, loaded once here
-    // (also before `storage` moves) so the real (non-`demo-seed`) sync
+    // Bead ai-bitwarden-hw-key-dh9 (reads from `vault_storage`, not
+    // `storage`/NVS, since 46o.3): the persisted vault, loaded once here
+    // (before `vault_storage` moves) so the real (non-`demo-seed`) sync
     // wiring below can seed `SerialSyncReceiver` with it before the very
     // first `sync.sync()` call -- see `bhk_core::vault_persistence`'s
     // module doc ("Boot-seeding, not just `App::new`'s `initial_items`")
     // for why seeding the receiver, not just passing this to `App::new`,
-    // is required. Empty (`Vec::new()`) if nothing was ever persisted --
-    // today's honest "empty until a real sync lands" behavior. Gated off
-    // under `demo-seed`: that hardware-test aid always shows its fixed
-    // placeholder credentials regardless of what's persisted (see
-    // `DemoSeedSyncSource`'s own doc comment), so it never reads this.
+    // is required. Empty if nothing was ever persisted. Gated off under
+    // `demo-seed`, which always shows fixed placeholder credentials
+    // regardless of what's persisted (see `DemoSeedSyncSource`'s doc).
     #[cfg(not(feature = "demo-seed"))]
-    let persisted_vault_items = bhk_core::vault_persistence::load(&storage);
+    let persisted_vault_items = bhk_core::vault_persistence::load(&vault_storage);
     #[cfg(not(feature = "demo-seed"))]
-    log::info!("loaded {} persisted vault item(s) from NVS", persisted_vault_items.len());
+    log::info!("loaded {} persisted vault item(s) from the vault partition", persisted_vault_items.len());
 
     // `BoardPowerControl::on_external_power` reads USB connection state off
     // the same shared link the framed logger/serial-sync RX thread already
@@ -675,7 +715,7 @@ fn main() -> Result<(), EspError> {
         (sync, initial_items)
     };
 
-    let mut platform = BoardPlatform::new(display, input, storage, BoardPowerControl::new(power_usb_link));
+    let mut platform = BoardPlatform::new(display, input, storage, vault_storage, BoardPowerControl::new(power_usb_link));
 
     // PSRAM placement diagnostic (bead ai-bitwarden-hw-key-gty.9 PSRAM
     // follow-up): `App::new` allocates `bhk_core`'s `FrameBuffer565` (a

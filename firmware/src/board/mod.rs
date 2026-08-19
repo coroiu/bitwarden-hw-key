@@ -1,13 +1,19 @@
 //! Lilygo T-Embed (ESP32-S3) board adapter: concrete implementations of
-//! `bhk_core::platform`'s six traits (`DisplaySurface`, `InputSource`,
-//! `Clock`, `Storage`, `KeyboardOutput`, `PowerControl`) for the real
-//! hardware target, assembled by [`platform::BoardPlatform`] and driven by
-//! the unified `bhk_core::run` loop from `main.rs` (W7).
+//! `bhk_core::platform`'s seven traits (`DisplaySurface`, `InputSource`,
+//! `Clock`, `Storage`, `KeyboardOutput`, `PowerControl`, `VaultStorage`)
+//! for the real hardware target, assembled by [`platform::BoardPlatform`]
+//! and driven by the unified `bhk_core::run` loop from `main.rs` (W7).
 //!
 //! [`power::BoardPowerControl`] is the `PowerControl` capability (epic
 //! `ai-bitwarden-hw-key-194`, deep sleep) — see that module's doc comment,
 //! in particular its SAFETY note on why it is compiled into every build
 //! but not armed by default.
+//!
+//! [`vault_blob_storage::VaultBlobStorage`] is the `VaultStorage`
+//! capability (bead `ai-bitwarden-hw-key-46o.3`, epic
+//! `ai-bitwarden-hw-key-46o`): a dedicated raw partition-backed store for
+//! the synced vault blob, replacing the `46o.1`-era temporary alias to
+//! [`nvs_storage::NvsStorage`] — see that module's doc comment.
 //!
 //! [`ble_keyboard::BleHidKeyboard`] is the real `KeyboardOutput`
 //! capability (bead `ai-bitwarden-hw-key-gty.9`, M2 "Type it"'s BLE HID
@@ -45,6 +51,10 @@ pub mod remote_verify;
 pub mod rotary_input;
 pub mod st7789_surface;
 pub mod usb_serial_link;
+// The dedicated large-capacity `VaultStorage` capability (epic
+// ai-bitwarden-hw-key-46o, bead 46o.3) -- see the module's own doc
+// comment for why the vault blob moved off the shared NVS partition.
+pub mod vault_blob_storage;
 
 // Only re-exported at this level if `main.rs` names it directly. This is a
 // `bin` crate with no external consumer of `board`'s `pub` items, so an
@@ -64,3 +74,4 @@ pub use st7789_surface::St7789Surface;
 // (WS2 Phase B) and, since WS3b (bead ai-bitwarden-hw-key-2ox.3), the
 // default (non-harness) `main`'s real serial-sync RX thread wiring.
 pub use usb_serial_link::UsbSerialJtagLink;
+pub use vault_blob_storage::VaultBlobStorage;
