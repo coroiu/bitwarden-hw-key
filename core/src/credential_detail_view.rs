@@ -684,7 +684,7 @@ impl CredentialDetailView {
             None if self.link_state.get() == HidLinkState::Connected => "Autofill",
             None => "Pair to autofill",
         };
-        crate::render::menu::draw_row(target, row_rect, label, &font::name(), is_focused)
+        crate::render::menu::draw_row(target, row_rect, label, palette::TEXT_PRIMARY, &font::name(), is_focused, crate::render::menu::Trailing::Caret)
     }
 
     fn render_field<D>(

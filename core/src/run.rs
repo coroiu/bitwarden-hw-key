@@ -288,11 +288,66 @@ impl FrameTiming {
 /// `None` disables it entirely, mirroring `idle_timeout`'s own contract;
 /// `Some` calls `PowerControl::enter_deep_sleep` after that much idle
 /// time, provided the link isn't `Connected`/`Pairing` and the platform
-/// isn't on external power. Callers are expected to derive both
-/// `Option<Duration>` values from a single `bhk_core::power::
-/// IdlePowerSetting` (its `idle_timeout()`/`deep_sleep_timeout()`
-/// methods) rather than deciding them independently — see that type's doc
-/// comment for why enabling/disabling the screensaver couples the two.
+/// isn't on external power.
+///
+/// # Live idle-power gating (bead `ai-bitwarden-hw-key-gty.15`)
+///
+/// `idle_timeout`/`deep_sleep_timeout` are **policy constants** (the
+/// magnitude to use *if* a tier is enabled) — they are not, by
+/// themselves, "is the screensaver on right now". That question is
+/// answered live, every iteration, by `app.idle_power().enabled` (bead
+/// `ai-bitwarden-hw-key-gty.15`'s Settings-screen "Screen sleep" toggle,
+/// which flips `App`'s own `Rc<Cell<IdlePowerSetting>>` in place — see
+/// `App::idle_power`'s doc comment): when `enabled` is `false`, **both**
+/// parameters are forced to `None` for that iteration regardless of what
+/// was passed in (Ada's "one toggle disables the screensaver AND deep
+/// sleep together" design, `IdlePowerSetting`'s own doc comment); when
+/// `true`, whatever `Option` was actually passed in is used unchanged —
+/// this never *invents* a `Some` a caller didn't configure, so tests that
+/// pass `None` because they don't care about idle/deep-sleep behavior
+/// (the majority of this module's own test suite, which never touches
+/// `App`'s idle-power setting and so sees `enabled: true`, `App::new`'s
+/// default) are unaffected either way. A caller that wants a *fixed*
+/// short test timeout (`emulator/tests/idle_wake_headless_e2e.rs`, which
+/// cannot wait out the real 120s `DEFAULT_IDLE_TIMEOUT`) still gets it,
+/// live-gated only on the boolean — deliberately NOT derived from
+/// `IdlePowerSetting::idle_timeout()`/`deep_sleep_timeout()` directly
+/// (which hardcode `DEFAULT_IDLE_TIMEOUT`/`DEFAULT_DEEP_SLEEP_TIMEOUT` and
+/// the not-yet-armed `DEEP_SLEEP_ARMED` gate), which would make the
+/// *values* untestable independent of those constants. This makes the
+/// toggle take effect live, with no restart, while every existing caller
+/// (including this module's own extensive idle/deep-sleep policy tests,
+/// which inject specific `Duration`s to cross timeouts deterministically
+/// in zero real time) keeps working unchanged.
+///
+/// Whenever the setting changes (`App::take_settings_dirty`), this
+/// function also persists it via `IdlePowerSetting::save(platform.
+/// storage())` — see the "Settings persistence" section below.
+///
+/// # Settings persistence (bead `ai-bitwarden-hw-key-gty.15`)
+///
+/// Every iteration, after dispatching this iteration's input, `run`
+/// checks `App::take_settings_dirty()` (set whenever the Settings
+/// screen's toggle wrote a new `IdlePowerSetting` into `App`'s live
+/// cell) and, only on `true`, persists it via `platform.storage()` —
+/// mirroring the vault's own persist-on-change hook below. A save
+/// failure is logged (`<P::Storage as Storage>::Error: Debug`) and
+/// otherwise ignored, per the same device-specific-errors-stay-out-of-
+/// the-core-loop posture `FlushErrorTracker` and the vault-persistence
+/// hook already follow.
+///
+/// # Clear-all-items (bead `ai-bitwarden-hw-key-gty.15`)
+///
+/// Every iteration, after the vault-persist-on-change check below, `run`
+/// checks `App::take_vault_clear_requested()` (set by the Settings
+/// screen's destructive "Clear everything" confirm) and, only on `true`,
+/// calls `App::clear_vault(platform.vault_storage())` — which wipes both
+/// the in-RAM `VaultStore` and the persisted blob (`crate::
+/// vault_persistence::clear_all`). A core widget can't do this itself
+/// (core is platform-free, no `Storage` access), hence the flag — mirrors
+/// the settings-dirty seam immediately above it. A clear failure is
+/// logged and otherwise ignored, same posture as every other `Storage`
+/// failure in this loop.
 ///
 /// # Vault persistence (bead `ai-bitwarden-hw-key-194`'s follow-up,
 /// `ai-bitwarden-hw-key-dh9`)
@@ -327,6 +382,7 @@ pub fn run<P: Platform, S: SyncSource>(
 ) where
     S::Error: std::fmt::Display,
     <P::Display as DisplaySurface>::Error: core::fmt::Debug,
+    <P::Storage as Storage>::Error: core::fmt::Debug,
     <P::VaultStorage as Storage>::Error: core::fmt::Debug,
 {
     #[cfg(feature = "frame-timing")]
@@ -361,6 +417,16 @@ pub fn run<P: Platform, S: SyncSource>(
         // `platform.keyboard().link_state()` a second time.
         let link_state = platform.keyboard().link_state();
         app.set_link_state(link_state);
+
+        // Bead ai-bitwarden-hw-key-gty.15: live-gate this iteration's
+        // idle/deep-sleep policy constants on the Settings screen's
+        // "Screen sleep" toggle -- see this function's doc comment
+        // ("Live idle-power gating") for why this reads `App`'s live cell
+        // rather than deriving the *values* from `IdlePowerSetting`
+        // directly.
+        let idle_power_enabled = app.idle_power().enabled;
+        let idle_timeout = if idle_power_enabled { idle_timeout } else { None };
+        let deep_sleep_timeout = if idle_power_enabled { deep_sleep_timeout } else { None };
 
         if intents.is_empty() {
             if let Some(idle_timeout) = idle_timeout {
@@ -428,6 +494,18 @@ pub fn run<P: Platform, S: SyncSource>(
             }
         }
 
+        // Bead ai-bitwarden-hw-key-gty.15: persist the idle-power setting
+        // whenever the Settings screen's toggle changed it -- see this
+        // function's doc comment ("Settings persistence"). Runs every
+        // iteration, asleep or not, mirroring the vault-persistence hook
+        // just below (a toggle can only actually happen while `Active`,
+        // but there's no harm checking the drained flag unconditionally).
+        if app.take_settings_dirty() {
+            if let Err(error) = app.idle_power().save(platform.storage()) {
+                log::warn!("failed to persist idle-power setting to storage: {error:?}");
+            }
+        }
+
         // Runs every iteration, asleep or not: a sync landing while
         // blanked does not wake the display (only user input does, per
         // the branch above), but it must still be reflected once the
@@ -441,6 +519,17 @@ pub fn run<P: Platform, S: SyncSource>(
         if app.step(sync) {
             if let Err(error) = vault_persistence::save(platform.vault_storage(), &app.vault_items()) {
                 log::warn!("failed to persist synced vault to storage: {error:?}");
+            }
+        }
+
+        // Bead ai-bitwarden-hw-key-gty.15: the Settings screen's "Clear
+        // all items" confirm routes through this flag rather than a core
+        // widget mutating `Storage` directly (core is platform-free) --
+        // see this function's doc comment ("Clear-all-items") and
+        // `App::clear_vault`'s doc comment.
+        if app.take_vault_clear_requested() {
+            if let Err(error) = app.clear_vault(platform.vault_storage()) {
+                log::warn!("failed to clear persisted vault from storage: {error:?}");
             }
         }
 
@@ -492,6 +581,7 @@ pub fn run<P: Platform, S: SyncSource>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::power::IdlePowerSetting;
     use crate::input::NavIntent;
     use crate::platform::FrameBuffer565;
     use crate::vault_item::VaultItem;
@@ -1702,5 +1792,176 @@ mod tests {
         });
 
         assert_eq!(storage.set_calls.get(), 0, "an unchanged vault, synced every frame, must never be re-persisted");
+    }
+
+    // --- Settings screen: live idle-power gating + persistence, and
+    // clear-all-items (bead ai-bitwarden-hw-key-gty.15) ---
+    //
+    // These drive REAL navigation (Home -> Settings -> toggle / -> Clear
+    // all items -> confirm) through `run` via queued `NavIntent`s, the
+    // same "prove it through the real `App`, not a test-only seam" style
+    // `app.rs`'s own Home/Settings tests use — `run` is what's actually
+    // responsible for reading the live setting, persisting it, and
+    // performing the requested clear, so these tests exercise it
+    // end-to-end rather than just `App`'s half of the seam.
+
+    #[test]
+    fn run_live_reads_the_idle_power_setting_and_disables_the_screensaver_the_moment_its_toggled_off() {
+        let idle_timeout = Duration::from_secs(120);
+        let RecordingSetup { mut platform, clock, power_calls, flush_count: _, keyboard_calls: _, power: _ } = recording_platform(vec![
+            vec![NavIntent::Next, NavIntent::Next], // Home: Vault -> Pair device -> Settings
+            vec![NavIntent::Activate],              // push Settings (Screen sleep default-focused)
+            vec![NavIntent::Activate],              // toggle Screen sleep OFF
+            Vec::new(),
+            Vec::new(),
+        ]);
+        let mut app = App::new(320, 170, Vec::new());
+        let mut sync = EmptySyncSource;
+
+        let mut iterations = 0;
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), Some(idle_timeout), None, || {
+            iterations += 1;
+            // Cross `idle_timeout` right as the toggle-off iteration ends,
+            // so the very next (empty-input) iteration would blank the
+            // display IF the (fixed, `Some(idle_timeout)`) parameter this
+            // function was called with were still in effect.
+            if iterations == 4 {
+                clock.advance(idle_timeout + Duration::from_millis(1));
+            }
+            iterations <= 5
+        });
+
+        assert!(!app.idle_power().enabled, "the toggle must have flipped the live setting");
+        assert!(
+            power_calls.borrow().is_empty(),
+            "disabling the setting must live-disable the screensaver immediately -- no set_power(Off) despite crossing idle_timeout on a fixed param this function was called with"
+        );
+    }
+
+    #[test]
+    fn run_persists_the_idle_power_setting_to_storage_when_the_settings_toggle_changes_it() {
+        let storage = RecordingStorage::default();
+        let mut platform = RecordingStoragePlatform {
+            display: StubDisplay { flush_count: Rc::new(RefCell::new(0)) },
+            input: QueuedInput(vec![
+                vec![NavIntent::Next, NavIntent::Next], // Home -> Settings
+                vec![NavIntent::Activate],              // push Settings
+                vec![NavIntent::Activate],              // toggle Screen sleep (row 0, default-focused)
+            ]),
+            clock: StubClock,
+            storage: storage.clone(),
+            keyboard: RecordingKeyboard::new(true),
+            power: RecordingPower::new(false),
+        };
+        let mut app = App::new(320, 170, Vec::new());
+        assert!(app.idle_power().enabled, "a fresh app defaults to the screensaver enabled");
+        let mut sync = EmptySyncSource;
+
+        let mut iterations = 0;
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, None, || {
+            iterations += 1;
+            iterations <= 3
+        });
+
+        assert!(!app.idle_power().enabled, "the toggle must have flipped the live setting");
+        assert_eq!(storage.set_calls.get(), 1, "exactly one save, for the one iteration that actually toggled the setting");
+        let persisted = IdlePowerSetting::load(&storage);
+        assert_eq!(persisted, IdlePowerSetting { enabled: false }, "the persisted setting must reflect the toggle");
+    }
+
+    #[test]
+    fn run_never_writes_the_idle_power_setting_when_it_never_changes() {
+        let storage = RecordingStorage::default();
+        let mut platform = RecordingStoragePlatform {
+            display: StubDisplay { flush_count: Rc::new(RefCell::new(0)) },
+            input: QueuedInput(vec![Vec::new(); 5]),
+            clock: StubClock,
+            storage: storage.clone(),
+            keyboard: RecordingKeyboard::new(true),
+            power: RecordingPower::new(false),
+        };
+        let mut app = App::new(320, 170, Vec::new());
+        let mut sync = EmptySyncSource;
+
+        let mut iterations = 0;
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, None, || {
+            iterations += 1;
+            iterations <= 5
+        });
+
+        assert_eq!(storage.set_calls.get(), 0, "no toggle ever happened, so the setting must never be re-persisted");
+    }
+
+    #[test]
+    fn run_clears_the_in_ram_store_and_the_persisted_vault_when_the_settings_confirm_requests_it() {
+        let mut storage = RecordingStorage::default();
+        let item = VaultItem { id: Uuid::new_v4(), name: "GitHub".into(), username: "octocat".into(), password: "s3cr3t".into(), uri: None, notes: None };
+        // Seeded as if a previous boot had already persisted it -- proves
+        // `run` actually REMOVES the key (via `App::clear_vault` ->
+        // `vault_persistence::clear_all`), not just leaves the in-RAM
+        // store out of sync with a still-present blob.
+        vault_persistence::save(&mut storage, std::slice::from_ref(&item)).unwrap();
+
+        let mut platform = RecordingStoragePlatform {
+            display: StubDisplay { flush_count: Rc::new(RefCell::new(0)) },
+            input: QueuedInput(vec![
+                vec![NavIntent::Next, NavIntent::Next], // Home -> Settings
+                vec![NavIntent::Activate],              // push Settings
+                vec![NavIntent::Next],                  // Screen sleep -> Clear all items
+                vec![NavIntent::Activate],              // push confirm (Cancel default-focused)
+                vec![NavIntent::Next],                  // Cancel -> Clear everything
+                vec![NavIntent::Activate],              // confirm -> request clear + push Cleared
+            ]),
+            clock: StubClock,
+            storage: storage.clone(),
+            keyboard: RecordingKeyboard::new(true),
+            power: RecordingPower::new(false),
+        };
+        let mut app = App::new(320, 170, vec![item.clone()]);
+        let mut sync = FixedSyncSource(vec![item]);
+
+        let mut iterations = 0;
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, None, || {
+            iterations += 1;
+            iterations <= 6
+        });
+
+        assert_eq!(app.vault_items().len(), 0, "the in-RAM store must be emptied");
+        assert!(vault_persistence::load(&storage).is_empty(), "the persisted vault blob must be gone, not just logically empty");
+        assert_eq!(app.navigator_depth(), 4, "confirming should have pushed the Cleared message screen (Home -> Settings -> Confirm -> Cleared)");
+    }
+
+    #[test]
+    fn run_does_not_clear_the_vault_when_the_settings_confirm_is_cancelled() {
+        let mut storage = RecordingStorage::default();
+        let item = VaultItem { id: Uuid::new_v4(), name: "GitHub".into(), username: "octocat".into(), password: "s3cr3t".into(), uri: None, notes: None };
+        vault_persistence::save(&mut storage, std::slice::from_ref(&item)).unwrap();
+
+        let mut platform = RecordingStoragePlatform {
+            display: StubDisplay { flush_count: Rc::new(RefCell::new(0)) },
+            input: QueuedInput(vec![
+                vec![NavIntent::Next, NavIntent::Next], // Home -> Settings
+                vec![NavIntent::Activate],              // push Settings
+                vec![NavIntent::Next],                  // Screen sleep -> Clear all items
+                vec![NavIntent::Activate],              // push confirm (Cancel default-focused)
+                vec![NavIntent::Activate],              // Cancel -> pop back to Settings
+            ]),
+            clock: StubClock,
+            storage: storage.clone(),
+            keyboard: RecordingKeyboard::new(true),
+            power: RecordingPower::new(false),
+        };
+        let mut app = App::new(320, 170, vec![item.clone()]);
+        let mut sync = FixedSyncSource(vec![item]);
+
+        let mut iterations = 0;
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, None, || {
+            iterations += 1;
+            iterations <= 5
+        });
+
+        assert_eq!(app.vault_items().len(), 1, "Cancel must never clear the vault");
+        assert_eq!(vault_persistence::load(&storage).len(), 1, "Cancel must never touch the persisted vault blob");
+        assert_eq!(app.navigator_depth(), 2, "Cancel must return to Settings");
     }
 }

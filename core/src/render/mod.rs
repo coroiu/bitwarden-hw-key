@@ -20,6 +20,9 @@
 //!   shared "nothing to show here" widget (icon + headline + subline),
 //!   promoted out of `credential_list_view.rs`'s content states so the
 //!   Home menu's placeholder screens can reuse it too.
+//! - [`confirm`]: [`ConfirmView`] (bead `ai-bitwarden-hw-key-gty.15`) — a
+//!   self-contained destructive-confirmation screen (headline + a wrapped
+//!   [`MenuList`]), used by the Settings screen's "Clear all items" flow.
 //! - [`screen`]: [`Screen`], one entry in the navigation stack.
 //! - [`navigator`]: [`Navigator`], owning the screen stack.
 //! - [`secret_field`]: [`SecretField`] (bead `ai-bitwarden-hw-key-0v8.6`) —
@@ -52,6 +55,7 @@
 )]
 
 pub mod chrome;
+pub mod confirm;
 pub mod framebuffer;
 pub mod list;
 pub mod menu;
@@ -63,6 +67,7 @@ pub mod theme;
 pub mod widget;
 
 pub use chrome::{compute_chrome, ChromeLayout};
+pub use confirm::ConfirmView;
 pub use framebuffer::FrameBuffer565;
 pub use list::{ListItem, VerticalList, ROW_HEIGHT};
 pub use menu::{MenuItem, MenuList};
