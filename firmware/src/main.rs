@@ -21,6 +21,19 @@
 //! honestly empty (the render pipeline stays real, the M0
 //! "empty-but-real" shell), not fake placeholder data.
 //!
+//! # Typing: BLE HID (M2 "Type it", bead ai-bitwarden-hw-key-gty.9)
+//!
+//! `board::BoardPlatform::new` (called below, right after `display`/
+//! `input` are constructed) internally initializes NimBLE and starts BLE
+//! HID advertising via `board::ble_keyboard::BleHidKeyboard::new` — the
+//! same "construct it, hand it to `BoardPlatform::new`" pattern this
+//! function already used for the `EspClock`/`NvsStorage` capabilities
+//! before this bead (unlike `display`/`input`, the keyboard capability is
+//! not a separate local variable here). BLE HID typing and the
+//! USB-Serial-JTAG vault sync above run concurrently as independent
+//! FreeRTOS tasks/peripherals, per the ADR's concurrency model — neither
+//! needs to know about the other.
+//!
 //! # Build-only
 //!
 //! This binary compiles and links for `xtensa-esp32s3-espidf`. It has not

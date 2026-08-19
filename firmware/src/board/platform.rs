@@ -1,9 +1,10 @@
 //! `BoardPlatform`: assembles the T-Embed board adapters (a
-//! `DisplaySurface`, an `InputSource`, `EspClock`, `NvsStorage`, and a
-//! `KeyboardOutput` placeholder — see `super::keyboard::UnavailableKeyboard`)
-//! into a concrete `bhk_core::platform::Platform`, so `main.rs` can hand a
-//! single value to the unified `bhk_core::run` loop — the real-target
-//! counterpart to `emulator::platform::HostPlatform`.
+//! `DisplaySurface`, an `InputSource`, `EspClock`, `NvsStorage`, and the
+//! real BLE HID `KeyboardOutput` — see
+//! `super::ble_keyboard::BleHidKeyboard`) into a concrete
+//! `bhk_core::platform::Platform`, so `main.rs` can hand a single value
+//! to the unified `bhk_core::run` loop — the real-target counterpart to
+//! `emulator::platform::HostPlatform`.
 //!
 //! Generic over `Display`/`Input` (WS5, bead ai-bitwarden-hw-key-2ox.5),
 //! mirroring `HostPlatform<D, I>`: the default build instantiates
@@ -20,8 +21,8 @@
 
 use bhk_core::platform::{DisplaySurface, InputSource, Platform};
 
+use super::ble_keyboard::BleHidKeyboard;
 use super::clock::EspClock;
-use super::keyboard::UnavailableKeyboard;
 use super::nvs_storage::NvsStorage;
 
 pub struct BoardPlatform<D: DisplaySurface, I: InputSource> {
@@ -31,16 +32,25 @@ pub struct BoardPlatform<D: DisplaySurface, I: InputSource> {
     storage: NvsStorage,
     /// The `KeyboardOutput` capability. Concrete (not a third generic
     /// parameter like `D`/`I`), mirroring `clock`/`storage` above.
-    /// [`UnavailableKeyboard`] is a placeholder — BLE HID typing isn't
-    /// implemented on real hardware yet, see bead
-    /// `ai-bitwarden-hw-key-gty.9`.
-    keyboard: UnavailableKeyboard,
+    /// [`BleHidKeyboard`] is the real BLE HID actuator (bead
+    /// `ai-bitwarden-hw-key-gty.9`), replacing the earlier
+    /// `UnavailableKeyboard` placeholder.
+    keyboard: BleHidKeyboard,
 }
 
 impl<D: DisplaySurface, I: InputSource> BoardPlatform<D, I> {
+    /// # Panics
+    ///
+    /// Panics if [`BleHidKeyboard::new`] fails to initialize NimBLE
+    /// advertising/GATT (see that constructor's `# Errors` doc) — mirrors
+    /// how `main.rs` already treats display/encoder init failures
+    /// (`St7789Surface::new(...).expect(...)`, `RotaryEncoderInput::new`'s
+    /// `?`) as unrecoverable boot failures rather than something this
+    /// board adapter can degrade gracefully around.
     #[must_use]
     pub fn new(display: D, input: I, storage: NvsStorage) -> Self {
-        Self { display, input, clock: EspClock, storage, keyboard: UnavailableKeyboard::new() }
+        let keyboard = BleHidKeyboard::new().expect("failed to initialize the BLE HID keyboard actuator");
+        Self { display, input, clock: EspClock, storage, keyboard }
     }
 }
 
@@ -49,7 +59,7 @@ impl<D: DisplaySurface, I: InputSource> Platform for BoardPlatform<D, I> {
     type Input = I;
     type Clock = EspClock;
     type Storage = NvsStorage;
-    type Keyboard = UnavailableKeyboard;
+    type Keyboard = BleHidKeyboard;
 
     fn display(&mut self) -> &mut Self::Display {
         &mut self.display
