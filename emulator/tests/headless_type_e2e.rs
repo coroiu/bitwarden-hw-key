@@ -31,24 +31,35 @@
 //!    credential list.
 //! 2. `Activate` -- the list's default-focused row 0 (our one credential)
 //!    pushes its detail view. `CredentialDetailView` defaults to focusing
-//!    its first field, USERNAME (see `credential_detail_view.rs`'s
-//!    `available_fields`, which always orders USERNAME before PASSWORD).
-//! 3. `Activate` -- opens the USERNAME field's action menu (its one row,
+//!    row 0, the item-level Autofill action (bead
+//!    `ai-bitwarden-hw-key-gty.13`) -- see `credential_detail_view.rs`'s
+//!    `detail_rows`, which always orders Autofill before every field.
+//! 3. `Next` -- moves the detail view's internal focus off Autofill, onto
+//!    USERNAME (see `available_fields`, which always orders USERNAME
+//!    before PASSWORD).
+//! 4. `Activate` -- opens the USERNAME field's action menu (its one row,
 //!    "Type username", default-focused; see `field_action_menu_screen`).
-//! 4. `Activate` -- runs "Type username": emits an `OutputRequest::TypeText`
+//! 5. `Activate` -- runs "Type username": emits an `OutputRequest::TypeText`
 //!    carrying the credential's username, which `run`'s `Action::Emit`
 //!    drain forwards to `platform.keyboard().type_text()`.
-//! 5. `Back` -- cancels back out of the (not-yet-auto-dismissing per bead
+//! 6. `Back` -- cancels back out of the (not-yet-auto-dismissing per bead
 //!    `ai-bitwarden-hw-key-gty.7`) USERNAME menu to the detail view, focus
 //!    still on USERNAME.
-//! 6. `Next` -- moves the detail view's internal field focus from
+//! 7. `Next` -- moves the detail view's internal field focus from
 //!    USERNAME to PASSWORD.
-//! 7. `Activate` -- opens the PASSWORD field's action menu; per
+//! 8. `Activate` -- opens the PASSWORD field's action menu; per
 //!    `field_action_menu_screen`, row 0 ("Reveal", the safe row) is
 //!    default-focused, *not* "Type password".
-//! 8. `Next` -- moves the PASSWORD menu's own selection from "Reveal"
+//! 9. `Next` -- moves the PASSWORD menu's own selection from "Reveal"
 //!    (row 0) to "Type password" (row 1).
-//! 9. `Activate` -- runs "Type password": emits the credential's password.
+//! 10. `Activate` -- runs "Type password": emits the credential's password.
+//!
+//! A sibling test below,
+//! `autofill_types_username_tab_password_as_one_atomic_sequence_over_http`
+//! (bead `ai-bitwarden-hw-key-gty.13`), instead stops at step 2 and
+//! immediately `Activate`s the default-focused Autofill row, asserting the
+//! single atomic `Sequence[Type(username), Key(Tab), Type(password)]` this
+//! produces.
 //!
 //! This exact sequence is cross-checked against
 //! `credential_detail_view.rs`'s `field_action_menu_tests` module (which
@@ -67,7 +78,7 @@ use std::time::Duration;
 
 use bhk_core::{run, App, SyncSource};
 use emulator::desktop::{DesktopStorage, PushSyncSource, SyncServer};
-use emulator::platform::{FileStorage, HostPlatform, HttpInput, SharedCapturingKeyboard, SharedHeadlessSurface};
+use emulator::platform::{FileStorage, HostPlatform, HttpInput, SharedCapturingKeyboard, SharedHeadlessSurface, TypedStep};
 use push_protocol::{Credential, SyncRequest};
 use uuid::Uuid;
 
@@ -159,11 +170,11 @@ fn drive_one_frame(platform: &mut HostPlatform<SharedHeadlessSurface, HttpInput>
     });
 }
 
-/// Reads back the captured typed strings via `GET /api/typed`, in order.
-fn typed(addr: SocketAddr) -> Vec<String> {
+/// Reads back the captured typed steps via `GET /api/typed`, in order.
+fn typed(addr: SocketAddr) -> Vec<TypedStep> {
     let (status, body) = get(addr, "/api/typed");
     assert_eq!(status, 200, "GET /api/typed did not succeed: {}", String::from_utf8_lossy(&body));
-    serde_json::from_slice(&body).expect("body is a JSON array of strings")
+    serde_json::from_slice(&body).expect("body is a JSON array of typed steps")
 }
 
 fn known_credential() -> Credential {
@@ -225,49 +236,117 @@ fn typing_a_synced_credentials_username_and_password_through_the_full_nav_path_i
     inject(addr, "Activate");
     drive_one_frame(&mut platform, &mut app, &mut sync_source);
 
-    // 2) Vault -> credential detail (USERNAME focused by default)
+    // 2) Vault -> credential detail (Autofill focused by default, bead
+    // ai-bitwarden-hw-key-gty.13)
     inject(addr, "Activate");
     drive_one_frame(&mut platform, &mut app, &mut sync_source);
 
-    // 3) USERNAME field -> its action menu ("Type username", its only row,
+    // 3) Move focus off Autofill, onto USERNAME.
+    inject(addr, "Next");
+    drive_one_frame(&mut platform, &mut app, &mut sync_source);
+
+    // 4) USERNAME field -> its action menu ("Type username", its only row,
     // default-focused)
     inject(addr, "Activate");
     drive_one_frame(&mut platform, &mut app, &mut sync_source);
 
-    // 4) Run "Type username" -- emits the known username.
+    // 5) Run "Type username" -- emits the known username.
     inject(addr, "Activate");
     drive_one_frame(&mut platform, &mut app, &mut sync_source);
 
     assert_eq!(
         typed(addr),
-        vec![KNOWN_USERNAME.to_string()],
+        vec![TypedStep::Type { text: KNOWN_USERNAME.to_string() }],
         "the USERNAME field's 'Type username' row must emit exactly the synced username"
     );
 
-    // 5) Cancel back out of the USERNAME menu to the detail view.
+    // 6) Cancel back out of the USERNAME menu to the detail view.
     inject(addr, "Back");
     drive_one_frame(&mut platform, &mut app, &mut sync_source);
 
-    // 6) Move field focus from USERNAME to PASSWORD.
+    // 7) Move field focus from USERNAME to PASSWORD.
     inject(addr, "Next");
     drive_one_frame(&mut platform, &mut app, &mut sync_source);
 
-    // 7) PASSWORD field -> its action menu ("Reveal" row 0 default-focused,
+    // 8) PASSWORD field -> its action menu ("Reveal" row 0 default-focused,
     // "Type password" row 1).
     inject(addr, "Activate");
     drive_one_frame(&mut platform, &mut app, &mut sync_source);
 
-    // 8) Move the menu's own selection onto "Type password".
+    // 9) Move the menu's own selection onto "Type password".
     inject(addr, "Next");
     drive_one_frame(&mut platform, &mut app, &mut sync_source);
 
-    // 9) Run "Type password" -- emits the known password.
+    // 10) Run "Type password" -- emits the known password.
     inject(addr, "Activate");
     drive_one_frame(&mut platform, &mut app, &mut sync_source);
 
     assert_eq!(
         typed(addr),
-        vec![KNOWN_USERNAME.to_string(), KNOWN_PASSWORD.to_string()],
+        vec![TypedStep::Type { text: KNOWN_USERNAME.to_string() }, TypedStep::Type { text: KNOWN_PASSWORD.to_string() }],
         "both the username and password must have been captured, in emission order, byte-exact"
+    );
+}
+
+/// The Autofill counterpart to the per-field test above (bead
+/// `ai-bitwarden-hw-key-gty.13`): from the same detail-view entry point,
+/// stops at step 2 (Autofill focused by default) and immediately
+/// `Activate`s it, asserting the single atomic
+/// `Sequence[Type(username), Key(Tab), Type(password)]` this produces --
+/// not three separate menu trips.
+#[test]
+fn autofill_types_username_tab_password_as_one_atomic_sequence_over_http() {
+    let storage_backend = Arc::new(Mutex::new(DesktopStorage::new().expect("open credential storage")));
+    let mut server = SyncServer::new("127.0.0.1:0", storage_backend).expect("start SyncServer on an ephemeral port");
+    let addr = server.local_addr();
+    let credentials_ref = server.get_credentials_ref();
+    let input_queue = server.get_input_queue_ref();
+
+    let surface = SharedHeadlessSurface::new();
+    server.set_screenshot_surface(surface.handle());
+
+    let keyboard = SharedCapturingKeyboard::new();
+    server.set_typed_keyboard(keyboard.handle());
+
+    spawn_server(server);
+
+    let sync_request = SyncRequest { credentials: vec![known_credential()] };
+    let mut cbor_body = Vec::new();
+    ciborium::into_writer(&sync_request, &mut cbor_body).expect("CBOR-encode the seed SyncRequest");
+    let (status, body) = post(addr, "/api/sync", &cbor_body);
+    assert_eq!(status, 200, "POST /api/sync did not succeed: {}", String::from_utf8_lossy(&body));
+
+    let mut sync_source = PushSyncSource::new(credentials_ref);
+    let initial_items = sync_source.sync().expect("PushSyncSource::sync is Infallible");
+    assert_eq!(initial_items.len(), 1, "the seeded credential must already be visible to the app's sync source");
+
+    let kv_storage_path = std::env::temp_dir().join(format!("bhk-headless-autofill-e2e-test-{}.json", Uuid::new_v4()));
+    let kv_storage = FileStorage::new(kv_storage_path).expect("open a temp kv store");
+    let mut platform = HostPlatform::new(surface, HttpInput::new(input_queue), kv_storage, keyboard);
+    let mut app = App::new(WIDTH, HEIGHT, initial_items);
+
+    // Frame 0: initial render of the Home root screen (no input yet).
+    drive_one_frame(&mut platform, &mut app, &mut sync_source);
+
+    // 1) Home -> Vault
+    inject(addr, "Activate");
+    drive_one_frame(&mut platform, &mut app, &mut sync_source);
+
+    // 2) Vault -> credential detail (Autofill focused by default)
+    inject(addr, "Activate");
+    drive_one_frame(&mut platform, &mut app, &mut sync_source);
+
+    // 3) Run Autofill -- one atomic Sequence, no menu trip.
+    inject(addr, "Activate");
+    drive_one_frame(&mut platform, &mut app, &mut sync_source);
+
+    assert_eq!(
+        typed(addr),
+        vec![
+            TypedStep::Type { text: KNOWN_USERNAME.to_string() },
+            TypedStep::Key { key: "Tab".to_string() },
+            TypedStep::Type { text: KNOWN_PASSWORD.to_string() },
+        ],
+        "Autofill must emit exactly one Sequence[Type(username), Key(Tab), Type(password)] over the real HTTP/App/run-loop path"
     );
 }

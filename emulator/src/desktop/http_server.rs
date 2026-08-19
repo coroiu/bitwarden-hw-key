@@ -281,15 +281,19 @@ impl SyncServer {
         }
     }
 
-    /// `GET /api/typed`: returns, as a JSON array of strings, every
-    /// `type_text` request's text captured so far by the registered
-    /// `CapturingKeyboard` (see `set_typed_keyboard`), in the order it was
-    /// typed — the M2 analog of `GET /api/screenshot` for sync, and the
-    /// headless assertion point bead `ai-bitwarden-hw-key-gty.6`'s e2e test
-    /// checks against. Responds 404 if no sink is registered (should not
-    /// happen in practice — `main.rs` registers one in both run modes —
-    /// but tests exercise the case where it wasn't wired up, exactly as
-    /// `handle_screenshot` does for its own surface).
+    /// `GET /api/typed`: returns, as a JSON array of
+    /// `emulator::platform::TypedStep` (`{"kind":"Type","text":"..."}` /
+    /// `{"kind":"Key","key":"Tab"}`), every step captured so far by the
+    /// registered `CapturingKeyboard` (see `set_typed_keyboard`), in the
+    /// order it was typed — the M2 analog of `GET /api/screenshot` for
+    /// sync, and the headless assertion point beads
+    /// `ai-bitwarden-hw-key-gty.6`/`gty.13`'s e2e tests check against (a
+    /// plain per-field `TypeText` becomes one `Type` step; an Autofill
+    /// `Sequence` becomes several, e.g. `Type`/`Key`/`Type`). Responds 404
+    /// if no sink is registered (should not happen in practice — `main.rs`
+    /// registers one in both run modes — but tests exercise the case where
+    /// it wasn't wired up, exactly as `handle_screenshot` does for its own
+    /// surface).
     ///
     /// Deliberately exact-bytes, not redacted: this is a test-only,
     /// in-memory, localhost-only capture buffer (see this module's own

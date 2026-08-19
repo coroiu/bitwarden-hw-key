@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use bhk_core::platform::{HidLinkState, KeyboardOutput, OutputRequest, OutputRequestBody};
 use emulator::desktop::{DesktopStorage, SyncServer};
-use emulator::platform::SharedCapturingKeyboard;
+use emulator::platform::{SharedCapturingKeyboard, TypedStep};
 
 /// Sends a minimal HTTP/1.1 request over a raw socket and returns
 /// `(status_code, body)`. Mirrors `headless_http_drive.rs`'s helper of the
@@ -79,7 +79,7 @@ fn typed_text_captured_through_the_keyboard_sink_is_observable_over_http_in_orde
     // different states (see the sibling 404 test below).
     let (status, body) = get(addr, "/api/typed");
     assert_eq!(status, 200);
-    assert_eq!(serde_json::from_slice::<Vec<String>>(&body).unwrap(), Vec::<String>::new());
+    assert_eq!(serde_json::from_slice::<Vec<TypedStep>>(&body).unwrap(), Vec::<TypedStep>::new());
 
     // Exercise the exact same call shape `bhk_core::run::run`'s
     // `Action::Emit` drain uses (`platform.keyboard().type_text(request)`)
@@ -90,8 +90,12 @@ fn typed_text_captured_through_the_keyboard_sink_is_observable_over_http_in_orde
 
     let (status, body) = get(addr, "/api/typed");
     assert_eq!(status, 200, "GET /api/typed did not succeed: {}", String::from_utf8_lossy(&body));
-    let typed: Vec<String> = serde_json::from_slice(&body).expect("body is a JSON array of strings");
-    assert_eq!(typed, vec!["hunter2".to_string(), "carol@example.com".to_string()], "captured text must be exact and ordered");
+    let typed: Vec<TypedStep> = serde_json::from_slice(&body).expect("body is a JSON array of typed steps");
+    assert_eq!(
+        typed,
+        vec![TypedStep::Type { text: "hunter2".to_string() }, TypedStep::Type { text: "carol@example.com".to_string() }],
+        "captured text must be exact and ordered"
+    );
 }
 
 #[test]
