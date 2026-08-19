@@ -2,7 +2,7 @@
 
 High-level vision and milestones for the Bitwarden Hardware Key proof-of-concept.
 
-**Last Updated**: 2026-08-18 (M1.5 Phase 2 COMPLETE & ON-HARDWARE ACCEPTED: WS6b acceptance runbook all 7 steps green; epic ai-bitwarden-hw-key-2ox CLOSED; ready for M2; follow-ups cts/zmu/z5u/7ta open)
+**Last Updated**: 2026-08-19 (M2 CORE HARDWARE-PROVEN: BLE HID typing + autofill verified on T-Embed CC1101; gty.9 + gty.13 merged; remaining M2: gty.10/11/12; next-steps tranche: deep-sleep + vault-persistence + pairing bonding)
 
 ## Project Vision
 
@@ -136,12 +136,49 @@ All workstreams delivering the core goal are MERGED and hardware-confirmed on th
 
 **Decision**: [2026-08-12-web-companion-local-server.md](./decisions/2026-08-12-web-companion-local-server.md)
 
-### M2: Type it (portable vault payoff)
-- **Credential output over BLE HID** (DECIDED 2026-08-17). Rationale: USB HID requires TinyUSB and the irreversible USB_PHY_SEL eFuse burn, losing the normal flash/monitor development path on the board (see [2026-08-17-phase2-usb-transport-jtag-first.md](./decisions/2026-08-17-phase2-usb-transport-jtag-first.md)). BLE HID avoids this entirely. Important consequence: Phase 2 USB-Serial-JTAG sync transport is now durable (vault sync over USB-serial and typing over BLE are independent transports with no shared-PHY conflict), rather than a temporary bridge to a TinyUSB composite. Note: for historical context, earlier drafts considered USB HID the primary demo path; that was before the eFuse irreversibility became clear.
+### M2: Type it (portable vault payoff) [CORE PROVEN ON HARDWARE]
+
+**Status (2026-08-19): CORE COMPLETE & ON-HARDWARE VERIFIED.**
+- **BLE HID typing** (PROVEN 2026-08-19): Real credential typed over BLE onto a Mac text field from the physical T-Embed CC1101. Merged: gty.9 (real `BLEHIDDevice` actuator + typing worker + PSRAM enablement). Hardware lesson: BLE overran internal DRAM; fixed via 8MB octal PSRAM routing + custom 3M partition table.
+- **Autofill action** (PROVEN 2026-08-19): Default-focused button emits atomic `Sequence([Type(username), Tab, Type(password)])`. Verified on hardware. Merged: gty.13 (detail-page UX redesign + new menu.rs component).
+
+**Architecture & Transport (DECIDED 2026-08-17):**
+- **Credential output over BLE HID** (DECIDED). Rationale: USB HID requires TinyUSB and the irreversible USB_PHY_SEL eFuse burn, losing the normal flash/monitor development path on the board (see [2026-08-17-phase2-usb-transport-jtag-first.md](./decisions/2026-08-17-phase2-usb-transport-jtag-first.md)). BLE HID avoids this entirely. Important consequence: Phase 2 USB-Serial-JTAG sync transport is now durable (vault sync over USB-serial and typing over BLE are independent transports with no shared-PHY conflict), rather than a temporary bridge to a TinyUSB composite. Note: for historical context, earlier drafts considered USB HID the primary demo path; that was before the eFuse irreversibility became clear.
 - **Pairing and bonding** are part of M2 (hard prerequisite for typing to work end-to-end). Basic unhardened pairing and NimBLE LTK persistence via NVS are in-scope. Only hardening (flash-encrypted bond store, polished reconnection UX, security audit) is deferred to M4. See [2026-08-18-m2-ble-hid-output-seam.md](./decisions/2026-08-18-m2-ble-hid-output-seam.md).
 - Companion app continues to push fresh vault data as needed.
 - Desktop simulation of typing for the emulated run modes.
-- *Done when:* unlock, browse, type a credential into a real login form, end to end. This is the demo.
+
+**Remaining M2 Work (Hardware-Gated):**
+- **gty.10**: Pairing/bonding + LTK persistence + mark-active device + GAP device-name fix (shows "nimble", cosmetic fix).
+- **gty.11**: iOS RPA + cross-platform "type into a real login form" acceptance. Includes agent-automation investigation.
+- **gty.12** (P3): Optional serial verify-echo.
+
+**Known Parked (Future):**
+- **gty.14 (Parked)**: US-keyboard-layout-only limitation. Layout-selection multi-table is the documented future path. US is sufficient for PoC.
+- **Agent-automation investigation**: Agent inject-nav did not drive Type action on hardware (manual encoder nav works); flag for gty.11.
+
+**M2 Definition:** *Done when:* unlock, browse, type a credential (via Autofill or per-field Type) into a real login form, end to end. This is the core demo. Remaining items refine the experience (pairing UX, multi-device, cross-platform testing).
+
+### M2.5: Priority Hardening Sequence (Gates M3)
+
+**Ordered (Andreas 2026-08-19):**
+
+1. **Deep Sleep Power Management** (bead `ai-bitwarden-hw-key-194`, Ada designing)
+   - Settings toggle to enable/disable; screensaver toggle drives the setting; auto-disable on USB power.
+   - Couples with idle-screensaver epic `dje` (WS1+WS2 merged, WS3 pending).
+   - Extends battery life; PoC-critical for untethered demos.
+
+2. **BLE Paired-Device Persistence & Mark-Active** (gty.10)
+   - Store LTK and paired-device set via NVS; mark one device as active for typing.
+   - Basic bonding UX (on-screen passkey during pairing).
+   - Hard prerequisite for functional multi-device support.
+
+3. **Vault-Item Persistence & Settings "Clear All"** (bead `ai-bitwarden-hw-key-dh9`, Ada scoping)
+   - Persist decrypted vault items across reboot; add Settings view with "clear all" option.
+   - **SECURITY DECISION PENDING (Andreas):** Current trust model = RAM-only, zeroize on lock. Persisting at rest changes the model. Options: plaintext NVS, HW-encrypted NVS (AES OTP-burned), PIN-encrypted. Lean toward at least HW-encrypted NVS as the minimum bar for a demo. Ada to scope all three; Andreas to decide.
+   - Essential for untethered demo flow (device retains vault without re-sync).
+
+**Unblocks M3** once this sequence completes.
 
 ### M3: FIDO2 / passkeys (second capability)
 - CTAP2 over the chosen transport; PIN / user-verification UX reimagined for color + encoder.
