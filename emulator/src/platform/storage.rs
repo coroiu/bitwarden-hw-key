@@ -126,6 +126,16 @@ impl Storage for FileStorage {
         self.entries.insert(key.to_string(), value);
         self.persist()
     }
+
+    /// Overrides `Storage::remove`'s default ("overwrite with an empty
+    /// blob") to actually drop the map entry -- added for bead
+    /// `ai-bitwarden-hw-key-dh9` (`vault_persistence::clear_all`) so a
+    /// "clear all items" doesn't leave a phantom empty-array entry in
+    /// `kv_store.json` forever.
+    fn remove(&mut self, key: &str) -> Result<(), Self::Error> {
+        self.entries.remove(key);
+        self.persist()
+    }
 }
 
 #[cfg(test)]
@@ -177,6 +187,32 @@ mod tests {
         storage.set("k", vec![1]).unwrap();
         storage.set("k", vec![2, 2]).unwrap();
         assert_eq!(storage.get("k"), Some(vec![2, 2]));
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn remove_drops_the_key_entirely_not_just_its_value() {
+        let path = temp_path("remove");
+        let mut storage = FileStorage::new(&path).unwrap();
+        storage.set("k", vec![1, 2, 3]).unwrap();
+
+        storage.remove("k").unwrap();
+
+        assert_eq!(storage.get("k"), None);
+        // And it stays gone across a reopen, not just in the in-memory cache.
+        let reopened = FileStorage::new(&path).unwrap();
+        assert_eq!(reopened.get("k"), None);
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn remove_on_a_missing_key_is_a_harmless_no_op() {
+        let path = temp_path("remove-missing");
+        let mut storage = FileStorage::new(&path).unwrap();
+
+        storage.remove("nope").unwrap();
+
+        assert_eq!(storage.get("nope"), None);
         fs::remove_file(&path).ok();
     }
 }

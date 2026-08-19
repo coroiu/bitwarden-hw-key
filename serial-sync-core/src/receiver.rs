@@ -180,6 +180,28 @@ impl SerialSyncReceiver {
         self.vault.clone()
     }
 
+    /// Overwrites the shared vault handle with `credentials`, without
+    /// going through the wire protocol at all. Added for bead
+    /// `ai-bitwarden-hw-key-dh9`: firmware's `main` calls this right
+    /// after construction, seeding a freshly-built receiver with a
+    /// vault loaded from `bhk_core::vault_persistence` (NVS) *before*
+    /// building a `SerialSyncSource` from [`Self::vault_ref`] -- so a
+    /// cold boot's very first `SyncSource::sync()` (and thus `App::new`'s
+    /// `initial_items`) reflects last-known-good, persisted data instead
+    /// of always starting empty. See `bhk_core::vault_persistence`'s
+    /// module doc ("Boot-seeding, not just `App::new`'s `initial_items`")
+    /// for why seeding here, rather than only passing loaded items to
+    /// `App::new`, is required for correctness.
+    ///
+    /// Nothing prevents calling this after wire traffic has already
+    /// landed (the `Mutex` makes it safe regardless), but doing so would
+    /// just discard that real sync's result -- the only sequencing that
+    /// makes sense is calling this once, before any bytes are fed to
+    /// [`Self::feed`].
+    pub fn seed_vault(&mut self, credentials: Vec<Credential>) {
+        *self.vault.lock().unwrap() = credentials;
+    }
+
     /// Feeds newly-received bytes into the decoder and returns every reply
     /// this call produced (zero, one, or more -- a single `feed` can, for
     /// example, both complete a stalled transfer's timeout check and decode
@@ -443,6 +465,50 @@ mod tests {
         let end = SyncEnd { crc32_of_whole_blob: device_link::crc32(&blob) };
         wire.extend_from_slice(&encode_frame(MessageType::SyncEnd, 0, &to_cbor(&end).unwrap()).unwrap());
         (wire, blob)
+    }
+
+    #[test]
+    fn seed_vault_makes_credentials_visible_via_vault_ref_without_any_wire_traffic() {
+        let mut receiver = SerialSyncReceiver::new(descriptor());
+        assert!(receiver.vault_ref().lock().unwrap().is_empty());
+
+        let seeded = vec![Credential {
+            id: Uuid::new_v4(),
+            name: "Persisted".to_string(),
+            username: "user@example.com".to_string(),
+            password: "hunter2".to_string(),
+            uri: None,
+            notes: None,
+        }];
+        receiver.seed_vault(seeded.clone());
+
+        let vault = receiver.vault_ref();
+        let credentials = vault.lock().unwrap();
+        assert_eq!(credentials.len(), 1);
+        assert_eq!(credentials[0].name, "Persisted");
+    }
+
+    #[test]
+    fn a_real_sync_after_seeding_replaces_the_seeded_credentials() {
+        let mut receiver = SerialSyncReceiver::new(descriptor());
+        receiver.seed_vault(vec![Credential {
+            id: Uuid::new_v4(),
+            name: "Seeded".to_string(),
+            username: "user@example.com".to_string(),
+            password: "hunter2".to_string(),
+            uri: None,
+            notes: None,
+        }]);
+
+        let request = sample_request(2);
+        let (wire, _blob) = encode_sync_wire(&request, 32);
+        let replies = receiver.feed(&wire, Instant::now());
+
+        assert!(matches!(replies[0], SyncReply::Ack(_)));
+        let vault = receiver.vault_ref();
+        let credentials = vault.lock().unwrap();
+        assert_eq!(credentials.len(), 2, "a real sync must fully replace the seeded placeholder data");
+        assert_eq!(credentials[0].name, "Service 0");
     }
 
     #[test]

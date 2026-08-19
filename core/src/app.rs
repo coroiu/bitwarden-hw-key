@@ -213,6 +213,19 @@ impl App {
         self.store.borrow().status().cloned()
     }
 
+    /// A snapshot of the current vault items. Added for bead
+    /// `ai-bitwarden-hw-key-dh9`: `crate::run::run` calls this (only when
+    /// [`App::step`] reports the item set changed) to get the `Vec` it
+    /// hands to `crate::vault_persistence::save`. Cloned rather than
+    /// borrowed: that call only happens on an actual change (rare
+    /// relative to the per-frame poll rate `step` runs at), so the clone
+    /// cost is immaterial, and it avoids threading a `Ref` guard's
+    /// lifetime out through `run`'s call site.
+    #[must_use]
+    pub fn vault_items(&self) -> Vec<VaultItem> {
+        self.store.borrow().items().to_vec()
+    }
+
     /// The current keyboard-output link state, as last published by
     /// [`App::set_link_state`] — `HidLinkState::Unavailable` if `run` has
     /// never called it yet. Exposed for tests/diagnostics (mirrors
@@ -293,17 +306,32 @@ impl App {
     /// A sync error does not clear previously known items (the
     /// last-known-good list keeps rendering); it only updates the derived
     /// `SyncStatus` to `Error`.
-    pub fn step<S: SyncSource>(&mut self, sync: &mut S)
+    ///
+    /// Returns whether the vault's *item set* specifically changed (as
+    /// opposed to only the derived `SyncStatus`) — added for bead
+    /// `ai-bitwarden-hw-key-dh9`: `crate::run::run` uses this as the
+    /// trigger to persist the vault via `crate::vault_persistence::save`,
+    /// so a sync error (which never changes items) or a no-op poll (the
+    /// common case — `sync()` runs every frame) never causes a spurious
+    /// flash write.
+    pub fn step<S: SyncSource>(&mut self, sync: &mut S) -> bool
     where
         S::Error: std::fmt::Display,
     {
-        let changed = match sync.sync() {
-            Ok(items) => self.store.borrow_mut().apply_sync_ok(items),
-            Err(error) => self.store.borrow_mut().apply_sync_err(error.to_string()),
+        let (items_changed, any_changed) = match sync.sync() {
+            Ok(items) => {
+                let (items_changed, status_changed) = self.store.borrow_mut().apply_sync_ok(items);
+                (items_changed, items_changed || status_changed)
+            }
+            Err(error) => {
+                let status_changed = self.store.borrow_mut().apply_sync_err(error.to_string());
+                (false, status_changed)
+            }
         };
-        if changed {
+        if any_changed {
             self.dirty = true;
         }
+        items_changed
     }
 
     /// Whether [`App::render`] would draw something different from the

@@ -33,3 +33,49 @@ impl ToVaultItem for Credential {
         }
     }
 }
+
+/// The reverse of [`ToVaultItem::to_vault_item`]: `VaultItem ->
+/// Credential`. Added for bead `ai-bitwarden-hw-key-dh9`, whose only
+/// caller is `main.rs`'s boot-time seeding of `SyncServer`'s shared
+/// credential handle from `bhk_core::vault_persistence::load` (converting
+/// the persisted, platform-agnostic `VaultItem`s back into the wire/
+/// dev-aid-storage `Credential` shape `PushSyncSource`/`SyncServer`
+/// operate on) -- see that module's doc comment ("Boot-seeding, not just
+/// `App::new`'s `initial_items`") for why this seeding step exists at
+/// all. A free function, not a second trait impl, since `From`/`Into`
+/// between two foreign types would violate the orphan rule the same way
+/// `ToVaultItem`'s own doc comment explains for the opposite direction.
+#[must_use]
+pub fn vault_item_to_credential(item: &VaultItem) -> Credential {
+    Credential {
+        id: item.id,
+        name: item.name.clone(),
+        username: item.username.clone(),
+        password: item.password.clone(),
+        uri: item.uri.clone(),
+        notes: item.notes.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn vault_item_to_credential_round_trips_through_to_vault_item() {
+        let item = VaultItem {
+            id: Uuid::new_v4(),
+            name: "GitHub".to_string(),
+            username: "octocat".to_string(),
+            password: "s3cr3t".to_string(),
+            uri: Some("https://github.com".to_string()),
+            notes: Some("work account".to_string()),
+        };
+
+        let credential = vault_item_to_credential(&item);
+        let round_tripped = credential.to_vault_item();
+
+        assert_eq!(round_tripped, item);
+    }
+}

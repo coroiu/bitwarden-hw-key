@@ -117,8 +117,9 @@
 use std::time::Duration;
 
 use crate::app::App;
-use crate::platform::{Clock, DisplayPower, DisplaySurface, HidLinkState, InputSource, KeyboardOutput, Platform, PowerControl};
+use crate::platform::{Clock, DisplayPower, DisplaySurface, HidLinkState, InputSource, KeyboardOutput, Platform, PowerControl, Storage};
 use crate::sync_source::SyncSource;
+use crate::vault_persistence;
 
 /// Rolling-average frame-timing accumulator, active only behind the
 /// off-by-default `frame-timing` feature (bead ai-bitwarden-hw-key-ego).
@@ -292,6 +293,24 @@ impl FrameTiming {
 /// IdlePowerSetting` (its `idle_timeout()`/`deep_sleep_timeout()`
 /// methods) rather than deciding them independently — see that type's doc
 /// comment for why enabling/disabling the screensaver couples the two.
+///
+/// # Vault persistence (bead `ai-bitwarden-hw-key-194`'s follow-up,
+/// `ai-bitwarden-hw-key-dh9`)
+///
+/// Every iteration, after `app.step(sync)`, `run` checks that call's
+/// return value (whether the vault's item set itself changed — see
+/// `App::step`'s doc comment). Only on `true` does it call
+/// `crate::vault_persistence::save(platform.storage(), &app.
+/// vault_items())`, persisting the freshly-synced vault so it survives a
+/// reboot without a re-sync. This is unconditional (no setting gates it,
+/// unlike the idle-power tiers above) and independent of `PowerState` —
+/// it runs even while blanked, mirroring `app.step` itself. A save
+/// failure is logged (`<P::Storage as Storage>::Error: Debug`, added
+/// below for exactly this) and otherwise ignored, per the same
+/// device-specific-errors-stay-out-of-the-core-loop posture as
+/// `FlushErrorTracker` above — there is nothing more this loop could do
+/// about a failed flash write than log it and keep serving the
+/// (unpersisted, but still correct in RAM) vault this frame.
 pub fn run<P: Platform, S: SyncSource>(
     platform: &mut P,
     app: &mut App,
@@ -303,6 +322,7 @@ pub fn run<P: Platform, S: SyncSource>(
 ) where
     S::Error: std::fmt::Display,
     <P::Display as DisplaySurface>::Error: core::fmt::Debug,
+    <P::Storage as Storage>::Error: core::fmt::Debug,
 {
     #[cfg(feature = "frame-timing")]
     let mut frame_timing = FrameTiming::new();
@@ -407,7 +427,17 @@ pub fn run<P: Platform, S: SyncSource>(
         // blanked does not wake the display (only user input does, per
         // the branch above), but it must still be reflected once the
         // display wakes — see the render+flush gate just below.
-        app.step(sync);
+        //
+        // `true` means the vault's item set itself changed (bead
+        // ai-bitwarden-hw-key-dh9, see `App::step`'s doc comment) -- the
+        // trigger to persist it, independent of `power_state`/`dirty`
+        // (a sync landing while blanked must still be saved, even though
+        // it isn't rendered until the next wake).
+        if app.step(sync) {
+            if let Err(error) = vault_persistence::save(platform.storage(), &app.vault_items()) {
+                log::warn!("failed to persist synced vault to storage: {error:?}");
+            }
+        }
 
         // Blanked while `Asleep`: skip render+flush entirely rather than
         // rendering into a framebuffer nothing will show. `app.dirty()`
@@ -1505,5 +1535,131 @@ mod tests {
             1,
             "a no-op host stub keeps returning from enter_deep_sleep, unlike real hardware -- run must still guard against firing on every later iteration"
         );
+    }
+
+    // Bead ai-bitwarden-hw-key-dh9: `run`'s vault-persistence hook (see
+    // this function's own "# Vault persistence" doc section). These
+    // tests use a dedicated `RecordingStorage` (a real, inspectable
+    // in-memory map, unlike `StubStorage`'s discard-everything `get`)
+    // rather than `recording_platform`'s `RecordingSetup` -- that helper
+    // hardcodes `StubStorage`, and every *other* test in this module
+    // relies on it being a total no-op, so a shared, storage-aware
+    // variant isn't worth introducing just for these two tests.
+
+    /// A `Storage` double that actually stores what it's given (a real
+    /// `HashMap`, `Rc<RefCell<_>>`-shared so a test can inspect it after
+    /// `platform` has been moved into `run`) and counts `set` calls --
+    /// proves both *that* a save happened and *how many times*.
+    #[derive(Clone, Default)]
+    struct RecordingStorage {
+        entries: Rc<RefCell<std::collections::HashMap<String, Vec<u8>>>>,
+        set_calls: Rc<Cell<u32>>,
+    }
+    impl crate::platform::Storage for RecordingStorage {
+        type Error = Infallible;
+        fn get(&self, key: &str) -> Option<Vec<u8>> {
+            self.entries.borrow().get(key).cloned()
+        }
+        fn set(&mut self, key: &str, value: Vec<u8>) -> Result<(), Self::Error> {
+            self.set_calls.set(self.set_calls.get() + 1);
+            self.entries.borrow_mut().insert(key.to_string(), value);
+            Ok(())
+        }
+    }
+
+    /// Mirrors `StubPlatform`, but with `RecordingStorage` in place of
+    /// `StubStorage` -- the one field these persistence tests actually
+    /// need to inspect; every other capability is the same harmless stub
+    /// every other test in this module already uses.
+    struct RecordingStoragePlatform {
+        display: StubDisplay,
+        input: QueuedInput,
+        clock: StubClock,
+        storage: RecordingStorage,
+        keyboard: RecordingKeyboard,
+        power: RecordingPower,
+    }
+    impl Platform for RecordingStoragePlatform {
+        type Display = StubDisplay;
+        type Input = QueuedInput;
+        type Clock = StubClock;
+        type Storage = RecordingStorage;
+        type Keyboard = RecordingKeyboard;
+        type Power = RecordingPower;
+
+        fn display(&mut self) -> &mut Self::Display {
+            &mut self.display
+        }
+        fn input(&mut self) -> &mut Self::Input {
+            &mut self.input
+        }
+        fn clock(&self) -> &Self::Clock {
+            &self.clock
+        }
+        fn keyboard(&mut self) -> &mut Self::Keyboard {
+            &mut self.keyboard
+        }
+        fn storage(&mut self) -> &mut Self::Storage {
+            &mut self.storage
+        }
+        fn power(&mut self) -> &mut Self::Power {
+            &mut self.power
+        }
+    }
+
+    #[test]
+    fn run_persists_the_vault_to_storage_when_the_synced_item_set_changes() {
+        let storage = RecordingStorage::default();
+        let mut platform = RecordingStoragePlatform {
+            display: StubDisplay { flush_count: Rc::new(RefCell::new(0)) },
+            input: QueuedInput(vec![Vec::new(); 2]),
+            clock: StubClock,
+            storage: storage.clone(),
+            keyboard: RecordingKeyboard::new(true),
+            power: RecordingPower::new(false),
+        };
+        let mut app = App::new(320, 170, Vec::new());
+        let item = VaultItem { id: Uuid::new_v4(), name: "GitHub".into(), username: "octocat".into(), password: "s3cr3t".into(), uri: None, notes: None };
+        // Iteration 1: still empty (matches `App::new`'s initial empty
+        // store) -- no items change. Iteration 2: a real item lands.
+        let mut sync = ScriptedSyncSource(std::collections::VecDeque::from(vec![Vec::new(), vec![item.clone()]]));
+
+        let mut iterations = 0;
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, None, || {
+            iterations += 1;
+            iterations <= 2
+        });
+
+        assert_eq!(storage.set_calls.get(), 1, "exactly one save, for the one iteration that actually changed the item set");
+        let persisted = crate::vault_persistence::load(&storage);
+        assert_eq!(persisted, vec![item], "the persisted blob must decode back to exactly the newly-synced items");
+    }
+
+    #[test]
+    fn run_never_writes_to_storage_when_the_synced_item_set_never_changes() {
+        let storage = RecordingStorage::default();
+        let item = VaultItem { id: Uuid::new_v4(), name: "GitHub".into(), username: "octocat".into(), password: "s3cr3t".into(), uri: None, notes: None };
+        let mut platform = RecordingStoragePlatform {
+            display: StubDisplay { flush_count: Rc::new(RefCell::new(0)) },
+            input: QueuedInput(vec![Vec::new(); 5]),
+            clock: StubClock,
+            storage: storage.clone(),
+            keyboard: RecordingKeyboard::new(true),
+            power: RecordingPower::new(false),
+        };
+        // Seeded with the SAME item `FixedSyncSource` reports every
+        // iteration -- `sync()` is polled every frame per its own doc
+        // comment, so an unchanging vault must never repeatedly hit
+        // storage (flash wear on real NVS).
+        let mut app = App::new(320, 170, vec![item.clone()]);
+        let mut sync = FixedSyncSource(vec![item]);
+
+        let mut iterations = 0;
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, None, || {
+            iterations += 1;
+            iterations <= 5
+        });
+
+        assert_eq!(storage.set_calls.get(), 0, "an unchanged vault, synced every frame, must never be re-persisted");
     }
 }

@@ -86,10 +86,16 @@ impl VaultStore {
     }
 
     /// Applies a successful `sync()` result, deriving `Synced`/`Empty` from
-    /// whether `items` is non-empty. Returns whether anything actually
-    /// changed (items or status), so `App::step` can set its dirty flag
-    /// only when a render would actually look different.
-    pub(crate) fn apply_sync_ok(&mut self, items: Vec<VaultItem>) -> bool {
+    /// whether `items` is non-empty. Returns `(items_changed,
+    /// status_changed)` rather than one combined bool (as of bead
+    /// `ai-bitwarden-hw-key-dh9`) so callers with access to a `Storage`
+    /// (`App::step`, and through it `crate::run::run`) can persist the
+    /// vault only when the actual credential *set* changed, not on every
+    /// status transition (`sync()` is polled every frame per
+    /// `SyncSource`'s doc comment, so most calls change neither).
+    /// `App::step` itself still ORs the two together for its own `dirty`
+    /// flag, exactly as before this split.
+    pub(crate) fn apply_sync_ok(&mut self, items: Vec<VaultItem>) -> (bool, bool) {
         let new_status = if items.is_empty() { SyncStatus::Empty } else { SyncStatus::Synced };
         let status_changed = self.status.as_ref() != Some(&new_status);
         let items_changed = items != self.items;
@@ -100,6 +106,21 @@ impl VaultStore {
         if status_changed {
             self.status = Some(new_status);
         }
+        (items_changed, status_changed)
+    }
+
+    /// Clears the vault to empty and marks it `SyncStatus::Empty`, as if a
+    /// sync had just landed with zero items -- the in-RAM half of a
+    /// "clear all items" operation (bead `ai-bitwarden-hw-key-dh9`; see
+    /// `crate::vault_persistence::clear_all`, which pairs this with
+    /// wiping the persisted `Storage` key). Not wired to any UI yet --
+    /// exposed here only so it's a real, independently testable primitive
+    /// for whichever later bead builds the Settings-screen action.
+    /// Returns whether anything actually changed, mirroring
+    /// `apply_sync_ok`/`apply_sync_err`'s own dirty-signal convention (an
+    /// already-empty store clearing again is a no-op).
+    pub(crate) fn clear(&mut self) -> bool {
+        let (items_changed, status_changed) = self.apply_sync_ok(Vec::new());
         items_changed || status_changed
     }
 
@@ -142,8 +163,8 @@ mod tests {
     #[test]
     fn apply_sync_ok_with_items_reports_synced_and_signals_change() {
         let mut store = VaultStore::new();
-        let changed = store.apply_sync_ok(vec![item("GitHub")]);
-        assert!(changed);
+        let (items_changed, status_changed) = store.apply_sync_ok(vec![item("GitHub")]);
+        assert!(items_changed && status_changed);
         assert_eq!(store.items().len(), 1);
         assert_eq!(store.status(), Some(&SyncStatus::Synced));
     }
@@ -151,8 +172,9 @@ mod tests {
     #[test]
     fn apply_sync_ok_with_no_items_reports_empty() {
         let mut store = VaultStore::new();
-        let changed = store.apply_sync_ok(vec![]);
-        assert!(changed, "transitioning from 'no sync yet' to Empty is a change");
+        let (items_changed, status_changed) = store.apply_sync_ok(vec![]);
+        assert!(status_changed, "transitioning from 'no sync yet' to Empty is a change");
+        assert!(!items_changed, "an empty vec applied to an already-empty store is not an items change");
         assert_eq!(store.status(), Some(&SyncStatus::Empty));
     }
 
@@ -160,10 +182,25 @@ mod tests {
     fn apply_sync_ok_with_identical_items_reports_no_change() {
         let mut store = VaultStore::new();
         let items = vec![item("GitHub")];
-        assert!(store.apply_sync_ok(items.clone()));
+        store.apply_sync_ok(items.clone());
 
-        let changed = store.apply_sync_ok(items);
-        assert!(!changed, "re-applying the same snapshot should be a no-op");
+        let (items_changed, status_changed) = store.apply_sync_ok(items);
+        assert!(!items_changed && !status_changed, "re-applying the same snapshot should be a no-op");
+    }
+
+    #[test]
+    fn apply_sync_ok_replacing_items_with_a_different_set_of_the_same_length_and_status_reports_only_items_changed() {
+        // A same-size-different-content resync (e.g. a credential's
+        // password changed) must still be flagged as an items change even
+        // though the derived status (`Synced`, non-empty either way)
+        // doesn't move -- this is exactly the persistence trigger
+        // `crate::run::run` relies on (bead ai-bitwarden-hw-key-dh9).
+        let mut store = VaultStore::new();
+        store.apply_sync_ok(vec![item("GitHub")]);
+
+        let (items_changed, status_changed) = store.apply_sync_ok(vec![item("Gmail")]);
+        assert!(items_changed);
+        assert!(!status_changed);
     }
 
     #[test]
@@ -196,5 +233,38 @@ mod tests {
 
         store.apply_sync_ok(vec![]); // deleted upstream
         assert!(store.get(id).is_none());
+    }
+
+    #[test]
+    fn clear_empties_a_populated_store_and_reports_the_status_as_empty() {
+        let mut store = VaultStore::new();
+        store.apply_sync_ok(vec![item("GitHub"), item("Gmail")]);
+
+        let changed = store.clear();
+
+        assert!(changed);
+        assert!(store.items().is_empty());
+        assert_eq!(store.status(), Some(&SyncStatus::Empty));
+    }
+
+    #[test]
+    fn clear_on_an_already_empty_store_reports_no_change() {
+        let mut store = VaultStore::new();
+        store.apply_sync_ok(vec![]); // establishes the Empty status first
+
+        let changed = store.clear();
+
+        assert!(!changed, "clearing an already-empty store is a no-op");
+    }
+
+    #[test]
+    fn clear_on_a_fresh_never_synced_store_still_ends_up_empty() {
+        let mut store = VaultStore::new();
+
+        let changed = store.clear();
+
+        assert!(changed, "moving from 'no sync yet' (None) to Empty is a change");
+        assert!(store.items().is_empty());
+        assert_eq!(store.status(), Some(&SyncStatus::Empty));
     }
 }
