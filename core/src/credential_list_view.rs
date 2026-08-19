@@ -422,13 +422,24 @@ impl Widget for CredentialListView {
     }
 
     fn render(&self, area: Rectangle, target: &mut FrameBuffer565) -> Result<(), Infallible> {
+        // Bead ai-bitwarden-hw-key-3fh: hold the borrow for the whole call
+        // instead of `store.items().to_vec()`-ing (a full-vault String
+        // deep-clone, EVERY frame, scaling with total item count N) then
+        // dropping it. That clone-then-drop wasn't protecting against any
+        // reentrant re-borrow -- nothing reachable from here (`render_list`,
+        // `draw_row`, `reconcile_top_index`, `MessageView::render`) ever
+        // touches `self.store`, and the module doc above (`VaultStore`'s
+        // "App::step ... render ... the two phases never overlap") already
+        // guarantees no concurrent `borrow_mut` can land mid-render. So
+        // there is nothing unsafe about drawing directly from the borrowed
+        // `&[VaultItem]` slice: per-frame allocation now scales with visible
+        // rows (via `render_list`'s existing viewport windowing), not N.
         let store = self.store.borrow();
-        let items = store.items().to_vec();
-        let status = store.status().cloned();
-        drop(store);
+        let items = store.items();
+        let status = store.status();
 
-        match content_state(items.len(), status.as_ref()) {
-            ContentState::List => self.render_list(area, &items, target),
+        match content_state(items.len(), status) {
+            ContentState::List => self.render_list(area, items, target),
             ContentState::Waiting => MessageView::new("Waiting for sync...").render(area, target),
             ContentState::Empty => MessageView::new("No credentials yet")
                 .with_icon(icon::SHIELD)
@@ -826,6 +837,62 @@ mod tests {
         let mut fb = FrameBuffer565::new(64, 40);
         let area = Rectangle::new(Point::new(0, 0), Size::new(64, 40));
         view.render(area, &mut fb).unwrap();
+    }
+
+    #[test]
+    fn render_with_a_large_vault_stays_correct_at_the_top_middle_and_end() {
+        // Bead ai-bitwarden-hw-key-3fh regression coverage: `render()` used
+        // to `store.items().to_vec()` -- a full-vault deep clone of every
+        // item's owned `String`s -- on EVERY call, so cost scaled with
+        // total item count N rather than the visible-row window
+        // `render_list` already limits its drawing to. This test doesn't
+        // assert an allocation count directly (this crate has no
+        // instrumented/counting global allocator to hook, and adding one
+        // just for this test would affect every other test in the binary);
+        // instead it proves *correctness* holds at a scale (2000 items)
+        // where the removed O(N) clone would have been hundreds of KB of
+        // churn per frame, at the top, middle, and end of the list -- the
+        // three `reconcile_top_index` clamp regimes -- so a future
+        // regression back to a full-vault materialization would at least
+        // be caught by drastically slower test runs even before any
+        // allocation-counting harness exists.
+        let items: Vec<VaultItem> = (0..2000).map(|i| item(&format!("item-{i}"))).collect();
+        let store = store_with(items);
+        let mut view = CredentialListView::new(store, stub_link_state());
+        view.on_focus(FocusEvent::Gained);
+        let mut fb = FrameBuffer565::new(320, 170);
+
+        // Top: fresh view starts at row 0, window pinned to the top.
+        assert_eq!(view.selected_index(), Some(0));
+        view.render(AREA, &mut fb).unwrap();
+        assert_eq!(view.top_index.get(), 0);
+
+        // Middle: jump deep into the list (NavIntent::NextN(u8) caps at
+        // 255/step, so walk it in chunks) and confirm both the selection
+        // and the reconciled scroll window land exactly where expected --
+        // this only holds if `render_list` is still iterating the real,
+        // live 2000-item slice, not some truncated/incorrect stand-in.
+        for _ in 0..7 {
+            view.on_intent(NavIntent::NextN(255));
+        }
+        assert_eq!(view.selected_index(), Some(1785));
+        view.render(AREA, &mut fb).unwrap();
+        let visible_rows = (AREA.size.height / ROW_HEIGHT) as usize;
+        assert_eq!(view.top_index.get(), 1785 - visible_rows + 1, "the window should have scrolled to keep row 1785 visible");
+
+        // End: clamp all the way to the last item; the window must clamp
+        // to `item_count - visible_rows`, not run past the end of the
+        // (still fully live, 2000-item) slice.
+        for _ in 0..2 {
+            view.on_intent(NavIntent::NextN(255));
+        }
+        assert_eq!(view.selected_index(), Some(1999));
+        view.render(AREA, &mut fb).unwrap();
+        assert_eq!(view.top_index.get(), 2000 - visible_rows);
+
+        // And the readout/chrome, which independently re-reads
+        // `item_count()`/`selected_index()`, agrees.
+        assert_eq!(view.readout(), Some("2000 / 2000".to_string()));
     }
 
     #[test]
