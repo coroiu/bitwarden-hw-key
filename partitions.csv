@@ -34,8 +34,9 @@
 # CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y in sdkconfig.defaults, bumped from the
 # stock 2MB template default the gty.3 spike flagged as unverified and
 # this bead's dispatch confirms as fact) -- ample room for this table
-# (~3.07MB total) plus bootloader/partition-table overhead, with over
-# 12MB left unused for future growth (OTA slots, larger NVS, etc.).
+# (~5.07MB total, since the `vault` partition below was added -- see that
+# entry's comment) plus bootloader/partition-table overhead, with almost
+# 11MB left unused for future growth (OTA slots, larger NVS, etc.).
 #
 # Name,   Type, SubType, Offset,  Size, Flags
 # nvs: bumped from the stock 0x6000 (24KB) to 0x10000 (64KB). This
@@ -46,10 +47,46 @@
 # partition via the NimBLE host's own nvs component). Sized generously so
 # neither starves the other as the credential set or bond count grows --
 # still under 0.4% of the 16MB flash.
+#
+# NOTE (epic ai-bitwarden-hw-key-46o): the vault blob no longer lives
+# here -- it moved to the dedicated `vault` partition below. `nvs`'s
+# OFFSET is left completely unchanged by that move (still the first
+# partition, right after the fixed bootloader/partition-table region) so
+# whatever is already stored under it (settings, and once gty.10 lands,
+# BLE bonds) survives a reflash with this updated table exactly as
+# before -- ESP-IDF partitions are matched by their table position/label,
+# not re-laid-out, so inserting `vault` AFTER this entry (and after
+# `phy_init` below) rather than before is what preserves that guarantee.
 nvs,      data, nvs,     ,        0x10000,
 # phy_init: unchanged from the stock default (RF calibration data; ESP-IDF
-# expects exactly this type/subtype/size regardless of app size).
+# expects exactly this type/subtype/size regardless of app size). Also
+# left BEFORE `vault` below for the same offset-preservation reason as
+# `nvs` above.
 phy_init, data, phy,     ,        0x1000,
+# vault (epic ai-bitwarden-hw-key-46o, Ada's design comment on that
+# epic): dedicated 2MB raw data partition for the synced vault blob,
+# replacing the temporary "vault blob lives in the shared 64KB `nvs`
+# partition" arrangement from bead ai-bitwarden-hw-key-dh9/46o.1. NVS is
+# a key/value store meant for small settings, not one big blob -- it has
+# real per-entry/page overhead and a hard ceiling this project's own
+# measurement (`core::vault_persistence`'s module doc, bead dh9) showed a
+# large real vault (hundreds of items, or many with long notes) can
+# exceed. Subtype `0x40` is ESP-IDF's generic "user-defined data
+# partition" subtype (`ESP_PARTITION_SUBTYPE_ANY`-adjacent custom range;
+# there is no more specific standard data subtype for "arbitrary raw
+# blob, not FAT/SPIFFS/OTA/NVS/coredump/efuse" -- see
+# `esp_idf_svc::partition::EspDataPartitionSubtype` for the standard
+# ones, none of which fit). `firmware::board::vault_blob_storage::
+# VaultBlobStorage` (bead 46o.3) is the `bhk_core::platform::Storage`
+# impl reading/writing this partition directly via `esp_idf_svc::
+# partition::EspPartition`, found by LABEL ("vault") rather than by
+# type/subtype -- robust to this table gaining more custom data
+# partitions later without ambiguity. 2MB is generous headroom (the
+# dh9 measurement: ~300 bytes/item worst case x hundreds of items is
+# still comfortably under 100KB) chosen for the same reason `factory`
+# below is sized well above its own current measurement -- room to grow
+# without another partition-table revision.
+vault,    data, 0x40,    ,        0x200000,
 # factory: bumped from the stock 1M (1,048,576B) to 3M (3,145,728B) --
 # ~2.45x the gty.3 spike's measured 1,284,416B product+NimBLE size, ample
 # headroom for gty.9's larger real actuator while still leaving the vast

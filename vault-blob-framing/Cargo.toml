@@ -1,0 +1,29 @@
+[package]
+name = "vault-blob-framing"
+version = "0.1.0"
+authors = ["Andreas Coroiu <andreas.coroiu@gmail.com>"]
+edition = "2021"
+rust-version = "1.77"
+
+# Pure header/CRC framing for firmware's raw-partition-backed vault blob
+# store (epic ai-bitwarden-hw-key-46o, bead 46o.3, Ada's design comment on
+# that epic). `firmware::board::vault_blob_storage::VaultBlobStorage` is a
+# thin `bhk_core::platform::Storage` adapter over ESP-IDF's
+# `esp_idf_svc::partition::EspPartition` (the raw `vault` data partition
+# from `partitions.csv`) -- everything about turning a payload `&[u8]`
+# into "the exact bytes to erase+write to flash", and validating what
+# comes back out, lives HERE instead, so it can be host-unit-tested
+# without a board (mirrors `hid-keymap`'s "depends on nothing but a
+# no_std-friendly facade, host-tested" pattern -- this crate depends on
+# NOTHING, not even `log`, since it never needs to log anything itself;
+# callers decide what to do with a `None`/`Err`).
+#
+# Deliberately NO path dep on bhk-core, esp-idf-svc, or esp-idf-hal: this
+# crate knows nothing about `Storage`, partitions, or flash alignment
+# constraints -- it only knows how to frame/parse a byte blob with a
+# {magic, version, len, crc32} header. `VaultBlobStorage` (firmware-only,
+# hardware-gated) is what maps this onto actual `esp_partition_*` reads/
+# writes/erases (sector-aligned erase, word-aligned write) -- see that
+# module's doc comment.
+
+[dependencies]
