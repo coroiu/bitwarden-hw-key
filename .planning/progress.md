@@ -1,8 +1,53 @@
 # Project Progress
 
-**Last Updated**: 2026-08-18 (M1.5 Phase 2 COMPLETE & ON-HARDWARE ACCEPTED: WS6b runbook all 7 steps green on physical T-Embed CC1101; epic ai-bitwarden-hw-key-2ox CLOSED; ready for M2; follow-ups cts/zmu/z5u/7ta open)
+**Last Updated**: 2026-08-19 (M2 CORE HARDWARE-PROVEN: BLE HID typing + autofill verified on physical T-Embed CC1101; gty.9 + gty.13 merged; remaining M2: gty.10/11/12; next-steps tranche: deep-sleep + persistence + pairing)
 
-## Current Status (2026-08-17)
+## Current Status (2026-08-19)
+
+### M2 (Type It): CORE PROVEN ON HARDWARE (2026-08-19)
+
+**MILESTONE ACHIEVED: BLE HID typing and autofill verified end-to-end on physical T-Embed CC1101 (Andreas + orchestrator ceremony, 2026-08-19).**
+
+**Merged Workstreams (gty.9 + gty.13):**
+- **gty.9** (MERGED): Real `BLEHIDDevice` actuator + typing-worker task. **Critical hardware discovery:** BLE enabled on the firmware overran internal DRAM, causing heap-OOM reboot-loop on the 108KB framebuffer allocation. Fixed via PSRAM enablement: routed the FrameBuffer565 to the T-Embed's 8MB octal PSRAM, while pinning the CPU-only DMA scratch buffer (frame_bytes) to internal DMA-capable RAM. Requires a custom 3M partition table (product+NimBLE overrun stock 1MB app partition). Typing worker successfully typed real credentials over BLE into a Mac text field.
+- **gty.13** (MERGED): Detail-page action UX redesign. Default-focused **Autofill button** (new) emits one atomic `OutputRequestBody::Sequence([Type(username), Key(Tab), Type(password)])` with no auto-submit. Restyled action menu: chip-less, centered. New `core/src/render/menu.rs` component. Keeps per-field Type as secondary action. Headless e2e test asserts exact sequence over `GET /api/typed`. **Autofill verified on hardware: username → Tab → password in sequence.**
+
+**Known & Parked:**
+- **gty.10** (not started): GAP device name shows "nimble" post-pair; fix folded into bonding implementation.
+- **gty.14** (PARKED): US-keyboard-layout-only limitation. Layout-selection multi-table is the documented future path; US is fine for PoC.
+- **Agent inject-nav automation** (investigation): Did not successfully drive the Type action on hardware during automated agent nav, though manual encoder nav works. Flag for gty.11 cross-platform acceptance.
+
+**Remaining M2 (Hardware-Gated, Ordered by Dependency):**
+1. **gty.10**: Pairing/bonding + LTK persistence (NVS) + persist the paired-device set + mark active device + GAP name fix. Hard prerequisite for functional multi-device bonding.
+2. **gty.11**: iOS RPA + cross-platform "type into a real login form" acceptance testing. Includes agent-automation investigation.
+3. **gty.12** (P3): Optional serial verify-echo for debugging.
+
+---
+
+## Next Steps: Priority Tranche (Andreas 2026-08-19, ordered)
+
+The following sequence gates M3 (FIDO2 / passkeys) and improves the M2 demo quality:
+
+1. **Deep Sleep Power Management** (bead `ai-bitwarden-hw-key-194`, Ada designing)
+   - **Scope:** Settings toggle to enable/disable deep sleep; screensaver toggle drives the setting; auto-disable on USB power.
+   - **Architecture couple:** Deep sleep epic `dje` (idle-screensaver, WS1+WS2 merged, WS3 pending).
+   - **Impact:** Extends battery life significantly; PoC-critical for demos without constant USB.
+
+2. **BLE Paired-Device Persistence & Mark-Active** (gty.10)
+   - **Scope:** Store LTK and paired-device set across reboot via NVS; mark one device as active for typing. Basic bonding UX (on-screen passkey during pairing).
+   - **Dependency:** M2 core typing verified on hardware (DONE).
+   - **Impact:** Device "remembers" bond across reboot; multi-device support unblocked.
+
+3. **Vault-Item Persistence & Settings "Clear All"** (bead `ai-bitwarden-hw-key-dh9`, Ada scoping)
+   - **Scope:** Persist decrypted vault items across reboot; add Settings view with "clear all items" option.
+   - **SECURITY DECISION PENDING (Andreas to decide):** Current model = RAM-only, zeroize on lock. Persisting decrypted credentials at rest changes trust model. Options: plaintext NVS, HW-encrypted NVS (via AES key burned in OTP), PIN-encrypted. **Ada to scope all three; lean toward at least HW-encrypted NVS as the minimum bar for a demo.**
+   - **Impact:** Device retains vault state without re-sync; essential for untethered demo flow.
+
+4. **M3 (FIDO2 / Passkeys)** — After above sequence completes, unblocked.
+
+---
+
+## Earlier Status (2026-08-17)
 
 **M0 (Platform Migration) COMPLETE: ON-HARDWARE VALIDATED (2026-08-17)**
 Epic `ai-bitwarden-hw-key-8d7` closed. All nine workstreams (W1-W9) merged to main. Full on-hardware validation completed on physical Lilygo T-Embed CC1101 board (merge commit ef3daf6). Fixes validated: ST7789 display bring-up (Rotation::Deg270, native unrotated 170x320 panel size, software reset, color inversion, display_offset(35,0)), CC1101 variant pinmap corrected (SPI SCLK/MOSI/CS GPIO11/9/41, DC GPIO16, backlight GPIO21, rotary encoder GPIO4/5, button GPIO0), quadrature decoding via GPIO edge interrupts, detail-view stack overflow fixed (sdkconfig.defaults relocated to workspace root, stack size raised to 32KB), demo-seed feature added (off-by-default). All display rendering, color accuracy, encoder response, and full navigation/detail-view stacks hardware-verified.
