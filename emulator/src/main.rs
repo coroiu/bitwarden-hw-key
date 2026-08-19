@@ -47,6 +47,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bhk_core::{run, App, IdlePowerSetting, SyncSource};
+use emulator::credentials::vault_item_to_credential;
 use emulator::desktop::{DesktopStorage, PushSyncSource, SyncServer};
 use emulator::platform::{
     FileStorage, HeadlessSurface, HostPlatform, HttpInput, MinifbSurface, RecordingPowerControl, SharedCapturingKeyboard,
@@ -119,6 +120,32 @@ fn main() {
     let keyboard = SharedCapturingKeyboard::new();
     server.set_typed_keyboard(keyboard.handle());
 
+    let kv_storage = FileStorage::new_default().expect("Failed to open kv store");
+
+    // Bead ai-bitwarden-hw-key-dh9: seed `server`'s shared credential
+    // handle from the persisted vault BEFORE `server` moves into the HTTP
+    // thread below (and before `PushSyncSource::sync()` is ever called),
+    // exactly mirroring firmware's `SerialSyncReceiver::seed_vault` call
+    // -- see `bhk_core::vault_persistence`'s module doc ("Boot-seeding,
+    // not just `App::new`'s `initial_items`") for why. `seed_if_empty`
+    // (not an unconditional overwrite) because `SyncServer::new` above
+    // already loaded the pre-existing `DesktopStorage`/`credentials.json`
+    // dev-aid persistence path -- that already-live data takes priority;
+    // this is only a fallback for the case it had nothing (see
+    // `seed_if_empty`'s own doc comment).
+    let persisted_vault_items = bhk_core::vault_persistence::load(&kv_storage);
+    server.seed_if_empty(persisted_vault_items.iter().map(vault_item_to_credential).collect());
+
+    // The single persisted idle-power toggle (epic `ai-bitwarden-hw-key-194`)
+    // covering both the screensaver and (once armed -- see `bhk_core::
+    // power::DEEP_SLEEP_ARMED`) deep-sleep tiers, loaded once here before
+    // `kv_storage` is moved into whichever `HostPlatform` gets built below.
+    // Defaults to enabled (screensaver on, matching every build before this
+    // setting existed) if never explicitly saved.
+    let idle_power = IdlePowerSetting::load(&kv_storage);
+    let idle_timeout = idle_power.idle_timeout();
+    let deep_sleep_timeout = idle_power.deep_sleep_timeout();
+
     std::thread::spawn(move || {
         println!("HTTP server running on http://127.0.0.1:8080");
         println!("Endpoints:");
@@ -135,18 +162,6 @@ fn main() {
             }
         }
     });
-
-    let kv_storage = FileStorage::new_default().expect("Failed to open kv store");
-
-    // The single persisted idle-power toggle (epic `ai-bitwarden-hw-key-194`)
-    // covering both the screensaver and (once armed -- see `bhk_core::
-    // power::DEEP_SLEEP_ARMED`) deep-sleep tiers, loaded once here before
-    // `kv_storage` is moved into whichever `HostPlatform` gets built below.
-    // Defaults to enabled (screensaver on, matching every build before this
-    // setting existed) if never explicitly saved.
-    let idle_power = IdlePowerSetting::load(&kv_storage);
-    let idle_timeout = idle_power.idle_timeout();
-    let deep_sleep_timeout = idle_power.deep_sleep_timeout();
 
     let mut sync_source = PushSyncSource::new(credentials_ref);
     let initial_items = sync_source.sync().expect("PushSyncSource::sync is Infallible");

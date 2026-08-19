@@ -61,6 +61,30 @@ impl SyncServer {
         self.credentials.clone()
     }
 
+    /// Overwrites the shared credential handle with `credentials`, but
+    /// only if it's currently empty. Added for bead
+    /// `ai-bitwarden-hw-key-dh9`: `main.rs` calls this right after
+    /// construction, seeding from `bhk_core::vault_persistence`'s
+    /// generic `Storage`-trait persistence -- but `new` above already
+    /// loads the pre-existing `DesktopStorage`/`credentials.json` dev-aid
+    /// persistence path, which predates `vault_persistence` and stays in
+    /// place unchanged. This is a one-time migration-style fallback, not
+    /// a merge of two sources of truth: `DesktopStorage`'s own load
+    /// always wins when it has data (that's already-live data from the
+    /// pre-existing path); this only fills in the first time
+    /// `vault_persistence`'s key exists but `credentials.json` doesn't
+    /// (or is empty). Every push after that keeps both persistence paths
+    /// converged (both are updated on every successful sync -- see
+    /// `handle_sync` below for the legacy path, `bhk_core::run::run`'s
+    /// vault-persistence hook for the new one), so this fallback only
+    /// ever matters once, at most.
+    pub fn seed_if_empty(&self, credentials: Vec<Credential>) {
+        let mut creds = self.credentials.lock().unwrap();
+        if creds.is_empty() {
+            *creds = credentials;
+        }
+    }
+
     pub fn get_shutdown_signal(&self) -> Arc<AtomicBool> {
         self.should_shutdown.clone()
     }
@@ -350,5 +374,63 @@ impl SyncServer {
 
     pub fn get_credentials(&self) -> Vec<Credential> {
         self.credentials.lock().unwrap().clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn credential(name: &str) -> Credential {
+        Credential {
+            id: uuid::Uuid::new_v4(),
+            name: name.to_string(),
+            username: "user@example.com".to_string(),
+            password: "hunter2".to_string(),
+            uri: None,
+            notes: None,
+        }
+    }
+
+    /// Both `seed_if_empty` behaviors in a single, sequential test rather
+    /// than two independent `#[test]` functions: `DesktopStorage::new()`
+    /// always resolves to the fixed, shared `./data/credentials.json`
+    /// (the same file `emulator/tests/*.rs`'s integration tests already
+    /// use), and `cargo test` runs `#[test]` functions within one binary
+    /// concurrently by default -- two tests each clearing/seeding that
+    /// one shared file would be racy. One sequential test with an
+    /// explicit clear at the end avoids that entirely.
+    #[test]
+    fn seed_if_empty_fills_in_only_when_legacy_storage_had_nothing() {
+        let storage = Arc::new(Mutex::new(DesktopStorage::new().expect("open credential storage")));
+        // Clean slate: a prior manual `cargo run --bin desktop` session
+        // may have left real credentials in the shared file.
+        storage.lock().unwrap().clear().expect("clear legacy storage");
+
+        let empty_server =
+            SyncServer::new("127.0.0.1:0", storage.clone()).expect("start SyncServer on an ephemeral port");
+        assert!(empty_server.get_credentials().is_empty(), "premise: legacy storage had nothing to load");
+
+        empty_server.seed_if_empty(vec![credential("Persisted")]);
+        let creds = empty_server.get_credentials();
+        assert_eq!(creds.len(), 1);
+        assert_eq!(creds[0].name, "Persisted");
+        drop(empty_server);
+
+        // Now the "legacy storage already had data" branch: a fresh
+        // `SyncServer` over the SAME (still-shared) storage, seeded with
+        // real data via the legacy path first.
+        storage.lock().unwrap().save(&[credential("AlreadyLive")]).expect("seed legacy storage");
+        let populated_server =
+            SyncServer::new("127.0.0.1:0", storage.clone()).expect("start SyncServer on an ephemeral port");
+        assert_eq!(populated_server.get_credentials().len(), 1, "premise: `new` already loaded legacy data");
+
+        populated_server.seed_if_empty(vec![credential("ShouldNotAppear")]);
+        let creds = populated_server.get_credentials();
+        assert_eq!(creds.len(), 1, "already-live legacy data must win over the fallback seed");
+        assert_eq!(creds[0].name, "AlreadyLive");
+
+        // Leave the shared file the way other tests expect it.
+        storage.lock().unwrap().clear().expect("clean up legacy storage");
     }
 }

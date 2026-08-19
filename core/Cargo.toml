@@ -18,8 +18,18 @@ rust-version = "1.77"
 embedded-graphics = "0.8.2"
 embedded-graphics-framebuf = "0.5.0"
 serde = { version = "1.0", features = ["derive"] }
+# Added for bead ai-bitwarden-hw-key-dh9 (plaintext vault persistence):
+# `vault_persistence` CBOR-encodes `Vec<VaultItem>` for the `Storage`
+# trait, the exact same crate `push-protocol`/`device-link` already use
+# for the wire format, so no new on-device CBOR implementation is
+# introduced. Version pinned to match those crates so Cargo resolves a
+# single copy.
+ciborium = "0.2"
 u8g2-fonts = { version = "0.5.2", features = ["embedded_graphics_textstyle"] }
-uuid = { version = "1.8.0", features = ["v4"] }
+# `serde` feature added for bead ai-bitwarden-hw-key-dh9: `VaultItem` now
+# derives `Serialize`/`Deserialize` (for `vault_persistence`'s CBOR
+# encoding), which requires `Uuid`'s own serde impl.
+uuid = { version = "1.8.0", features = ["v4", "serde"] }
 # No longer optional (bead ai-bitwarden-hw-key-mqk): `run::run` now
 # always logs persistently-failing `DisplaySurface::flush` calls
 # (rate-limited, see `run.rs`'s `FlushErrorTracker`) -- that's a

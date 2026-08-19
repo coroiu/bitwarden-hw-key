@@ -84,6 +84,29 @@ pub trait Storage {
     /// Returns `Self::Error` if the value could not be persisted (e.g. an
     /// NVS write failure on real hardware, or a filesystem error on host).
     fn set(&mut self, key: &str, value: Vec<u8>) -> Result<(), Self::Error>;
+
+    /// Removes `key` if present; a no-op (still `Ok`) if it was already
+    /// absent. Added for bead `ai-bitwarden-hw-key-dh9` (`crate::
+    /// vault_persistence::clear_all`'s "wipe the Storage key" half).
+    ///
+    /// Default implementation overwrites `key` with an empty blob rather
+    /// than truly deleting it, so every existing `Storage` implementor
+    /// keeps compiling unchanged -- callers that already treat a missing
+    /// key and an empty blob identically (e.g. `vault_persistence::load`)
+    /// can't tell the difference either way. Implementations backed by a
+    /// store with a real delete operation (NVS's `embedded_svc::storage::
+    /// StorageBase::remove`, the emulator's `HashMap::remove`) should
+    /// override this to actually free the entry, so the key doesn't
+    /// linger forever (relevant for firmware's size-constrained NVS
+    /// partition) -- see `firmware::board::nvs_storage::NvsStorage` and
+    /// `emulator::platform::storage::FileStorage`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Self::Error` under the same conditions as [`Storage::set`].
+    fn remove(&mut self, key: &str) -> Result<(), Self::Error> {
+        self.set(key, Vec::new())
+    }
 }
 
 /// One redacted-lifetime request to type text (or, in the future, a

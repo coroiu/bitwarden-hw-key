@@ -111,4 +111,23 @@ impl Storage for NvsStorage {
         self.nvs.set_raw(key, &value)?;
         Ok(())
     }
+
+    /// Overrides `Storage::remove`'s default ("overwrite with an empty
+    /// blob") to use NVS's real entry-delete (`EspNvs::remove`, an
+    /// inherent method separate from -- and what actually gets called
+    /// here instead of -- `embedded_svc::storage::StorageBase::remove`)
+    /// -- added for bead `ai-bitwarden-hw-key-dh9`
+    /// (`vault_persistence::clear_all`) so a "clear all items" actually
+    /// frees the NVS slot rather than leaving a zero-length entry
+    /// behind, which matters on this partition's tight 64KB budget
+    /// (shared with settings and, once `gty.10` lands, BLE bonds -- see
+    /// `partitions.csv`).
+    fn remove(&mut self, key: &str) -> Result<(), Self::Error> {
+        if key.len() > NVS_MAX_KEY_LEN {
+            return Err(NvsStorageError::KeyTooLong);
+        }
+
+        self.nvs.remove(key)?;
+        Ok(())
+    }
 }

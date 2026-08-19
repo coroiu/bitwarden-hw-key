@@ -52,12 +52,14 @@ mod board;
 // wholesale and never looks at any `SyncSource`).
 #[cfg(any(not(feature = "usb-link-echo"), feature = "demo-seed"))]
 use bhk_core::SyncSource;
-// Only spelled directly by the `demo-seed` hardware-test aid below
-// (`demo_vault_items`'s return type, `DemoSeedSyncSource`'s field) --
-// WS3b's real `SerialSyncSource` path (bead ai-bitwarden-hw-key-2ox.3)
-// never names `VaultItem` itself, it just lets `App::new`'s parameter
-// type infer it.
-#[cfg(feature = "demo-seed")]
+// Named by the `demo-seed` hardware-test aid below (`demo_vault_items`'s
+// return type, `DemoSeedSyncSource`'s field) AND, as of bead
+// ai-bitwarden-hw-key-dh9, by the real (non-`demo-seed`) path's
+// `vault_item_to_credential` helper (converts the persisted vault loaded
+// from NVS into the `Credential`s `SerialSyncReceiver::seed_vault`
+// expects) -- same gate as the `SyncSource` import above, since both are
+// needed in exactly the same configurations.
+#[cfg(any(not(feature = "usb-link-echo"), feature = "demo-seed"))]
 use bhk_core::VaultItem;
 // Only `DemoSeedSyncSource`'s `type Error = Infallible` names this
 // directly now that `NoSyncSource` (WS3b's `SerialSyncSource` replaces
@@ -193,6 +195,28 @@ impl SyncSource for DemoSeedSyncSource {
 
     fn sync(&mut self) -> Result<Vec<VaultItem>, Self::Error> {
         Ok(self.items.clone())
+    }
+}
+
+/// `VaultItem -> device_link::Credential` (a `push_protocol::Credential`
+/// re-export), the reverse of `serial_sync::source`'s private
+/// `to_vault_item` -- needed only to seed `SerialSyncReceiver`'s vault
+/// from a persisted `bhk_core::vault_persistence::load` result at boot
+/// (bead ai-bitwarden-hw-key-dh9). Not shared with `emulator::credentials::
+/// ToVaultItem`/`serial_sync::source::to_vault_item` (both go the other
+/// direction, and each lives in a crate that can't see both `VaultItem`
+/// and `Credential` without pulling in a dependency it otherwise
+/// wouldn't need) -- small enough to duplicate rather than invent a
+/// shared crate just for this one conversion's inverse.
+#[cfg(not(any(feature = "usb-link-echo", feature = "demo-seed")))]
+fn vault_item_to_credential(item: &VaultItem) -> device_link::Credential {
+    device_link::Credential {
+        id: item.id,
+        name: item.name.clone(),
+        username: item.username.clone(),
+        password: item.password.clone(),
+        uri: item.uri.clone(),
+        notes: item.notes.clone(),
     }
 }
 
@@ -547,6 +571,22 @@ fn main() -> Result<(), EspError> {
     // existed) if never explicitly saved.
     let idle_power = IdlePowerSetting::load(&storage);
 
+    // Bead ai-bitwarden-hw-key-dh9: the persisted vault, loaded once here
+    // (also before `storage` moves) so the real (non-`demo-seed`) sync
+    // wiring below can seed `SerialSyncReceiver` with it before the very
+    // first `sync.sync()` call -- see `bhk_core::vault_persistence`'s
+    // module doc ("Boot-seeding, not just `App::new`'s `initial_items`")
+    // for why seeding the receiver, not just passing this to `App::new`,
+    // is required. Empty (`Vec::new()`) if nothing was ever persisted --
+    // today's honest "empty until a real sync lands" behavior. Gated off
+    // under `demo-seed`: that hardware-test aid always shows its fixed
+    // placeholder credentials regardless of what's persisted (see
+    // `DemoSeedSyncSource`'s own doc comment), so it never reads this.
+    #[cfg(not(feature = "demo-seed"))]
+    let persisted_vault_items = bhk_core::vault_persistence::load(&storage);
+    #[cfg(not(feature = "demo-seed"))]
+    log::info!("loaded {} persisted vault item(s) from NVS", persisted_vault_items.len());
+
     // `BoardPowerControl::on_external_power` reads USB connection state off
     // the same shared link the framed logger/serial-sync RX thread already
     // hold. `None` under `demo-seed` -- that build never touches the
@@ -591,7 +631,13 @@ fn main() -> Result<(), EspError> {
             panel_w: DISPLAY_WIDTH,
             panel_h: DISPLAY_HEIGHT,
         };
-        let receiver = SerialSyncReceiver::new(descriptor);
+        let mut receiver = SerialSyncReceiver::new(descriptor);
+        // Bead ai-bitwarden-hw-key-dh9: seed the receiver's shared vault
+        // BEFORE anything reads from it -- see `persisted_vault_items`'s
+        // doc comment above and `bhk_core::vault_persistence`'s module
+        // doc for why this can't just be `App::new`'s `initial_items`
+        // instead.
+        receiver.seed_vault(persisted_vault_items.iter().map(vault_item_to_credential).collect());
         let mut sync = SerialSyncSource::new(receiver.vault_ref());
         let initial_items = sync.sync().expect("SerialSyncSource::sync is Infallible");
 

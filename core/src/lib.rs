@@ -56,7 +56,13 @@
 //!   [`power::IdlePowerSetting`] (the single persisted toggle covering
 //!   both power tiers) and [`platform::PowerControl`] (the 6th `Platform`
 //!   capability the deep-sleep tier is actuated through).
+//! - [`vault_persistence`] (bead `ai-bitwarden-hw-key-194`'s follow-up,
+//!   `ai-bitwarden-hw-key-dh9`): plaintext CBOR persistence of the synced
+//!   vault via the `Storage` trait, mirroring `power::IdlePowerSetting`'s
+//!   pattern -- `crate::run::run` saves on every `App::step` that reports
+//!   the item set changed; firmware/emulator `main.rs` load it at boot.
 //!
+
 //! The old GUI rendering engines (`gui`/`simple_gui`) that used to live,
 //! duplicated, in `firmware` and `emulator` are retired as of this bead —
 //! [`app`]/[`run`] plus the render core are their replacement, wired into
@@ -75,6 +81,7 @@ pub mod render;
 pub mod run;
 pub mod sync_source;
 pub mod vault_item;
+pub mod vault_persistence;
 pub mod vault_store;
 
 pub use app::App;

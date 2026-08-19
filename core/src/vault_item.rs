@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// A credential as presented to the UI/render layer.
@@ -15,8 +16,15 @@ use uuid::Uuid;
 /// future `SyncSource` work may reshape this independently of the wire
 /// format on either side.
 ///
+/// `Serialize`/`Deserialize` (bead `ai-bitwarden-hw-key-dh9`) are for
+/// `crate::vault_persistence`'s own plaintext CBOR encoding of this exact
+/// type via the `Storage` trait -- deliberately still not the push-CBOR
+/// wire format (`push_protocol::Credential` keeps its own, separate
+/// derive), so persistence stays decoupled from the wire contract exactly
+/// as this doc comment already requires views to be.
+///
 /// See: .planning/decisions/2026-08-11-sync-source-abstraction.md
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VaultItem {
     pub id: Uuid,
     pub name: String,
