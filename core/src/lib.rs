@@ -49,10 +49,13 @@
 //! - [`run::run`]: the unified, `Platform`-generic main loop (W7, this
 //!   bead) that drives an `App` — the one loop shared by all three run
 //!   modes (headless, windowed, real-target).
-//! - [`power::DEFAULT_IDLE_TIMEOUT`] (epic `ai-bitwarden-hw-key-dje`,
-//!   workstream 1): the idle-screensaver timeout constant. Defined here
-//!   only — no idle-tracking or `DisplaySurface::set_power` wiring in
-//!   `run` yet (that's workstream 2).
+//! - [`power`] (epic `ai-bitwarden-hw-key-dje`, extended by epic
+//!   `ai-bitwarden-hw-key-194`): [`power::DEFAULT_IDLE_TIMEOUT`] (the
+//!   idle-screensaver timeout, `Ta`) plus, as of `194`,
+//!   [`power::DEFAULT_DEEP_SLEEP_TIMEOUT`] (`Tb`) and
+//!   [`power::IdlePowerSetting`] (the single persisted toggle covering
+//!   both power tiers) and [`platform::PowerControl`] (the 6th `Platform`
+//!   capability the deep-sleep tier is actuated through).
 //!
 //! The old GUI rendering engines (`gui`/`simple_gui`) that used to live,
 //! duplicated, in `firmware` and `emulator` are retired as of this bead —
@@ -79,7 +82,7 @@ pub use credential_detail_view::CredentialDetailView;
 pub use credential_list_view::CredentialListView;
 pub use home_menu::HomeMenu;
 pub use input::NavIntent;
-pub use power::DEFAULT_IDLE_TIMEOUT;
+pub use power::{IdlePowerSetting, DEFAULT_DEEP_SLEEP_TIMEOUT, DEFAULT_IDLE_TIMEOUT};
 pub use run::run;
 pub use sync_source::SyncSource;
 pub use vault_item::VaultItem;

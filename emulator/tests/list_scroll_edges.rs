@@ -21,7 +21,7 @@ use bhk_core::render::theme::palette;
 use bhk_core::render::ROW_HEIGHT;
 use bhk_core::{run, App, SyncSource, VaultItem};
 use embedded_graphics::prelude::RgbColor;
-use emulator::platform::{FileStorage, HeadlessSurface, HostPlatform, SharedCapturingKeyboard};
+use emulator::platform::{FileStorage, HeadlessSurface, HostPlatform, RecordingPowerControl, SharedCapturingKeyboard};
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 170;
@@ -79,14 +79,14 @@ fn render_after(app: &mut App, sync: &mut FixedSyncSource, queued: Vec<Vec<NavIn
     let surface = HeadlessSurface::new();
     let storage_path = std::env::temp_dir().join(format!("bhk-list-scroll-edges-test-{}.json", uuid::Uuid::new_v4()));
     let storage = FileStorage::new(storage_path).expect("open a temp kv store");
-    let mut platform = HostPlatform::new(surface, QueuedInput(queued), storage, SharedCapturingKeyboard::new());
+    let mut platform = HostPlatform::new(surface, QueuedInput(queued), storage, SharedCapturingKeyboard::new(), RecordingPowerControl::new());
 
     let mut iterations = 0;
     // `idle_timeout: None` -- this test is about scroll/selection behavior,
     // not the idle-screensaver seam (bead ai-bitwarden-hw-key-dje.2); a
     // handful of zero-frame-budget iterations wouldn't cross a real
     // timeout anyway, but `None` says so explicitly.
-    run(&mut platform, app, sync, std::time::Duration::from_millis(0), None, || {
+    run(&mut platform, app, sync, std::time::Duration::from_millis(0), None, None, || {
         iterations += 1;
         iterations <= frames
     });

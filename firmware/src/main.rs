@@ -73,13 +73,15 @@ use std::convert::Infallible;
 #[cfg(not(feature = "usb-link-echo"))]
 use std::time::Duration;
 #[cfg(not(feature = "usb-link-echo"))]
-use bhk_core::{run, App};
+use bhk_core::{run, App, IdlePowerSetting};
 #[cfg(not(feature = "usb-link-echo"))]
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::sys::EspError;
 
 #[cfg(not(feature = "usb-link-echo"))]
-use crate::board::{BoardPeripherals, BoardPlatform, NvsStorage, RotaryEncoderInput, St7789Surface, DISPLAY_HEIGHT, DISPLAY_WIDTH};
+use crate::board::{
+    BoardPeripherals, BoardPlatform, BoardPowerControl, NvsStorage, RotaryEncoderInput, St7789Surface, DISPLAY_HEIGHT, DISPLAY_WIDTH,
+};
 
 // WS3b (bead ai-bitwarden-hw-key-2ox.3): only the TRUE default build
 // (neither `usb-link-echo` nor `demo-seed`) constructs a real
@@ -537,6 +539,25 @@ fn main() -> Result<(), EspError> {
     let nvs_partition = EspDefaultNvsPartition::take()?;
     let storage = NvsStorage::new(nvs_partition)?;
 
+    // The single persisted idle-power toggle (epic `ai-bitwarden-hw-key-194`)
+    // covering both the screensaver and (once armed -- see `bhk_core::
+    // power::DEEP_SLEEP_ARMED`) deep-sleep tiers, loaded once here before
+    // `storage` is moved into `BoardPlatform::new` below. Defaults to
+    // enabled (screensaver on, matching every build before this setting
+    // existed) if never explicitly saved.
+    let idle_power = IdlePowerSetting::load(&storage);
+
+    // `BoardPowerControl::on_external_power` reads USB connection state off
+    // the same shared link the framed logger/serial-sync RX thread already
+    // hold. `None` under `demo-seed` -- that build never touches the
+    // USB-Serial-JTAG peripheral at all (see its own doc comment above), so
+    // there is no link to check; `BoardPowerControl` treats that as "assume
+    // connected" (fail-safe -- see its doc comment).
+    #[cfg(not(feature = "demo-seed"))]
+    let power_usb_link = shared_usb_link.clone();
+    #[cfg(feature = "demo-seed")]
+    let power_usb_link: Option<crate::board::framed_log::SharedUsbLink> = None;
+
     // `initial_items` is pulled from `sync.sync()` up front (matching
     // exactly how `emulator/src/main.rs` seeds `App::new` from its
     // `PushSyncSource`), not handed to `App::new` independently of
@@ -608,7 +629,7 @@ fn main() -> Result<(), EspError> {
         (sync, initial_items)
     };
 
-    let mut platform = BoardPlatform::new(display, input, storage);
+    let mut platform = BoardPlatform::new(display, input, storage, BoardPowerControl::new(power_usb_link));
 
     // PSRAM placement diagnostic (bead ai-bitwarden-hw-key-gty.9 PSRAM
     // follow-up): `App::new` allocates `bhk_core`'s `FrameBuffer565` (a
@@ -639,7 +660,7 @@ fn main() -> Result<(), EspError> {
     );
 
     log::info!("Entering main loop");
-    run(&mut platform, &mut app, &mut sync, FRAME_BUDGET, Some(bhk_core::DEFAULT_IDLE_TIMEOUT), || true);
+    run(&mut platform, &mut app, &mut sync, FRAME_BUDGET, idle_power.idle_timeout(), idle_power.deep_sleep_timeout(), || true);
 
     Ok(())
 }

@@ -46,11 +46,11 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bhk_core::{run, App, SyncSource};
+use bhk_core::{run, App, IdlePowerSetting, SyncSource};
 use emulator::desktop::{DesktopStorage, PushSyncSource, SyncServer};
 use emulator::platform::{
-    FileStorage, HeadlessSurface, HostPlatform, HttpInput, MinifbSurface, SharedCapturingKeyboard, SharedHeadlessSurface,
-    WindowedInput,
+    FileStorage, HeadlessSurface, HostPlatform, HttpInput, MinifbSurface, RecordingPowerControl, SharedCapturingKeyboard,
+    SharedHeadlessSurface, WindowedInput,
 };
 use minifb::{Window, WindowOptions};
 
@@ -137,10 +137,27 @@ fn main() {
     });
 
     let kv_storage = FileStorage::new_default().expect("Failed to open kv store");
+
+    // The single persisted idle-power toggle (epic `ai-bitwarden-hw-key-194`)
+    // covering both the screensaver and (once armed -- see `bhk_core::
+    // power::DEEP_SLEEP_ARMED`) deep-sleep tiers, loaded once here before
+    // `kv_storage` is moved into whichever `HostPlatform` gets built below.
+    // Defaults to enabled (screensaver on, matching every build before this
+    // setting existed) if never explicitly saved.
+    let idle_power = IdlePowerSetting::load(&kv_storage);
+    let idle_timeout = idle_power.idle_timeout();
+    let deep_sleep_timeout = idle_power.deep_sleep_timeout();
+
     let mut sync_source = PushSyncSource::new(credentials_ref);
     let initial_items = sync_source.sync().expect("PushSyncSource::sync is Infallible");
 
     let mut app = App::new(WIDTH, HEIGHT, initial_items);
+
+    // The `PowerControl` capability, per `HostPlatform`'s doc comment: one
+    // `RecordingPowerControl`, shared by both run modes the same way
+    // `keyboard` above is (only one branch below actually moves it into a
+    // `HostPlatform`).
+    let power = RecordingPowerControl::new();
 
     if args.headless {
         let surface = screenshot_surface.expect("headless mode always constructs a screenshot surface above");
@@ -154,15 +171,25 @@ fn main() {
         // joins `storage`/`input_queue`/`surface` as a 4th `HostPlatform`
         // ingredient.
         let surface_handle = surface.handle();
-        let mut platform = HostPlatform::new(surface, HttpInput::new(input_queue), kv_storage, keyboard);
-        run_headless(&mut platform, &mut app, &mut sync_source, &shutdown_signal, &surface_handle, &args);
+        let mut platform = HostPlatform::new(surface, HttpInput::new(input_queue), kv_storage, keyboard, power);
+        run_headless(
+            &mut platform,
+            &mut app,
+            &mut sync_source,
+            &shutdown_signal,
+            &surface_handle,
+            &args,
+            idle_timeout,
+            deep_sleep_timeout,
+        );
     } else {
-        run_windowed(&mut app, &mut sync_source, kv_storage, &shutdown_signal, keyboard);
+        run_windowed(&mut app, &mut sync_source, kv_storage, &shutdown_signal, keyboard, power, idle_timeout, deep_sleep_timeout);
     }
 
     println!("Emulator closed.");
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_headless(
     platform: &mut HostPlatform<SharedHeadlessSurface, HttpInput>,
     app: &mut App,
@@ -170,12 +197,14 @@ fn run_headless(
     shutdown_signal: &Arc<std::sync::atomic::AtomicBool>,
     surface_handle: &Arc<Mutex<HeadlessSurface>>,
     args: &Args,
+    idle_timeout: Option<Duration>,
+    deep_sleep_timeout: Option<Duration>,
 ) {
     if let Some(path) = &args.dump_png {
         // Bounded run for automated/agent verification: N frames, then dump
         // and exit.
         let mut frame = 0u32;
-        run(platform, app, sync_source, FRAME_BUDGET, Some(bhk_core::DEFAULT_IDLE_TIMEOUT), || {
+        run(platform, app, sync_source, FRAME_BUDGET, idle_timeout, deep_sleep_timeout, || {
             frame += 1;
             frame <= args.frames
         });
@@ -183,18 +212,22 @@ fn run_headless(
         println!("Wrote headless screenshot to {path} ({WIDTH}x{HEIGHT}, {} frame(s))", args.frames);
     } else {
         println!("Headless mode running. Drive it over HTTP: POST /api/input (NavIntent JSON), GET /api/screenshot (PNG).");
-        run(platform, app, sync_source, FRAME_BUDGET, Some(bhk_core::DEFAULT_IDLE_TIMEOUT), || {
+        run(platform, app, sync_source, FRAME_BUDGET, idle_timeout, deep_sleep_timeout, || {
             !shutdown_signal.load(Ordering::Relaxed)
         });
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_windowed(
     app: &mut App,
     sync_source: &mut PushSyncSource,
     storage: FileStorage,
     shutdown_signal: &Arc<std::sync::atomic::AtomicBool>,
     keyboard: SharedCapturingKeyboard,
+    power: RecordingPowerControl,
+    idle_timeout: Option<Duration>,
+    deep_sleep_timeout: Option<Duration>,
 ) {
     println!("Controls: Arrow Up/Down (Prev/Next), Enter (Activate), Backspace/Esc (Back)");
     println!("Window size: {}x{} ({WINDOW_SCALE}x scale)", WIDTH * WINDOW_SCALE, HEIGHT * WINDOW_SCALE);
@@ -211,12 +244,12 @@ fn run_windowed(
 
     let display = MinifbSurface::new(Rc::clone(&window), WIDTH, HEIGHT, WINDOW_SCALE);
     let input = WindowedInput::new(Rc::clone(&window));
-    let mut platform = HostPlatform::new(display, input, storage, keyboard);
+    let mut platform = HostPlatform::new(display, input, storage, keyboard, power);
 
     println!("Emulator started!");
 
     let window_for_should_continue = Rc::clone(&window);
-    run(&mut platform, app, sync_source, FRAME_BUDGET, Some(bhk_core::DEFAULT_IDLE_TIMEOUT), || {
+    run(&mut platform, app, sync_source, FRAME_BUDGET, idle_timeout, deep_sleep_timeout, || {
         window_for_should_continue.borrow().is_open() && !shutdown_signal.load(Ordering::Relaxed)
     });
 }

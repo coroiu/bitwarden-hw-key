@@ -24,6 +24,7 @@ use bhk_core::platform::{DisplaySurface, InputSource, Platform};
 use super::ble_keyboard::BleHidKeyboard;
 use super::clock::EspClock;
 use super::nvs_storage::NvsStorage;
+use super::power::BoardPowerControl;
 
 pub struct BoardPlatform<D: DisplaySurface, I: InputSource> {
     display: D,
@@ -36,6 +37,9 @@ pub struct BoardPlatform<D: DisplaySurface, I: InputSource> {
     /// `ai-bitwarden-hw-key-gty.9`), replacing the earlier
     /// `UnavailableKeyboard` placeholder.
     keyboard: BleHidKeyboard,
+    /// The `PowerControl` capability (epic `ai-bitwarden-hw-key-194`, the
+    /// deep-sleep mechanism). Concrete, mirroring `keyboard` above.
+    power: BoardPowerControl,
 }
 
 impl<D: DisplaySurface, I: InputSource> BoardPlatform<D, I> {
@@ -48,9 +52,9 @@ impl<D: DisplaySurface, I: InputSource> BoardPlatform<D, I> {
     /// `?`) as unrecoverable boot failures rather than something this
     /// board adapter can degrade gracefully around.
     #[must_use]
-    pub fn new(display: D, input: I, storage: NvsStorage) -> Self {
+    pub fn new(display: D, input: I, storage: NvsStorage, power: BoardPowerControl) -> Self {
         let keyboard = BleHidKeyboard::new().expect("failed to initialize the BLE HID keyboard actuator");
-        Self { display, input, clock: EspClock, storage, keyboard }
+        Self { display, input, clock: EspClock, storage, keyboard, power }
     }
 }
 
@@ -60,6 +64,7 @@ impl<D: DisplaySurface, I: InputSource> Platform for BoardPlatform<D, I> {
     type Clock = EspClock;
     type Storage = NvsStorage;
     type Keyboard = BleHidKeyboard;
+    type Power = BoardPowerControl;
 
     fn display(&mut self) -> &mut Self::Display {
         &mut self.display
@@ -79,5 +84,9 @@ impl<D: DisplaySurface, I: InputSource> Platform for BoardPlatform<D, I> {
 
     fn keyboard(&mut self) -> &mut Self::Keyboard {
         &mut self.keyboard
+    }
+
+    fn power(&mut self) -> &mut Self::Power {
+        &mut self.power
     }
 }
