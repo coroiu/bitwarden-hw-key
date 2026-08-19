@@ -59,6 +59,39 @@
 //!   render+flush gate stays closed, so the app is left dirty and blanked;
 //!   the next real wake renders that pending change immediately.
 //!
+//! # Deep sleep (epic `ai-bitwarden-hw-key-194`)
+//!
+//! A second, deeper tier layered below the display-blank tier above,
+//! gated by its own `deep_sleep_timeout: Option<Duration>` parameter —
+//! mirroring `idle_timeout`'s own "`None` disables it entirely" contract.
+//! When `Some(Tb)`, every iteration with no polled input additionally
+//! checks, using the exact same `last_input` clock the screensaver tier
+//! already tracks:
+//!
+//! ```text
+//! if now - last_input >= Tb
+//!    and keyboard().link_state() not in {Connected, Pairing}
+//!    and not power().on_external_power():
+//!     power().enter_deep_sleep()   // fires at most once per `run` call
+//! ```
+//!
+//! `Tb` is expected to be well past `Ta` (see `crate::power`'s doc
+//! comment), so in practice the display is already blanked by the time
+//! this can fire — but the check is independent of `PowerState`, not
+//! gated on `Asleep`, so a test (or an unusual `Tb <= Ta` configuration)
+//! that jumps straight past `Tb` in one step still behaves correctly.
+//!
+//! The link-state and external-power vetoes exist so deep sleep can never
+//! pull the rug out from under an active BLE HID session or a
+//! USB-connected dev/flash/charging session — see
+//! `crate::platform::PowerControl`'s doc comment. Once armed (see
+//! `crate::power::IdlePowerSetting`/`DEEP_SLEEP_ARMED` — **not armed by
+//! default today**), firing is a one-way trip on real hardware
+//! (`PowerControl::enter_deep_sleep`'s doc comment); the `deep_sleep_
+//! triggered` guard below only matters for host testing (a no-op
+//! recording stub would otherwise keep "firing" every subsequent
+//! iteration once eligible).
+//!
 //! # Why `should_continue` instead of an unconditional `loop`
 //!
 //! A bare infinite loop is exactly right for the real-target firmware
@@ -84,7 +117,7 @@
 use std::time::Duration;
 
 use crate::app::App;
-use crate::platform::{Clock, DisplayPower, DisplaySurface, InputSource, KeyboardOutput, Platform};
+use crate::platform::{Clock, DisplayPower, DisplaySurface, HidLinkState, InputSource, KeyboardOutput, Platform, PowerControl};
 use crate::sync_source::SyncSource;
 
 /// Rolling-average frame-timing accumulator, active only behind the
@@ -248,12 +281,24 @@ impl FrameTiming {
 /// input (see the module doc for the full state machine). Firmware and
 /// the emulator both pass `Some(bhk_core::power::DEFAULT_IDLE_TIMEOUT)`;
 /// only this function's own tests exercise `None`.
+///
+/// `deep_sleep_timeout` is the deeper power tier's seam (epic
+/// `ai-bitwarden-hw-key-194`, see the module doc's "Deep sleep" section):
+/// `None` disables it entirely, mirroring `idle_timeout`'s own contract;
+/// `Some` calls `PowerControl::enter_deep_sleep` after that much idle
+/// time, provided the link isn't `Connected`/`Pairing` and the platform
+/// isn't on external power. Callers are expected to derive both
+/// `Option<Duration>` values from a single `bhk_core::power::
+/// IdlePowerSetting` (its `idle_timeout()`/`deep_sleep_timeout()`
+/// methods) rather than deciding them independently — see that type's doc
+/// comment for why enabling/disabling the screensaver couples the two.
 pub fn run<P: Platform, S: SyncSource>(
     platform: &mut P,
     app: &mut App,
     sync: &mut S,
     frame_budget: Duration,
     idle_timeout: Option<Duration>,
+    deep_sleep_timeout: Option<Duration>,
     mut should_continue: impl FnMut() -> bool,
 ) where
     S::Error: std::fmt::Display,
@@ -267,6 +312,11 @@ pub fn run<P: Platform, S: SyncSource>(
 
     let mut power_state = PowerState::Active;
     let mut last_input = platform.clock().now();
+    // Set once `PowerControl::enter_deep_sleep` has fired, so a host test's
+    // no-op recording stub (which, unlike real hardware, actually returns)
+    // doesn't re-fire it every subsequent iteration once eligible -- see
+    // the module doc's "Deep sleep" section.
+    let mut deep_sleep_triggered = false;
 
     while should_continue() {
         let frame_start = platform.clock().now();
@@ -280,10 +330,43 @@ pub fn run<P: Platform, S: SyncSource>(
         // whatever `set_link_state` last saw. Mirrors `app.step`'s own
         // "runs every iteration regardless of power state" contract (see
         // the module doc); `set_link_state` itself only marks the app
-        // dirty when the value actually changed.
-        app.set_link_state(platform.keyboard().link_state());
+        // dirty when the value actually changed. Kept in a local so the
+        // deep-sleep policy below (bead `ai-bitwarden-hw-key-194`) can
+        // reuse this same frame's reading instead of calling
+        // `platform.keyboard().link_state()` a second time.
+        let link_state = platform.keyboard().link_state();
+        app.set_link_state(link_state);
 
-        if !intents.is_empty() {
+        if intents.is_empty() {
+            if let Some(idle_timeout) = idle_timeout {
+                if power_state == PowerState::Active && frame_start.saturating_duration_since(last_input) >= idle_timeout {
+                    match platform.display().set_power(DisplayPower::Off) {
+                        Ok(()) => power_errors.on_ok(),
+                        Err(error) => power_errors.on_err(&error),
+                    }
+                    power_state = PowerState::Asleep;
+                }
+            }
+
+            // Deep sleep (epic `ai-bitwarden-hw-key-194`, see the module
+            // doc's "Deep sleep" section): independent of `power_state`
+            // above (not gated on already being `Asleep`) -- in practice
+            // `Tb` is well past `Ta` so the screen is already blanked by
+            // the time this can fire, but the check itself only cares
+            // about elapsed idle time, link state, and external power.
+            if let Some(deep_sleep_timeout) = deep_sleep_timeout {
+                let idle_elapsed = frame_start.saturating_duration_since(last_input);
+                let link_blocks_sleep = matches!(link_state, HidLinkState::Connected | HidLinkState::Pairing);
+                if !deep_sleep_triggered
+                    && idle_elapsed >= deep_sleep_timeout
+                    && !link_blocks_sleep
+                    && !platform.power().on_external_power()
+                {
+                    platform.power().enter_deep_sleep();
+                    deep_sleep_triggered = true;
+                }
+            }
+        } else {
             last_input = frame_start;
             match power_state {
                 PowerState::Asleep => {
@@ -317,14 +400,6 @@ pub fn run<P: Platform, S: SyncSource>(
                         }
                     }
                 }
-            }
-        } else if let Some(idle_timeout) = idle_timeout {
-            if power_state == PowerState::Active && frame_start.saturating_duration_since(last_input) >= idle_timeout {
-                match platform.display().set_power(DisplayPower::Off) {
-                    Ok(()) => power_errors.on_ok(),
-                    Err(error) => power_errors.on_err(&error),
-                }
-                power_state = PowerState::Asleep;
             }
         }
 
@@ -390,6 +465,35 @@ mod tests {
     use std::rc::Rc;
     use std::time::Instant;
     use uuid::Uuid;
+
+    /// A `PowerControl` stub whose `on_external_power` is settable and
+    /// whose `enter_deep_sleep` calls are counted, via shared `Rc` handles
+    /// -- mirrors `RecordingKeyboard`'s "settable/inspectable after
+    /// `platform` has been moved into `run`" shape. Used by every
+    /// `Platform` test impl below (most just need *some* harmless
+    /// `Power`; the deep-sleep policy tests further down are the ones that
+    /// actually drive `external_power`/inspect `deep_sleep_call_count`).
+    #[derive(Clone)]
+    struct RecordingPower {
+        external_power: Rc<Cell<bool>>,
+        deep_sleep_calls: Rc<Cell<u32>>,
+    }
+    impl RecordingPower {
+        fn new(external_power: bool) -> Self {
+            Self { external_power: Rc::new(Cell::new(external_power)), deep_sleep_calls: Rc::new(Cell::new(0)) }
+        }
+        fn deep_sleep_call_count(&self) -> u32 {
+            self.deep_sleep_calls.get()
+        }
+    }
+    impl PowerControl for RecordingPower {
+        fn on_external_power(&self) -> bool {
+            self.external_power.get()
+        }
+        fn enter_deep_sleep(&mut self) {
+            self.deep_sleep_calls.set(self.deep_sleep_calls.get() + 1);
+        }
+    }
 
     struct StubDisplay {
         flush_count: Rc<RefCell<u32>>,
@@ -515,6 +619,7 @@ mod tests {
         clock: StubClock,
         storage: StubStorage,
         keyboard: RecordingKeyboard,
+        power: RecordingPower,
     }
     impl Platform for StubPlatform {
         type Display = StubDisplay;
@@ -522,6 +627,7 @@ mod tests {
         type Clock = StubClock;
         type Storage = StubStorage;
         type Keyboard = RecordingKeyboard;
+        type Power = RecordingPower;
 
         fn display(&mut self) -> &mut Self::Display {
             &mut self.display
@@ -537,6 +643,9 @@ mod tests {
         }
         fn storage(&mut self) -> &mut Self::Storage {
             &mut self.storage
+        }
+        fn power(&mut self) -> &mut Self::Power {
+            &mut self.power
         }
     }
 
@@ -551,6 +660,7 @@ mod tests {
         clock: StubClock,
         storage: StubStorage,
         keyboard: RecordingKeyboard,
+        power: RecordingPower,
     }
     impl Platform for FailingStubPlatform {
         type Display = FailingStubDisplay;
@@ -558,6 +668,7 @@ mod tests {
         type Clock = StubClock;
         type Storage = StubStorage;
         type Keyboard = RecordingKeyboard;
+        type Power = RecordingPower;
 
         fn display(&mut self) -> &mut Self::Display {
             &mut self.display
@@ -573,6 +684,9 @@ mod tests {
         }
         fn storage(&mut self) -> &mut Self::Storage {
             &mut self.storage
+        }
+        fn power(&mut self) -> &mut Self::Power {
+            &mut self.power
         }
     }
 
@@ -631,6 +745,7 @@ mod tests {
             clock: StubClock,
             storage: StubStorage,
             keyboard: RecordingKeyboard::new(true),
+            power: RecordingPower::new(false),
         };
         let items = vec![
             VaultItem { id: Uuid::new_v4(), name: "a".into(), username: "a".into(), password: String::new(), uri: None, notes: None },
@@ -644,7 +759,7 @@ mod tests {
         // IS the assertion: `run` took the `Err` branch (not `Ok`)
         // `ITERATIONS` times in a row and kept going regardless, per the
         // presentation-surface ADR's "loop stays infallible" contract.
-        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, || {
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, None, || {
             iterations += 1;
             iterations <= ITERATIONS
         });
@@ -661,12 +776,13 @@ mod tests {
             clock: StubClock,
             storage: StubStorage,
             keyboard: RecordingKeyboard::new(true),
+            power: RecordingPower::new(false),
         };
         let mut app = App::new(10, 10, Vec::new());
         let mut sync = EmptySyncSource;
 
         let mut iterations = 0;
-        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, || {
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, None, || {
             iterations += 1;
             iterations <= 3
         });
@@ -686,6 +802,7 @@ mod tests {
             clock: StubClock,
             storage: StubStorage,
             keyboard: RecordingKeyboard::new(true),
+            power: RecordingPower::new(false),
         };
         let items = vec![
             VaultItem { id: Uuid::new_v4(), name: "a".into(), username: "a".into(), password: String::new(), uri: None, notes: None },
@@ -695,7 +812,7 @@ mod tests {
         let mut sync = EmptySyncSource;
 
         let mut iterations = 0;
-        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, || {
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, None, || {
             iterations += 1;
             iterations <= 3
         });
@@ -767,6 +884,7 @@ mod tests {
         clock: ControllableClock,
         storage: StubStorage,
         keyboard: RecordingKeyboard,
+        power: RecordingPower,
     }
     impl Platform for RecordingPlatform {
         type Display = RecordingDisplay;
@@ -774,6 +892,7 @@ mod tests {
         type Clock = ControllableClock;
         type Storage = StubStorage;
         type Keyboard = RecordingKeyboard;
+        type Power = RecordingPower;
 
         fn display(&mut self) -> &mut Self::Display {
             &mut self.display
@@ -789,6 +908,9 @@ mod tests {
         }
         fn storage(&mut self) -> &mut Self::Storage {
             &mut self.storage
+        }
+        fn power(&mut self) -> &mut Self::Power {
+            &mut self.power
         }
     }
 
@@ -810,6 +932,14 @@ mod tests {
         /// (accept) is the default here; use [`recording_platform_with_keyboard`]
         /// for a test that needs a rejecting sink instead.
         keyboard_calls: Rc<RefCell<Vec<crate::platform::OutputRequest>>>,
+        /// The `RecordingPower` handle sharing state with `platform.power`
+        /// -- `RecordingPower::new(false)` (not on external power) by
+        /// default here; unused by every test in this module except the
+        /// deep-sleep policy tests further down, which don't go through
+        /// this helper (they need a controllable link state too -- see
+        /// `PowerTestPlatform`).
+        #[allow(dead_code)]
+        power: RecordingPower,
     }
 
     /// `inputs` is the exact per-iteration `NavIntent` script `QueuedInput`
@@ -829,26 +959,28 @@ mod tests {
         let power_calls = Rc::new(RefCell::new(Vec::new()));
         let flush_count = Rc::new(RefCell::new(0));
         let keyboard_calls = Rc::clone(&keyboard.calls);
+        let power = RecordingPower::new(false);
         let platform = RecordingPlatform {
             display: RecordingDisplay { power_calls: Rc::clone(&power_calls), flush_count: Rc::clone(&flush_count) },
             input: QueuedInput(inputs),
             clock: clock.clone(),
             storage: StubStorage,
             keyboard,
+            power: power.clone(),
         };
-        RecordingSetup { platform, clock, power_calls, flush_count, keyboard_calls }
+        RecordingSetup { platform, clock, power_calls, flush_count, keyboard_calls, power }
     }
 
     #[test]
     fn no_input_past_the_idle_timeout_blanks_the_display_exactly_once_and_stops_flushing() {
         let idle_timeout = Duration::from_secs(120);
         // Never any input at all -- every poll returns empty.
-        let RecordingSetup { mut platform, clock, power_calls, flush_count, keyboard_calls: _ } = recording_platform(vec![Vec::new(); 3]);
+        let RecordingSetup { mut platform, clock, power_calls, flush_count, keyboard_calls: _, power: _ } = recording_platform(vec![Vec::new(); 3]);
         let mut app = App::new(320, 170, Vec::new());
         let mut sync = EmptySyncSource;
 
         let mut iterations = 0;
-        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), Some(idle_timeout), || {
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), Some(idle_timeout), None, || {
             iterations += 1;
             // Jump the clock past the timeout right before the *second*
             // iteration's frame_start is read, so iteration 1 sees
@@ -879,7 +1011,7 @@ mod tests {
         // the clock jumps past the timeout first -> Off. Iteration 3: a
         // `Next` intent arrives while Asleep -> should wake (On) and be
         // dropped, NOT reach `app.handle_input`.
-        let RecordingSetup { mut platform, clock, power_calls, flush_count: _, keyboard_calls: _ } = recording_platform(vec![Vec::new(), Vec::new(), vec![NavIntent::Next]]);
+        let RecordingSetup { mut platform, clock, power_calls, flush_count: _, keyboard_calls: _, power: _ } = recording_platform(vec![Vec::new(), Vec::new(), vec![NavIntent::Next]]);
         let mut app = App::new(320, 170, items.clone());
         // `EmptySyncSource` would be wrong here: `app.step` runs every
         // iteration regardless of idle/wake state, and an always-empty
@@ -891,7 +1023,7 @@ mod tests {
         let mut sync = FixedSyncSource(items);
 
         let mut iterations = 0;
-        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), Some(idle_timeout), || {
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), Some(idle_timeout), None, || {
             iterations += 1;
             if iterations == 2 {
                 clock.advance(idle_timeout + Duration::from_millis(1));
@@ -929,14 +1061,14 @@ mod tests {
         // the same "call `run` more than once on the same `App`/`Platform`
         // to get an inspection point mid-scenario" technique
         // `emulator/tests/headless_http_drive.rs` already uses.
-        let RecordingSetup { mut platform, clock: _, power_calls: power_calls2, flush_count: _, keyboard_calls: _ } = recording_platform(vec![vec![NavIntent::Next]]);
+        let RecordingSetup { mut platform, clock: _, power_calls: power_calls2, flush_count: _, keyboard_calls: _, power: _ } = recording_platform(vec![vec![NavIntent::Next]]);
         // Reuse the same `App` (navigator/selection state carries over);
         // only the platform is fresh, matching call 1's already-awake
         // ending state. Shadows the outer `platform`/`clock` bindings from
         // call 1 (already consumed by that `run` call above) rather than
         // introducing `platform2`/`clock2` names.
         let mut iterations2 = 0;
-        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), Some(idle_timeout), || {
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), Some(idle_timeout), None, || {
             iterations2 += 1;
             iterations2 <= 1
         });
@@ -955,7 +1087,7 @@ mod tests {
         let idle_timeout = Duration::from_secs(120);
 
         // No input, ever -- only the sync source changes.
-        let RecordingSetup { mut platform, clock, power_calls, flush_count, keyboard_calls: _ } = recording_platform(vec![Vec::new(); 4]);
+        let RecordingSetup { mut platform, clock, power_calls, flush_count, keyboard_calls: _, power: _ } = recording_platform(vec![Vec::new(); 4]);
         let mut app = App::new(320, 170, Vec::new());
         let item = VaultItem { id: Uuid::new_v4(), name: "a".into(), username: "a".into(), password: String::new(), uri: None, notes: None };
         // Iteration 1: unchanged (empty -> empty). Iteration 2: still
@@ -968,7 +1100,7 @@ mod tests {
         let mut sync = ScriptedSyncSource(std::collections::VecDeque::from(vec![Vec::new(), Vec::new(), vec![item]]));
 
         let mut iterations = 0;
-        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), Some(idle_timeout), || {
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), Some(idle_timeout), None, || {
             iterations += 1;
             if iterations == 2 {
                 clock.advance(idle_timeout + Duration::from_millis(1));
@@ -987,12 +1119,12 @@ mod tests {
         // `DEFAULT_IDLE_TIMEOUT`-sized step (well past any timeout that
         // would matter) -- with `idle_timeout: None`, none of that may
         // ever result in a `set_power` call.
-        let RecordingSetup { mut platform, clock, power_calls, flush_count: _, keyboard_calls: _ } = recording_platform(vec![Vec::new(); 10]);
+        let RecordingSetup { mut platform, clock, power_calls, flush_count: _, keyboard_calls: _, power: _ } = recording_platform(vec![Vec::new(); 10]);
         let mut app = App::new(320, 170, Vec::new());
         let mut sync = EmptySyncSource;
 
         let mut iterations = 0;
-        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, || {
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, None, || {
             iterations += 1;
             clock.advance(Duration::from_secs(120));
             iterations <= 10
@@ -1024,14 +1156,14 @@ mod tests {
 
     #[test]
     fn active_input_that_emits_output_is_forwarded_to_platform_keyboard() {
-        let RecordingSetup { mut platform, clock: _, power_calls: _, flush_count: _, keyboard_calls } =
+        let RecordingSetup { mut platform, clock: _, power_calls: _, flush_count: _, keyboard_calls, power: _ } =
             recording_platform(vec![vec![NavIntent::Activate]]);
         let mut app = App::new(320, 170, Vec::new());
         app.push_screen_for_test(emit_screen("hunter2"));
         let mut sync = EmptySyncSource;
 
         let mut iterations = 0;
-        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, || {
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, None, || {
             iterations += 1;
             iterations <= 1
         });
@@ -1054,7 +1186,7 @@ mod tests {
         // `DisplaySurface::flush` failure -- never propagating into a panic
         // or stopping the loop.
         const ITERATIONS: usize = 5;
-        let RecordingSetup { mut platform, clock: _, power_calls: _, flush_count: _, keyboard_calls } =
+        let RecordingSetup { mut platform, clock: _, power_calls: _, flush_count: _, keyboard_calls, power: _ } =
             recording_platform_with_keyboard(vec![vec![NavIntent::Activate]; ITERATIONS], RecordingKeyboard::new(false));
         let mut app = App::new(320, 170, Vec::new());
         app.push_screen_for_test(emit_screen("hunter2"));
@@ -1064,7 +1196,7 @@ mod tests {
         // The absence of a panic across every one of these iterations IS
         // part of the assertion, mirroring the display-flush-failure test's
         // own framing.
-        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, || {
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, None, || {
             iterations += 1;
             iterations <= ITERATIONS
         });
@@ -1088,6 +1220,7 @@ mod tests {
         clock: StubClock,
         storage: StubStorage,
         keyboard: SettableLinkKeyboard,
+        power: RecordingPower,
     }
     impl Platform for LinkStatePlatform {
         type Display = StubDisplay;
@@ -1095,6 +1228,7 @@ mod tests {
         type Clock = StubClock;
         type Storage = StubStorage;
         type Keyboard = SettableLinkKeyboard;
+        type Power = RecordingPower;
 
         fn display(&mut self) -> &mut Self::Display {
             &mut self.display
@@ -1110,6 +1244,9 @@ mod tests {
         }
         fn storage(&mut self) -> &mut Self::Storage {
             &mut self.storage
+        }
+        fn power(&mut self) -> &mut Self::Power {
+            &mut self.power
         }
     }
 
@@ -1132,6 +1269,7 @@ mod tests {
             clock: StubClock,
             storage: StubStorage,
             keyboard: SettableLinkKeyboard(Rc::clone(&link_state)),
+            power: RecordingPower::new(false),
         };
         let mut app = App::new(320, 170, Vec::new());
         assert_eq!(
@@ -1142,7 +1280,7 @@ mod tests {
         let mut sync = EmptySyncSource;
 
         let mut iterations = 0;
-        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, || {
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, None, || {
             iterations += 1;
             iterations <= 1
         });
@@ -1154,7 +1292,7 @@ mod tests {
 
         link_state.set(crate::platform::HidLinkState::Connected);
         let mut iterations2 = 0;
-        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, || {
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, None, || {
             iterations2 += 1;
             iterations2 <= 1
         });
@@ -1162,6 +1300,210 @@ mod tests {
             app.link_state(),
             crate::platform::HidLinkState::Connected,
             "run must copy the platform's newly reported link state into App on the very next iteration"
+        );
+    }
+
+    // --- Deep sleep (epic ai-bitwarden-hw-key-194) ---
+    //
+    // None of the existing test `Platform` structs above combine a
+    // controllable clock (needed to deterministically cross `Tb`, which is
+    // minutes-scale -- a real test can't just sleep that long) with a
+    // controllable link state (needed to prove the Connected/Pairing veto)
+    // and an inspectable `PowerControl` -- `PowerTestPlatform` below is
+    // purpose-built for exactly that combination.
+
+    struct PowerTestPlatform {
+        display: StubDisplay,
+        input: QueuedInput,
+        clock: ControllableClock,
+        storage: StubStorage,
+        keyboard: SettableLinkKeyboard,
+        power: RecordingPower,
+    }
+    impl Platform for PowerTestPlatform {
+        type Display = StubDisplay;
+        type Input = QueuedInput;
+        type Clock = ControllableClock;
+        type Storage = StubStorage;
+        type Keyboard = SettableLinkKeyboard;
+        type Power = RecordingPower;
+
+        fn display(&mut self) -> &mut Self::Display {
+            &mut self.display
+        }
+        fn input(&mut self) -> &mut Self::Input {
+            &mut self.input
+        }
+        fn clock(&self) -> &Self::Clock {
+            &self.clock
+        }
+        fn keyboard(&mut self) -> &mut Self::Keyboard {
+            &mut self.keyboard
+        }
+        fn storage(&mut self) -> &mut Self::Storage {
+            &mut self.storage
+        }
+        fn power(&mut self) -> &mut Self::Power {
+            &mut self.power
+        }
+    }
+
+    /// Builds a [`PowerTestPlatform`] that polls `iterations` empty
+    /// `NavIntent` vecs (these tests only ever exercise the no-input idle
+    /// path -- input arriving would reset `last_input` and defeat the
+    /// point), starting at `link_state` with `external_power` as given.
+    /// Returns the platform plus the `ControllableClock`/`RecordingPower`
+    /// handles a test needs to jump time and inspect `enter_deep_sleep`
+    /// calls after `platform` has been moved into `run`.
+    fn power_test_platform(iterations: usize, link_state: HidLinkState, external_power: bool) -> (PowerTestPlatform, ControllableClock, RecordingPower) {
+        let clock = ControllableClock::new();
+        let power = RecordingPower::new(external_power);
+        let platform = PowerTestPlatform {
+            display: StubDisplay { flush_count: Rc::new(RefCell::new(0)) },
+            input: QueuedInput(vec![Vec::new(); iterations]),
+            clock: clock.clone(),
+            storage: StubStorage,
+            keyboard: SettableLinkKeyboard(Rc::new(Cell::new(link_state))),
+            power: power.clone(),
+        };
+        (platform, clock, power)
+    }
+
+    #[test]
+    fn deep_sleep_fires_once_idle_past_tb_while_disconnected_and_off_external_power() {
+        let deep_sleep_timeout = Duration::from_secs(600);
+        let (mut platform, clock, power) = power_test_platform(3, HidLinkState::Disconnected, false);
+        let mut app = App::new(320, 170, Vec::new());
+        let mut sync = EmptySyncSource;
+
+        let mut iterations = 0;
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, Some(deep_sleep_timeout), || {
+            iterations += 1;
+            if iterations == 2 {
+                clock.advance(deep_sleep_timeout + Duration::from_millis(1));
+            }
+            iterations <= 3
+        });
+
+        assert_eq!(power.deep_sleep_call_count(), 1, "eligible on every condition -- must fire, and exactly once");
+    }
+
+    #[test]
+    fn deep_sleep_never_fires_while_the_link_is_connected() {
+        let deep_sleep_timeout = Duration::from_secs(600);
+        let (mut platform, clock, power) = power_test_platform(3, HidLinkState::Connected, false);
+        let mut app = App::new(320, 170, Vec::new());
+        let mut sync = EmptySyncSource;
+
+        let mut iterations = 0;
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, Some(deep_sleep_timeout), || {
+            iterations += 1;
+            if iterations == 2 {
+                clock.advance(deep_sleep_timeout + Duration::from_millis(1));
+            }
+            iterations <= 3
+        });
+
+        assert_eq!(power.deep_sleep_call_count(), 0, "an active BLE HID connection must veto deep sleep even though idle time alone is eligible");
+    }
+
+    #[test]
+    fn deep_sleep_never_fires_while_pairing_is_in_progress() {
+        let deep_sleep_timeout = Duration::from_secs(600);
+        let (mut platform, clock, power) = power_test_platform(3, HidLinkState::Pairing, false);
+        let mut app = App::new(320, 170, Vec::new());
+        let mut sync = EmptySyncSource;
+
+        let mut iterations = 0;
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, Some(deep_sleep_timeout), || {
+            iterations += 1;
+            if iterations == 2 {
+                clock.advance(deep_sleep_timeout + Duration::from_millis(1));
+            }
+            iterations <= 3
+        });
+
+        assert_eq!(power.deep_sleep_call_count(), 0, "an in-progress pairing must veto deep sleep exactly like an established connection");
+    }
+
+    #[test]
+    fn deep_sleep_never_fires_while_on_external_power() {
+        let deep_sleep_timeout = Duration::from_secs(600);
+        let (mut platform, clock, power) = power_test_platform(3, HidLinkState::Disconnected, true);
+        let mut app = App::new(320, 170, Vec::new());
+        let mut sync = EmptySyncSource;
+
+        let mut iterations = 0;
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, Some(deep_sleep_timeout), || {
+            iterations += 1;
+            if iterations == 2 {
+                clock.advance(deep_sleep_timeout + Duration::from_millis(1));
+            }
+            iterations <= 3
+        });
+
+        assert_eq!(power.deep_sleep_call_count(), 0, "external (e.g. USB) power must veto deep sleep even though idle time and link state are both eligible");
+    }
+
+    #[test]
+    fn deep_sleep_never_fires_before_idle_time_reaches_tb() {
+        let deep_sleep_timeout = Duration::from_secs(600);
+        let (mut platform, clock, power) = power_test_platform(3, HidLinkState::Disconnected, false);
+        let mut app = App::new(320, 170, Vec::new());
+        let mut sync = EmptySyncSource;
+
+        let mut iterations = 0;
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, Some(deep_sleep_timeout), || {
+            iterations += 1;
+            // Advance well past `Ta` but deliberately short of `Tb`.
+            if iterations == 2 {
+                clock.advance(deep_sleep_timeout - Duration::from_secs(1));
+            }
+            iterations <= 3
+        });
+
+        assert_eq!(power.deep_sleep_call_count(), 0, "idle time short of Tb must never trigger deep sleep");
+    }
+
+    #[test]
+    fn deep_sleep_never_fires_when_the_deep_sleep_timeout_is_none() {
+        // The `IdlePowerSetting`-disabled path: `None` must disable the
+        // tier entirely, mirroring `idle_timeout_none_never_sleeps_no_
+        // matter_how_much_time_passes` above for the screensaver tier.
+        let (mut platform, clock, power) = power_test_platform(5, HidLinkState::Disconnected, false);
+        let mut app = App::new(320, 170, Vec::new());
+        let mut sync = EmptySyncSource;
+
+        let mut iterations = 0;
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, None, || {
+            iterations += 1;
+            clock.advance(Duration::from_secs(3600));
+            iterations <= 5
+        });
+
+        assert_eq!(power.deep_sleep_call_count(), 0, "deep_sleep_timeout: None must disable the tier entirely, no matter how much idle time passes");
+    }
+
+    #[test]
+    fn deep_sleep_fires_at_most_once_even_if_eligibility_persists_across_many_more_iterations() {
+        let deep_sleep_timeout = Duration::from_secs(600);
+        let (mut platform, clock, power) = power_test_platform(20, HidLinkState::Disconnected, false);
+        let mut app = App::new(320, 170, Vec::new());
+        let mut sync = EmptySyncSource;
+
+        let mut iterations = 0;
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, Some(deep_sleep_timeout), || {
+            iterations += 1;
+            if iterations == 2 {
+                clock.advance(deep_sleep_timeout + Duration::from_millis(1));
+            }
+            iterations <= 20
+        });
+
+        assert_eq!(
+            power.deep_sleep_call_count(),
+            1,
+            "a no-op host stub keeps returning from enter_deep_sleep, unlike real hardware -- run must still guard against firing on every later iteration"
         );
     }
 }

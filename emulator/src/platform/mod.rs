@@ -1,6 +1,10 @@
 //! Host implementations of `bhk_core::platform`'s capability-bundle traits
-//! (`DisplaySurface`, `InputSource`, `Clock`, `Storage`, `KeyboardOutput`),
-//! plus a small `Platform` bundle wiring them together.
+//! (`DisplaySurface`, `InputSource`, `Clock`, `Storage`, `KeyboardOutput`,
+//! `PowerControl`), plus a small `Platform` bundle wiring them together.
+//!
+//! [`power::RecordingPowerControl`] is the `PowerControl` capability's
+//! real (if inert) implementation (epic `ai-bitwarden-hw-key-194`, the
+//! deep-sleep mechanism) — see that module's doc comment.
 //!
 //! [`keyboard::SharedCapturingKeyboard`] is the `KeyboardOutput`
 //! capability's real implementation (bead `ai-bitwarden-hw-key-gty.5`,
@@ -41,6 +45,9 @@ pub mod host_platform;
 pub mod input;
 pub mod keyboard;
 pub mod minifb_surface;
+// Recording/no-op `PowerControl` (epic ai-bitwarden-hw-key-194's deep-sleep
+// mechanism) -- see the module's own doc comment.
+pub mod power;
 // Host-side half of the agent verify-seam over serial (WS5, bead
 // ai-bitwarden-hw-key-2ox.5): converts a captured real-T-Embed framebuffer
 // (raw wire bytes) into a PNG. See the module doc for how this relates to
@@ -54,5 +61,6 @@ pub use host_platform::HostPlatform;
 pub use input::{HttpInput, NoopInput, WindowedInput};
 pub use keyboard::{CapturingKeyboard, SharedCapturingKeyboard, TypedStep};
 pub use minifb_surface::MinifbSurface;
+pub use power::RecordingPowerControl;
 pub use remote_verify_png::{framebuffer_bytes_to_png, FramebufferPngError};
 pub use storage::{FileStorage, FileStorageError};

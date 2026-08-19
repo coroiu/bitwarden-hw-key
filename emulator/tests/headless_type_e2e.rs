@@ -78,7 +78,7 @@ use std::time::Duration;
 
 use bhk_core::{run, App, SyncSource};
 use emulator::desktop::{DesktopStorage, PushSyncSource, SyncServer};
-use emulator::platform::{FileStorage, HostPlatform, HttpInput, SharedCapturingKeyboard, SharedHeadlessSurface, TypedStep};
+use emulator::platform::{FileStorage, HostPlatform, HttpInput, RecordingPowerControl, SharedCapturingKeyboard, SharedHeadlessSurface, TypedStep};
 use push_protocol::{Credential, SyncRequest};
 use uuid::Uuid;
 
@@ -164,7 +164,7 @@ fn drive_one_frame(platform: &mut HostPlatform<SharedHeadlessSurface, HttpInput>
     // `idle_timeout: None`: this test is purely about NavIntent delivery
     // and output capture, not the idle/wake seam (already covered by
     // `idle_wake_headless_e2e.rs`).
-    run(platform, app, sync, Duration::from_millis(0), None, || {
+    run(platform, app, sync, Duration::from_millis(0), None, None, || {
         iterations += 1;
         iterations <= 1
     });
@@ -225,7 +225,7 @@ fn typing_a_synced_credentials_username_and_password_through_the_full_nav_path_i
 
     let kv_storage_path = std::env::temp_dir().join(format!("bhk-headless-type-e2e-test-{}.json", Uuid::new_v4()));
     let kv_storage = FileStorage::new(kv_storage_path).expect("open a temp kv store");
-    let mut platform = HostPlatform::new(surface, HttpInput::new(input_queue), kv_storage, keyboard);
+    let mut platform = HostPlatform::new(surface, HttpInput::new(input_queue), kv_storage, keyboard, RecordingPowerControl::new());
     let mut app = App::new(WIDTH, HEIGHT, initial_items);
 
     // Frame 0: initial render of the Home root screen (no input yet).
@@ -322,7 +322,7 @@ fn autofill_types_username_tab_password_as_one_atomic_sequence_over_http() {
 
     let kv_storage_path = std::env::temp_dir().join(format!("bhk-headless-autofill-e2e-test-{}.json", Uuid::new_v4()));
     let kv_storage = FileStorage::new(kv_storage_path).expect("open a temp kv store");
-    let mut platform = HostPlatform::new(surface, HttpInput::new(input_queue), kv_storage, keyboard);
+    let mut platform = HostPlatform::new(surface, HttpInput::new(input_queue), kv_storage, keyboard, RecordingPowerControl::new());
     let mut app = App::new(WIDTH, HEIGHT, initial_items);
 
     // Frame 0: initial render of the Home root screen (no input yet).

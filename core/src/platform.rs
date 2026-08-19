@@ -252,13 +252,42 @@ pub trait KeyboardOutput {
     fn link_state(&self) -> HidLinkState;
 }
 
-/// Capability bundle: groups the five injected platform traits behind a
+/// Controls the device's deeper (below display-blank) power state — the
+/// deep-sleep tier of the idle-power policy (epic `ai-bitwarden-hw-key-194`,
+/// Ada's design 2026-08-19). Implementations: firmware's real ESP32-S3
+/// deep-sleep actuator (ext1 wake on the rotary encoder's GPIO4/GPIO5
+/// pins), the emulator's recording/no-op stub. `crate::run::run` is the
+/// only caller — see `crate::power` for the setting that decides whether
+/// (and when) it ever actually does.
+pub trait PowerControl {
+    /// Whether the device is currently running on external (e.g. USB)
+    /// power rather than battery. `crate::run::run`'s deep-sleep policy
+    /// treats this as an unconditional veto — regardless of idle time or
+    /// link state — so plugging in for development/flashing (or, on
+    /// hardware with a dumb USB charger, just charging) never drops the
+    /// device into deep sleep out from under whatever is using that
+    /// connection.
+    fn on_external_power(&self) -> bool;
+
+    /// Enters deep sleep. On real hardware this is a one-way trip for the
+    /// running process: the ESP32-S3's `esp_deep_sleep_start` never
+    /// returns — the device is fully off until a wake source (the rotary
+    /// encoder's quadrature pins) fires an ext1 wakeup and the chip cold
+    /// boots, re-running `main` from scratch. Host implementations (no
+    /// real hardware to power down) instead just record that the call
+    /// happened, so `crate::run::run`'s policy is testable without a
+    /// device.
+    fn enter_deep_sleep(&mut self);
+}
+
+/// Capability bundle: groups the six injected platform traits behind a
 /// single generic parameter, so app-wiring code (the unified main loop,
-/// W7) can be generic over "a platform" instead of threading five separate
+/// W7) can be generic over "a platform" instead of threading six separate
 /// type parameters through every function signature.
 ///
 /// `Keyboard`/`keyboard()` (bead `ai-bitwarden-hw-key-gty.1`, M2 "Type it")
-/// is the newest capability, added alongside the original four
+/// and `Power`/`power()` (bead `ai-bitwarden-hw-key-194`, deep sleep) are
+/// the two capabilities added after the original four
 /// (`Display`/`Input`/`Clock`/`Storage`) from the presentation-surface
 /// ADR — see `.planning/decisions/2026-08-18-m2-ble-hid-output-seam.md`.
 pub trait Platform {
@@ -267,10 +296,12 @@ pub trait Platform {
     type Clock: Clock;
     type Storage: Storage;
     type Keyboard: KeyboardOutput;
+    type Power: PowerControl;
 
     fn display(&mut self) -> &mut Self::Display;
     fn input(&mut self) -> &mut Self::Input;
     fn clock(&self) -> &Self::Clock;
     fn storage(&mut self) -> &mut Self::Storage;
     fn keyboard(&mut self) -> &mut Self::Keyboard;
+    fn power(&mut self) -> &mut Self::Power;
 }

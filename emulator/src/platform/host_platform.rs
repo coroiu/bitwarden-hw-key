@@ -17,6 +17,7 @@ use bhk_core::platform::{DisplaySurface, InputSource, Platform};
 
 use super::clock::HostClock;
 use super::keyboard::SharedCapturingKeyboard;
+use super::power::RecordingPowerControl;
 use super::storage::FileStorage;
 
 pub struct HostPlatform<D: DisplaySurface, I: InputSource> {
@@ -36,12 +37,18 @@ pub struct HostPlatform<D: DisplaySurface, I: InputSource> {
     /// `type_text` writes into, mirroring why `display` is a
     /// `SharedHeadlessSurface` rather than a plain `HeadlessSurface` there.
     keyboard: SharedCapturingKeyboard,
+    /// The `PowerControl` capability (epic `ai-bitwarden-hw-key-194`, the
+    /// deep-sleep mechanism). Concrete, mirroring `keyboard` above — see
+    /// [`RecordingPowerControl`]'s doc comment for why the host's
+    /// implementation is a recording/no-op stub rather than anything that
+    /// actually sleeps the process.
+    power: RecordingPowerControl,
 }
 
 impl<D: DisplaySurface, I: InputSource> HostPlatform<D, I> {
     #[must_use]
-    pub fn new(display: D, input: I, storage: FileStorage, keyboard: SharedCapturingKeyboard) -> Self {
-        Self { display, input, clock: HostClock::new(), storage, keyboard }
+    pub fn new(display: D, input: I, storage: FileStorage, keyboard: SharedCapturingKeyboard, power: RecordingPowerControl) -> Self {
+        Self { display, input, clock: HostClock::new(), storage, keyboard, power }
     }
 }
 
@@ -51,6 +58,7 @@ impl<D: DisplaySurface, I: InputSource> Platform for HostPlatform<D, I> {
     type Clock = HostClock;
     type Storage = FileStorage;
     type Keyboard = SharedCapturingKeyboard;
+    type Power = RecordingPowerControl;
 
     fn display(&mut self) -> &mut Self::Display {
         &mut self.display
@@ -71,13 +79,17 @@ impl<D: DisplaySurface, I: InputSource> Platform for HostPlatform<D, I> {
     fn keyboard(&mut self) -> &mut Self::Keyboard {
         &mut self.keyboard
     }
+
+    fn power(&mut self) -> &mut Self::Power {
+        &mut self.power
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::platform::{HeadlessSurface, NoopInput};
-    use bhk_core::platform::{Clock, HidLinkState, KeyboardOutput, OutputRequest, OutputRequestBody, Storage};
+    use bhk_core::platform::{Clock, HidLinkState, KeyboardOutput, OutputRequest, OutputRequestBody, PowerControl, Storage};
     use bhk_core::render::{FrameBuffer565, Navigator, Screen};
 
     #[test]
@@ -87,8 +99,13 @@ mod tests {
             uuid::Uuid::new_v4()
         )))
         .unwrap();
-        let mut platform =
-            HostPlatform::new(HeadlessSurface::new(), NoopInput::new(), storage, SharedCapturingKeyboard::new());
+        let mut platform = HostPlatform::new(
+            HeadlessSurface::new(),
+            NoopInput::new(),
+            storage,
+            SharedCapturingKeyboard::new(),
+            RecordingPowerControl::new(),
+        );
 
         // Exercise every accessor through the `Platform` trait object,
         // proving the bundle actually satisfies the trait, not just that
@@ -98,6 +115,9 @@ mod tests {
         assert_eq!(platform.storage().get("missing"), None);
         assert_eq!(platform.keyboard().link_state(), HidLinkState::Connected);
         assert!(platform.keyboard().type_text(OutputRequest { body: OutputRequestBody::TypeText("hunter2".to_string()) }));
+        assert!(!platform.power().on_external_power());
+        platform.power().enter_deep_sleep();
+        assert_eq!(platform.power().deep_sleep_call_count(), 1);
 
         let navigator = Navigator::new(Screen::new("Test", vec![]));
         let mut framebuffer = FrameBuffer565::new(10, 10);

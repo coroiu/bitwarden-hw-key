@@ -28,7 +28,7 @@ use bhk_core::render::ROW_HEIGHT;
 use bhk_core::{run, App, SyncSource, VaultItem};
 use embedded_graphics::prelude::RgbColor;
 use emulator::desktop::{DesktopStorage, SyncServer};
-use emulator::platform::{FileStorage, HostPlatform, HttpInput, SharedCapturingKeyboard, SharedHeadlessSurface};
+use emulator::platform::{FileStorage, HostPlatform, HttpInput, RecordingPowerControl, SharedCapturingKeyboard, SharedHeadlessSurface};
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 170;
@@ -133,7 +133,7 @@ fn injecting_a_navintent_over_http_moves_the_selection_and_is_observable_in_the_
     let kv_storage_path = std::env::temp_dir().join(format!("bhk-headless-http-drive-test-{}.json", uuid::Uuid::new_v4()));
     let kv_storage = FileStorage::new(kv_storage_path).expect("open a temp kv store");
     let mut platform =
-        HostPlatform::new(surface, HttpInput::new(input_queue), kv_storage, SharedCapturingKeyboard::new());
+        HostPlatform::new(surface, HttpInput::new(input_queue), kv_storage, SharedCapturingKeyboard::new(), RecordingPowerControl::new());
 
     // Three items so a moved selection lands on a second, distinguishable
     // row rather than clamping back to the same one.
@@ -175,7 +175,7 @@ fn injecting_a_navintent_over_http_moves_the_selection_and_is_observable_in_the_
     // `idle_timeout: None` -- this test is about NavIntent delivery over
     // HTTP (bead ai-bitwarden-hw-key-0w5/W7), not the idle-screensaver
     // seam (bead ai-bitwarden-hw-key-dje.2).
-    run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, || {
+    run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, None, || {
         iterations += 1;
         iterations <= 1
     });
@@ -195,7 +195,7 @@ fn injecting_a_navintent_over_http_moves_the_selection_and_is_observable_in_the_
     // moves its selection, and the app re-renders -- no changes to
     // `bhk_core::run::run` itself were needed for any of this. ---
     let mut iterations = 0;
-    run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, || {
+    run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, None, || {
         iterations += 1;
         iterations <= 1
     });

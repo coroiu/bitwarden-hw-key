@@ -1,8 +1,13 @@
 //! Lilygo T-Embed (ESP32-S3) board adapter: concrete implementations of
-//! `bhk_core::platform`'s five traits (`DisplaySurface`, `InputSource`,
-//! `Clock`, `Storage`, `KeyboardOutput`) for the real hardware target,
-//! assembled by [`platform::BoardPlatform`] and driven by the unified
-//! `bhk_core::run` loop from `main.rs` (W7).
+//! `bhk_core::platform`'s six traits (`DisplaySurface`, `InputSource`,
+//! `Clock`, `Storage`, `KeyboardOutput`, `PowerControl`) for the real
+//! hardware target, assembled by [`platform::BoardPlatform`] and driven by
+//! the unified `bhk_core::run` loop from `main.rs` (W7).
+//!
+//! [`power::BoardPowerControl`] is the `PowerControl` capability (epic
+//! `ai-bitwarden-hw-key-194`, deep sleep) — see that module's doc comment,
+//! in particular its SAFETY note on why it is compiled into every build
+//! but not armed by default.
 //!
 //! [`ble_keyboard::BleHidKeyboard`] is the real `KeyboardOutput`
 //! capability (bead `ai-bitwarden-hw-key-gty.9`, M2 "Type it"'s BLE HID
@@ -27,6 +32,11 @@ pub mod clock;
 pub mod framed_log;
 pub mod nvs_storage;
 pub mod platform;
+// The `PowerControl` capability's real ESP32-S3 actuator (epic
+// ai-bitwarden-hw-key-194, deep sleep) -- see the module's own doc
+// comment, in particular the SAFETY note on why it is not armed by
+// default despite being part of every build.
+pub mod power;
 // WS5 (bead ai-bitwarden-hw-key-2ox.5), gated entirely behind the
 // off-by-default `remote-verify` cargo feature -- see the module's own
 // doc comment. Not part of the default build.
@@ -47,6 +57,7 @@ pub mod usb_serial_link;
 pub use board_config::{BoardPeripherals, DISPLAY_HEIGHT, DISPLAY_WIDTH};
 pub use nvs_storage::NvsStorage;
 pub use platform::BoardPlatform;
+pub use power::BoardPowerControl;
 pub use rotary_input::RotaryEncoderInput;
 pub use st7789_surface::St7789Surface;
 // Used by both `main.rs`'s `#[cfg(feature = "usb-link-echo")]` harness

@@ -44,7 +44,7 @@ use bhk_core::render::chrome::TITLE_BAR_HEIGHT;
 use bhk_core::render::theme::palette;
 use bhk_core::{run, App, SyncSource, VaultItem};
 use embedded_graphics::prelude::RgbColor;
-use emulator::platform::{FileStorage, HostPlatform, HttpInput, SharedCapturingKeyboard, SharedHeadlessSurface};
+use emulator::platform::{FileStorage, HostPlatform, HttpInput, RecordingPowerControl, SharedCapturingKeyboard, SharedHeadlessSurface};
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 170;
@@ -106,6 +106,7 @@ fn driving_to_idle_blanks_the_headless_screenshot_and_an_injected_intent_restore
         HttpInput::new(Arc::clone(&input_queue)),
         kv_storage,
         SharedCapturingKeyboard::new(),
+        RecordingPowerControl::new(),
     );
 
     let items = vec![vault_item("Bitwarden.com"), vault_item("GitHub")];
@@ -127,7 +128,7 @@ fn driving_to_idle_blanks_the_headless_screenshot_and_an_injected_intent_restore
     let mut idle_screenshot: Option<image::RgbImage> = None;
 
     let mut iterations = 0u32;
-    run(&mut platform, &mut app, &mut sync, FRAME_BUDGET, Some(TEST_IDLE_TIMEOUT), || {
+    run(&mut platform, &mut app, &mut sync, FRAME_BUDGET, Some(TEST_IDLE_TIMEOUT), None, || {
         iterations += 1;
 
         if iterations == CHECKPOINT_INITIAL {
