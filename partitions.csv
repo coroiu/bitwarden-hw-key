@@ -71,12 +71,15 @@ phy_init, data, phy,     ,        0x1000,
 # real per-entry/page overhead and a hard ceiling this project's own
 # measurement (`core::vault_persistence`'s module doc, bead dh9) showed a
 # large real vault (hundreds of items, or many with long notes) can
-# exceed. Subtype `0x40` is ESP-IDF's generic "user-defined data
-# partition" subtype (`ESP_PARTITION_SUBTYPE_ANY`-adjacent custom range;
-# there is no more specific standard data subtype for "arbitrary raw
-# blob, not FAT/SPIFFS/OTA/NVS/coredump/efuse" -- see
-# `esp_idf_svc::partition::EspDataPartitionSubtype` for the standard
-# ones, none of which fit). `firmware::board::vault_blob_storage::
+# exceed. Subtype is `spiffs` (0x82) NOT because we mount a SPIFFS
+# filesystem -- VaultBlobStorage does RAW reads/writes -- but because
+# espflash's partition-table parser (the esp-idf-part crate) PANICS
+# (unwrap-on-None, esp-idf-part 0.4.1 partition/mod.rs:171) on a custom
+# subtype like the originally-chosen `0x40`, which aborted a flash and
+# left the board blank 2026-08-19; espflash requires a STANDARD data
+# subtype it recognizes. The tag is cosmetic to us because the partition
+# is found by LABEL (see below), so `spiffs` is a benign standard tag.
+# `firmware::board::vault_blob_storage::
 # VaultBlobStorage` (bead 46o.3) is the `bhk_core::platform::Storage`
 # impl reading/writing this partition directly via `esp_idf_svc::
 # partition::EspPartition`, found by LABEL ("vault") rather than by
@@ -86,7 +89,7 @@ phy_init, data, phy,     ,        0x1000,
 # still comfortably under 100KB) chosen for the same reason `factory`
 # below is sized well above its own current measurement -- room to grow
 # without another partition-table revision.
-vault,    data, 0x40,    ,        0x200000,
+vault,    data, spiffs,  ,        0x200000,
 # factory: bumped from the stock 1M (1,048,576B) to 3M (3,145,728B) --
 # ~2.45x the gty.3 spike's measured 1,284,416B product+NimBLE size, ample
 # headroom for gty.9's larger real actuator while still leaving the vast
