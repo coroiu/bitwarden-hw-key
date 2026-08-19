@@ -102,7 +102,7 @@ impl HomeMenu {
         vec![
             ListItem::new("Vault").with_sublabel(self.vault_sublabel()).with_icon(icon::SHIELD),
             ListItem::new("Pair device").with_sublabel("coming soon").with_icon(icon::BLUETOOTH),
-            ListItem::new("Settings").with_sublabel("coming soon").with_icon(icon::COG),
+            ListItem::new("Settings").with_icon(icon::COG),
         ]
     }
 
