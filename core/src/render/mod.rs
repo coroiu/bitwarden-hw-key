@@ -12,6 +12,10 @@
 //! - [`chrome`]: fixed title/content/hint region layout
 //!   ([`compute_chrome`]).
 //! - [`list`]: [`VerticalList`], the one content widget this bead needs.
+//! - [`menu`][]: [`MenuList`]/[`MenuItem`] (bead `ai-bitwarden-hw-key-gty.13`)
+//!   — the chip-less, single-line action-row style used by the field
+//!   action menu and the detail view's own Autofill row, kept deliberately
+//!   separate from `list`'s two-line credential-row style.
 //! - [`message`]: [`MessageView`] (bead `ai-bitwarden-hw-key-mwg`) — the
 //!   shared "nothing to show here" widget (icon + headline + subline),
 //!   promoted out of `credential_list_view.rs`'s content states so the
@@ -50,6 +54,7 @@
 pub mod chrome;
 pub mod framebuffer;
 pub mod list;
+pub mod menu;
 pub mod message;
 pub mod navigator;
 pub mod screen;
@@ -60,6 +65,7 @@ pub mod widget;
 pub use chrome::{compute_chrome, ChromeLayout};
 pub use framebuffer::FrameBuffer565;
 pub use list::{ListItem, VerticalList, ROW_HEIGHT};
+pub use menu::{MenuItem, MenuList};
 pub use message::MessageView;
 pub use navigator::Navigator;
 pub use screen::Screen;

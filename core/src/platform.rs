@@ -114,24 +114,96 @@ impl std::fmt::Debug for OutputRequest {
     }
 }
 
-/// The payload of an [`OutputRequest`]. `TypeText` is the only variant the
-/// M2 `PoC` needs; the enum shape (rather than a bare `String` on
-/// `OutputRequest` itself) leaves room for future control keystrokes
-/// (`PressEnter`, `PressTab`, ...) per the ADR, without another
-/// `OutputRequest` shape change.
+/// A single non-secret HID control keystroke an [`OutputStep::Key`] can
+/// request. Deliberately a closed, tiny set (not a general keycode enum):
+///
+/// - `Tab`: field-to-field navigation, used by the Autofill row's
+///   `Sequence[Type(username), Key(Tab), Type(password)]` (bead
+///   `ai-bitwarden-hw-key-gty.13`, Uma's design) to move from a login
+///   form's username field to its password field without knowing anything
+///   about the host page.
+/// - `Enter`: **not emitted by anything today**. Andreas's explicit,
+///   approved call for Autofill is NO auto-submit by default — the device
+///   is blind to host focus, so a stray `Enter` into an unknown field is
+///   the one irreversible harm this design avoids (a wrong Tab/Type is at
+///   worst annoying and visible; a wrong Enter can submit a form). `Enter`
+///   exists in this enum now so a future opt-in (a Settings/per-credential
+///   toggle that appends `Key(Enter)` to the Sequence) is an
+///   `OutputStep` the seam already carries, not another shape change.
+///
+/// Carries no secret, so [`OutputStep`]'s hand-written `Debug` renders it
+/// literally rather than redacting it (contrast `OutputStep::Type`'s
+/// payload).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HidKey {
+    Tab,
+    Enter,
+}
+
+impl HidKey {
+    /// The ASCII control character `hid_keymap::text_to_reports` already
+    /// maps to this key (`'\t'` for [`HidKey::Tab`], `'\n'` for
+    /// [`HidKey::Enter`]) — lets a `KeyboardOutput` impl (firmware's BLE
+    /// actuator, the emulator's capturing sink) reuse that existing
+    /// char-to-HID-usage lookup table for a lone control key instead of
+    /// hand-rolling a second Tab/Enter usage-ID mapping.
+    #[must_use]
+    pub fn as_char(self) -> char {
+        match self {
+            HidKey::Tab => '\t',
+            HidKey::Enter => '\n',
+        }
+    }
+}
+
+/// One step of an [`OutputRequestBody::Sequence`]: either type a string of
+/// characters, or press a single control key (see [`HidKey`]). Together
+/// these are what let Autofill (bead `ai-bitwarden-hw-key-gty.13`) express
+/// "type the username, press Tab, type the password" as a single atomic
+/// [`OutputRequest`] instead of three separate ones a host could see
+/// interleaved with unrelated activity.
+#[derive(Clone, PartialEq, Eq)]
+pub enum OutputStep {
+    Type(String),
+    Key(HidKey),
+}
+
+impl std::fmt::Debug for OutputStep {
+    /// Redacts `Type`'s payload exactly like [`OutputRequestBody::TypeText`]'s
+    /// existing redaction (character count only); `Key` carries no secret
+    /// (see [`HidKey`]'s doc comment) so it's rendered literally.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Type(text) => write!(f, "Type(<redacted, {} chars>)", text.chars().count()),
+            Self::Key(key) => write!(f, "Key({key:?})"),
+        }
+    }
+}
+
+/// The payload of an [`OutputRequest`]. `TypeText` is the original M2
+/// `PoC` shape (a single field's plaintext, no control keys) — kept as
+/// its own variant rather than migrated to a one-element `Sequence`, to
+/// minimize churn to the existing per-field "Type X" menu rows (bead
+/// `ai-bitwarden-hw-key-gty.4`) and their tests. `Sequence` (bead
+/// `ai-bitwarden-hw-key-gty.13`) is the general shape: an ordered list of
+/// [`OutputStep`]s, for actions — like Autofill — that need more than one
+/// field's text and/or a control keystroke in between.
 #[derive(Clone, PartialEq, Eq)]
 pub enum OutputRequestBody {
     TypeText(String),
+    Sequence(Vec<OutputStep>),
 }
 
 impl std::fmt::Debug for OutputRequestBody {
-    /// Redacts the carried text: reports only the variant name and its
-    /// character count, never the plaintext itself — see
-    /// [`OutputRequest`]'s doc comment on why `Debug` is hand-written here
-    /// instead of derived.
+    /// Redacts `TypeText`'s carried text exactly as before; `Sequence`
+    /// delegates to `Vec<OutputStep>`'s own (derived) `Debug`, which in
+    /// turn calls each [`OutputStep`]'s hand-written, redacting `Debug` —
+    /// see [`OutputRequest`]'s doc comment on why `Debug` is hand-written
+    /// here instead of derived.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::TypeText(text) => write!(f, "TypeText(<redacted, {} chars>)", text.chars().count()),
+            Self::Sequence(steps) => f.debug_tuple("Sequence").field(steps).finish(),
         }
     }
 }

@@ -42,7 +42,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use bhk_core::platform::{HidLinkState, KeyboardOutput, OutputRequest, OutputRequestBody};
+use bhk_core::platform::{HidLinkState, KeyboardOutput, OutputRequest, OutputRequestBody, OutputStep};
 use esp32_nimble::{
     enums::{AuthReq, SecurityIOCap},
     hid::*,
@@ -122,6 +122,17 @@ const QUEUE_CAPACITY: usize = 4;
 /// can it be faster) is UNVERIFIED until a board session; this constant
 /// is deliberately easy to find and retune once there's real evidence.
 const INTER_REPORT_DELAY: Duration = Duration::from_millis(10);
+
+/// Extra pause BEFORE every [`OutputStep`] but the first one in a
+/// `Sequence` (bead `ai-bitwarden-hw-key-gty.13`) — on top of
+/// [`INTER_REPORT_DELAY`]'s per-report pacing. Gives a real host time to
+/// register the *previous* step (in particular, the `Key(Tab)` that moves
+/// it to a new form field) before this step's keystrokes start arriving; a
+/// lone `TypeText` request never needed this since it was always exactly
+/// one step. Starting point per the same "pick a plausible value, tune on
+/// hw" approach `INTER_REPORT_DELAY` used — real-hardware pacing is
+/// UNVERIFIED until a board session exercises the Autofill sequence.
+const INTER_STEP_DELAY: Duration = Duration::from_millis(50);
 
 /// How long the typing-worker thread sleeps between polls of the shared
 /// queue when it's empty. Not latency-sensitive (a user just activated a
@@ -261,22 +272,27 @@ impl KeyboardOutput for BleHidKeyboard {
 }
 
 /// The typing-worker thread body (spawned by [`BleHidKeyboard::new`]):
-/// drains `queue`, runs each request's text through
-/// `hid_keymap::text_to_reports`, and writes the resulting key-down/
-/// key-up report sequence to both HID input-report characteristics with
-/// [`INTER_REPORT_DELAY`] pacing between reports.
+/// drains `queue`, resolves each request into its ordered
+/// [`OutputStep`]s (a plain `TypeText` is one `Type` step; a `Sequence`,
+/// e.g. Autofill's bead `ai-bitwarden-hw-key-gty.13`
+/// `[Type(username), Key(Tab), Type(password)]`, is several), runs each
+/// step's text through `hid_keymap::text_to_reports`, and writes the
+/// resulting key-down/key-up report sequence to both HID input-report
+/// characteristics with [`INTER_REPORT_DELAY`] pacing between reports and
+/// [`INTER_STEP_DELAY`] pacing between steps.
 ///
 /// Runs on its own dedicated thread rather than inline in the render loop
 /// — same rationale as `main.rs`'s `serial_sync_rx_loop`: a full type
 /// sequence takes tens to hundreds of milliseconds (report count times
-/// [`INTER_REPORT_DELAY`]), which would stall every other frame's input
-/// polling and rendering if it ran on the main task instead.
+/// [`INTER_REPORT_DELAY`], plus [`INTER_STEP_DELAY`] between steps), which
+/// would stall every other frame's input polling and rendering if it ran
+/// on the main task instead.
 ///
 /// `queue`/`input_report`/`boot_input` are locked only around the actual
 /// pop/write calls, never across `hid_keymap::text_to_reports` or the
-/// inter-report sleep — keeping lock scope minimal so `type_text` (called
-/// from the render-loop thread) is never kept waiting on this thread's
-/// sleep.
+/// inter-report/inter-step sleeps — keeping lock scope minimal so
+/// `type_text` (called from the render-loop thread) is never kept waiting
+/// on this thread's sleep.
 fn typing_worker_loop(
     queue: Arc<Mutex<VecDeque<OutputRequest>>>,
     input_report: Arc<NimbleMutex<BLECharacteristic>>,
@@ -302,21 +318,44 @@ fn typing_worker_loop(
             continue;
         }
 
-        let OutputRequestBody::TypeText(text) = request.body;
-        let result = hid_keymap::text_to_reports(&text);
-        // `text` (the plaintext credential field) goes out of scope at
-        // the end of this iteration and is never touched again -- only
-        // `result.reports` (HID scancodes, not the original characters)
-        // is used from here, matching the ADR's "read at emit time, drop
-        // promptly" plaintext-lifetime rule.
+        let steps: Vec<OutputStep> = match request.body {
+            OutputRequestBody::TypeText(text) => vec![OutputStep::Type(text)],
+            OutputRequestBody::Sequence(steps) => steps,
+        };
+        // `steps` (and each `OutputStep::Type`'s `String`) go out of scope
+        // at the end of this iteration and are never touched again after
+        // being turned into HID scancodes below -- the same "read at emit
+        // time, drop promptly" plaintext-lifetime rule the single-
+        // `TypeText` predecessor of this loop already followed.
 
-        if !result.dropped.is_empty() {
-            log::warn!("ble-hid-typing: dropped {} unmappable character(s) (not in the US-ASCII keymap)", result.dropped.len());
-        }
+        for (index, step) in steps.into_iter().enumerate() {
+            // A control key (`Key(Tab)`/`Key(Enter)`) is itself just
+            // another `hid_keymap::text_to_reports` input -- that table
+            // already maps `'\t'`/`'\n'` to the Tab/Enter usage IDs (see
+            // `HidKey::as_char`), so no separate keycode path is needed
+            // here.
+            let text = match step {
+                OutputStep::Type(text) => text,
+                OutputStep::Key(key) => key.as_char().to_string(),
+            };
 
-        for report in result.reports {
-            send_report(&input_report, &boot_input, &report);
-            std::thread::sleep(INTER_REPORT_DELAY);
+            if index > 0 {
+                // Lets a real host register the previous step (in
+                // particular, a Tab moving it to a new form field) before
+                // this step's keystrokes start arriving -- see
+                // `INTER_STEP_DELAY`'s doc comment.
+                std::thread::sleep(INTER_STEP_DELAY);
+            }
+
+            let result = hid_keymap::text_to_reports(&text);
+            if !result.dropped.is_empty() {
+                log::warn!("ble-hid-typing: dropped {} unmappable character(s) (not in the US-ASCII keymap)", result.dropped.len());
+            }
+
+            for report in result.reports {
+                send_report(&input_report, &boot_input, &report);
+                std::thread::sleep(INTER_REPORT_DELAY);
+            }
         }
     }
 }

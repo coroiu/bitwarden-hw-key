@@ -42,6 +42,31 @@
 //!   lifetime. NOTES gets no menu at all (nothing to reveal or type
 //!   defined for it yet) — Activate on it remains a no-op, same as
 //!   before this bead.
+//! - **Item-level Autofill** (bead `ai-bitwarden-hw-key-gty.13`, Uma's
+//!   design + Andreas's approved calls): modeled as an internal focus
+//!   *row* — [`Row::Autofill`] — at index 0, above USERNAME, default-
+//!   focused the instant this view is pushed. Not a separate `Screen` and
+//!   not a menu row: same single-container reasoning as this module's own
+//!   USERNAME/PASSWORD/WEBSITE/NOTES field focus (see the bullet above),
+//!   just one more entry in the same internal focus stack ([`Row`] wraps
+//!   either `Autofill` or a [`Field`] — see [`detail_rows`]). Pressing it
+//!   while [`HidLinkState::Connected`] emits **one atomic**
+//!   `Sequence[Type(username), Key(Tab), Type(password)]` — never with a
+//!   trailing `Key(Enter)`: Andreas's explicit, approved call is NO
+//!   auto-submit by default (the device is blind to host focus, so a
+//!   stray Enter into an unknown field is the one irreversible harm this
+//!   avoids; auto-submit is a possible *future* opt-in, not built here).
+//!   Pressing it while not `Connected` relabels the row "Pair to
+//!   autofill" and routes to [`not_connected_screen`], exactly like the
+//!   field action menu's "Type X" rows ([`emit_or_route`]) — never a dead,
+//!   silently-no-op row. Default-focusing a press-capable action on open
+//!   is deliberate, not an oversight: entering this detail screen was
+//!   already a deliberate press, the row is connected-gated (an idle,
+//!   disconnected device is inert here), it never auto-submits (worst
+//!   case is recoverable), and encoder jitter only rotates focus, never
+//!   fires it. See [`CredentialDetailView::activate_autofill`] for the
+//!   input-latched "Typed ✓"/"Couldn't autofill" feedback and its one
+//!   documented honesty limitation.
 
 // Identical allow (and rationale) as `bhk_core::render`/`credential_list_view`:
 // this module does the same `embedded-graphics` `Point`(i32)/`Size`(u32)
@@ -72,11 +97,11 @@ use u8g2_fonts::{
 use uuid::Uuid;
 
 use crate::input::NavIntent;
-use crate::platform::{HidLinkState, OutputRequest, OutputRequestBody};
+use crate::platform::{HidKey, HidLinkState, OutputRequest, OutputRequestBody, OutputStep};
 use crate::render::theme::{font, icon, palette};
 use crate::render::{
-    Action, ChromeContribution, ChromeStatus, FocusEvent, FrameBuffer565, ListItem, MessageView, Screen, SecretField,
-    VerticalList, Widget,
+    Action, ChromeContribution, ChromeStatus, FocusEvent, FrameBuffer565, MenuItem, MenuList, MessageView, Screen,
+    SecretField, Widget,
 };
 use crate::vault_item::VaultItem;
 use crate::vault_store::{SyncStatus, VaultStore};
@@ -251,6 +276,40 @@ fn available_fields(item: &VaultItem) -> Vec<Field> {
     fields
 }
 
+/// One row of the detail view's internal focus stack: the item-level
+/// Autofill action (bead `ai-bitwarden-hw-key-gty.13`, always row/focus
+/// index 0, default-focused) followed by the credential's regular fields.
+/// See the module doc's "Item-level Autofill" bullet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Row {
+    Autofill,
+    Field(Field),
+}
+
+/// The full row stack for `item`: [`Row::Autofill`] first, then
+/// [`available_fields`]`(item)` wrapped as [`Row::Field`]. Named distinctly
+/// from `available_fields` (not `rows`) so it never shadows/gets confused
+/// with a local `Vec<Row>` binding at call sites.
+fn detail_rows(item: &VaultItem) -> Vec<Row> {
+    std::iter::once(Row::Autofill).chain(available_fields(item).into_iter().map(Row::Field)).collect()
+}
+
+/// Input-latched feedback shown on the Autofill row after a press —
+/// cleared on the next input (any `NavIntent`, or another `Activate`),
+/// never on a timer. See
+/// [`CredentialDetailView::activate_autofill`]'s doc comment for exactly
+/// which of these two variants this widget can actually detect, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutofillFeedback {
+    /// The Sequence was dispatched as an `Action::Emit` — renders "Typed
+    /// ✓".
+    Sent,
+    /// A locally observable reason the row couldn't act (e.g. the
+    /// credential disappeared from the store between focus and press) —
+    /// renders "Couldn't autofill".
+    Failed,
+}
+
 /// Builds the field action menu pushed when a focused field is activated
 /// (see the module doc). A normal pushed [`Screen`] like
 /// `credential_detail_screen`'s own list->detail push in `app.rs` — rotate
@@ -281,9 +340,9 @@ fn field_action_menu_screen(
     secret: Rc<SecretField>,
 ) -> Screen {
     let items = match field {
-        Field::Password => vec![ListItem::new("Reveal"), ListItem::new("Type password")],
-        Field::Username => vec![ListItem::new("Type username")],
-        Field::Website => vec![ListItem::new("Type website")],
+        Field::Password => vec![MenuItem::new("Reveal"), MenuItem::new("Type password")],
+        Field::Username => vec![MenuItem::new("Type username")],
+        Field::Website => vec![MenuItem::new("Type website")],
         // Unreachable in practice (see the doc comment above): kept as a
         // real, non-panicking case anyway, mirroring `home_screen`'s
         // `_ => Action::None` choice for "this shouldn't happen, but if
@@ -292,7 +351,7 @@ fn field_action_menu_screen(
         Field::Notes => vec![],
     };
 
-    let list = VerticalList::new(items).on_activate_index(move |index| {
+    let list = MenuList::new(items).on_activate_index(move |index| {
         match (field, index) {
             (Field::Password, 0) => {
                 // The safe row: toggle reveal, then return to the detail
@@ -399,6 +458,11 @@ pub struct CredentialDetailView {
     /// view pushes so its "Type X" rows can gate on it at activation time
     /// (see [`emit_or_route`]).
     link_state: Rc<Cell<HidLinkState>>,
+    /// Input-latched feedback for the Autofill row (bead
+    /// `ai-bitwarden-hw-key-gty.13`) — see [`AutofillFeedback`] and
+    /// [`Self::activate_autofill`]. `Cell`, not a plain field, for the
+    /// same `&self`-in-`render`/`on_focus` reason `focused_field` is.
+    autofill_feedback: Cell<Option<AutofillFeedback>>,
     /// Whether this widget currently holds the screen's top-level focus.
     /// Always `true` in practice once the screen is pushed (this is the
     /// screen's one and only widget — see the module doc), but tracked
@@ -418,6 +482,7 @@ impl CredentialDetailView {
             scroll_px: Cell::new(0),
             secret: Rc::new(SecretField::new()),
             link_state,
+            autofill_feedback: Cell::new(None),
             focused: false,
         }
     }
@@ -458,18 +523,66 @@ impl CredentialDetailView {
     /// exclusive borrow of `self`, which is what lets `on_intent` call it
     /// while still holding the `Ref` from `self.store.borrow()` — the
     /// same pattern `CredentialListView::on_intent`/`move_selection` uses.
-    fn move_focus(&self, fields: &[Field], delta: i32) {
-        if fields.is_empty() {
+    fn move_focus(&self, rows: &[Row], delta: i32) {
+        if rows.is_empty() {
             return;
         }
-        let current = self.resolve_focus(fields.len()).unwrap_or(0) as i32;
-        let len = fields.len() as i32;
+        let current = self.resolve_focus(rows.len()).unwrap_or(0) as i32;
+        let len = rows.len() as i32;
         let next = (current + delta).clamp(0, len - 1) as usize;
 
-        if fields[current as usize] == Field::Password && fields[next] != Field::Password {
+        if rows[current as usize] == Row::Field(Field::Password) && rows[next] != Row::Field(Field::Password) {
             self.secret.on_focus(FocusEvent::Lost);
         }
         self.focused_field.set(next);
+    }
+
+    /// Handles `Activate` on the Autofill row (see the module doc's
+    /// "Item-level Autofill" bullet). Connected-gated exactly like
+    /// [`emit_or_route`]'s "Type X" rows: routes to [`not_connected_screen`]
+    /// instead of emitting when the link isn't `Connected`, read live at
+    /// press time. When `Connected`, emits ONE atomic
+    /// `Sequence[Type(username), Key(Tab), Type(password)]` — never
+    /// auto-submitting with `Key(Enter)` (see the module doc on why).
+    ///
+    /// # The feedback latch is an honest approximation, not a completion
+    /// signal
+    ///
+    /// Sets `autofill_feedback` to `Sent` ("Typed ✓") the moment the
+    /// `Sequence` is dispatched as an `Action::Emit` — this is the
+    /// earliest, and ONLY, point in the current architecture where this
+    /// widget can react at all: `Action::Emit` is fire-and-forget
+    /// (`Navigator::take_output`/`run.rs`'s drain calls
+    /// `Platform::keyboard().type_text()` later, on a separate pass, with
+    /// no return path back to the widget that requested it — see
+    /// `KeyboardOutput::type_text`'s doc comment). So this can only ever
+    /// report "dispatched", never "the host actually received it" —
+    /// exactly the gap Uma's own design comment already flags as a "KNOWN
+    /// SEAM LIMIT ... richer completion channel is a separate future
+    /// decision." `Failed` ("Couldn't autofill") is therefore only wired
+    /// to a condition this widget CAN observe locally without that
+    /// channel: the credential having disappeared from the store between
+    /// the row being focused and pressed (mirrors `emit_or_route`'s
+    /// existing gone-credential fallback). A future completion channel
+    /// (threading `KeyboardOutput::type_text`'s real `bool` back through
+    /// `Action`/`Navigator`) would let `Failed` also cover a live enqueue
+    /// rejection (e.g. a full outbound queue) — that's a framework-level
+    /// (`Action` shape) change, out of this bead's scope, flagged here
+    /// rather than hacked around.
+    fn activate_autofill(&self) -> Action {
+        if self.link_state.get() != HidLinkState::Connected {
+            return Action::PushView(Box::new(not_connected_screen));
+        }
+
+        if let Some(item) = self.store.borrow().get(self.id) {
+            let steps =
+                vec![OutputStep::Type(item.username.clone()), OutputStep::Key(HidKey::Tab), OutputStep::Type(item.password.clone())];
+            self.autofill_feedback.set(Some(AutofillFeedback::Sent));
+            Action::Emit(OutputRequest { body: OutputRequestBody::Sequence(steps) })
+        } else {
+            self.autofill_feedback.set(Some(AutofillFeedback::Failed));
+            Action::None
+        }
     }
 
     /// Maps the store's `SyncStatus` to the chrome's semantic
@@ -485,10 +598,16 @@ impl CredentialDetailView {
     }
 
     fn render_fields(&self, area: Rectangle, item: &VaultItem, target: &mut FrameBuffer565) -> Result<(), Infallible> {
-        let fields = available_fields(item);
-        let focused_index = self.resolve_focus(fields.len());
+        let rows = detail_rows(item);
+        let focused_index = self.resolve_focus(rows.len());
         let label_font = font::label();
-        let heights: Vec<u32> = fields.iter().map(|field| field_height(&label_font, &field.value_font())).collect();
+        let heights: Vec<u32> = rows
+            .iter()
+            .map(|row| match row {
+                Row::Autofill => crate::render::menu::row_height(),
+                Row::Field(field) => field_height(&label_font, &field.value_font()),
+            })
+            .collect();
 
         // "Only scroll at the viewport edges" (bead 47g's rule, pixel-range
         // variant here per bead 8kx) -- see `reconcile_scroll_px`'s doc
@@ -519,7 +638,7 @@ impl CredentialDetailView {
         let mut y = area.top_left.y - scroll as i32;
         let bottom = area.top_left.y + area.size.height as i32;
 
-        for (index, field) in fields.iter().enumerate() {
+        for (index, row) in rows.iter().enumerate() {
             let height = heights[index];
             let row_bottom = y + height as i32;
 
@@ -530,13 +649,42 @@ impl CredentialDetailView {
             if row_bottom > area.top_left.y && y < bottom {
                 let row_rect = Rectangle::new(Point::new(area.top_left.x, y), Size::new(area.size.width, height));
                 let is_focused = self.focused && focused_index == Some(index);
-                self.render_field(row_rect, *field, item, is_focused, &mut clipped)?;
+                match row {
+                    Row::Autofill => self.render_autofill_row(row_rect, is_focused, &mut clipped)?,
+                    Row::Field(field) => self.render_field(row_rect, *field, item, is_focused, &mut clipped)?,
+                }
             }
 
             y += height as i32;
         }
 
         Ok(())
+    }
+
+    /// Renders the Autofill row (see the module doc's "Item-level
+    /// Autofill" bullet): the same chip-less, single-line, vertically-
+    /// centered action-row style [`crate::render::menu`] introduces for the
+    /// restyled field action menu (bead `ai-bitwarden-hw-key-gty.13`), just
+    /// in [`font::name`] (bold) rather than [`font::value`] — visually more
+    /// prominent than a plain "Reveal"/"Type X" menu row, since this is
+    /// the one press most users actually want.
+    ///
+    /// The label reflects, in priority order: an active
+    /// [`AutofillFeedback`] latch (sticks until the next input — see
+    /// [`Self::activate_autofill`]), else the live `link_state` ("Autofill"
+    /// when `Connected`, "Pair to autofill" otherwise, mirroring
+    /// [`emit_or_route`]'s not-connected relabeling for "Type X" rows).
+    fn render_autofill_row<D>(&self, row_rect: Rectangle, is_focused: bool, target: &mut D) -> Result<(), Infallible>
+    where
+        D: embedded_graphics::draw_target::DrawTarget<Color = embedded_graphics::pixelcolor::Rgb565, Error = Infallible>,
+    {
+        let label = match self.autofill_feedback.get() {
+            Some(AutofillFeedback::Sent) => "Typed \u{2713}",
+            Some(AutofillFeedback::Failed) => "Couldn't autofill",
+            None if self.link_state.get() == HidLinkState::Connected => "Autofill",
+            None => "Pair to autofill",
+        };
+        crate::render::menu::draw_row(target, row_rect, label, &font::name(), is_focused)
     }
 
     fn render_field<D>(
@@ -628,30 +776,41 @@ impl Widget for CredentialDetailView {
                 // while its field is genuinely in view" true even if a
                 // future multi-widget detail screen changes that.
                 self.secret.on_focus(FocusEvent::Lost);
+                self.autofill_feedback.set(None);
                 Action::None
             }
             FocusEvent::Activated => {
+                // Clear any stale Autofill feedback latch before deciding
+                // what this Activate does -- "input-latched ... holds
+                // until the next input" (the module doc's Autofill
+                // section) means ANY subsequent input clears it, not just
+                // another rotate; `activate_autofill` (below) re-sets it
+                // fresh if this Activate is itself the Autofill row.
+                self.autofill_feedback.set(None);
+
                 // Scoped so the `Ref` (from `store.borrow()`) drops before
-                // this match's other arm needs to move `self.store` (an
+                // this match's other arms need to move `self.store` (an
                 // `Rc` clone, not the `Ref`) into the pushed screen's
-                // closure -- `resolve_focus` only needs `&self`, which a
-                // live immutable borrow of `self.store` doesn't conflict
-                // with, but there is no reason to hold it any longer than
-                // this lookup needs.
-                let focused_field = {
+                // closure, or re-borrow it inside `activate_autofill` --
+                // `resolve_focus` only needs `&self`, which a live
+                // immutable borrow of `self.store` doesn't conflict with,
+                // but there is no reason to hold it any longer than this
+                // lookup needs.
+                let focused_row = {
                     let store = self.store.borrow();
                     store.get(self.id).and_then(|item| {
-                        let fields = available_fields(item);
-                        self.resolve_focus(fields.len()).map(|index| fields[index])
+                        let rows = detail_rows(item);
+                        self.resolve_focus(rows.len()).map(|index| rows[index])
                     })
                 };
 
-                match focused_field {
+                match focused_row {
                     // NOTES has no menu (see the module doc): nothing is
                     // defined to reveal or type for it yet, so activating
                     // it stays the same no-op it always was.
-                    None | Some(Field::Notes) => Action::None,
-                    Some(field) => {
+                    None | Some(Row::Field(Field::Notes)) => Action::None,
+                    Some(Row::Autofill) => self.activate_autofill(),
+                    Some(Row::Field(field)) => {
                         let store = Rc::clone(&self.store);
                         let link_state = Rc::clone(&self.link_state);
                         let id = self.id;
@@ -664,13 +823,16 @@ impl Widget for CredentialDetailView {
     }
 
     fn on_intent(&mut self, intent: NavIntent) -> Action {
+        // Any rotate clears a stale Autofill feedback latch too -- see the
+        // matching comment in the `Activated` arm above.
+        self.autofill_feedback.set(None);
         let store = self.store.borrow();
         if let Some(item) = store.get(self.id) {
-            let fields = available_fields(item);
+            let rows = detail_rows(item);
             match intent {
-                NavIntent::Next => self.move_focus(&fields, 1),
-                NavIntent::Prev => self.move_focus(&fields, -1),
-                NavIntent::NextN(n) => self.move_focus(&fields, i32::from(n)),
+                NavIntent::Next => self.move_focus(&rows, 1),
+                NavIntent::Prev => self.move_focus(&rows, -1),
+                NavIntent::NextN(n) => self.move_focus(&rows, i32::from(n)),
                 NavIntent::Activate | NavIntent::Back => {}
             }
         }
@@ -702,10 +864,10 @@ impl Widget for CredentialDetailView {
         let hint = match item {
             None => "Hold to go back".to_string(),
             Some(item) => {
-                let fields = available_fields(item);
-                match self.resolve_focus(fields.len()).and_then(|index| fields.get(index).copied()) {
-                    Some(Field::Password) => self.secret.hint().to_string(),
-                    Some(Field::Username | Field::Website | Field::Notes) | None => {
+                let rows = detail_rows(item);
+                match self.resolve_focus(rows.len()).and_then(|index| rows.get(index).copied()) {
+                    Some(Row::Field(Field::Password)) => self.secret.hint().to_string(),
+                    Some(Row::Autofill | Row::Field(Field::Username | Field::Website | Field::Notes)) | None => {
                         "Rotate to switch fields - Hold to go back".to_string()
                     }
                 }
@@ -784,30 +946,35 @@ mod tests {
 
     #[test]
     fn field_focus_starts_at_zero_and_clamps_instead_of_wrapping() {
+        // Row 0 is now Autofill (bead `ai-bitwarden-hw-key-gty.13`); the
+        // full-item row stack is [Autofill, Username, Password, Website,
+        // Notes] -- 5 rows.
         let full = full_item("GitHub");
         let id = full.id;
         let store = store_with(vec![full]);
         let mut view = CredentialDetailView::new(store, stub_link_state(), id);
         view.on_focus(FocusEvent::Gained);
 
-        assert_eq!(view.resolve_focus(4), Some(0));
+        assert_eq!(view.resolve_focus(5), Some(0)); // Autofill, default-focused
 
         view.on_intent(NavIntent::Prev); // clamp below zero
-        assert_eq!(view.resolve_focus(4), Some(0));
+        assert_eq!(view.resolve_focus(5), Some(0));
 
         view.on_intent(NavIntent::Next);
         view.on_intent(NavIntent::Next);
         view.on_intent(NavIntent::Next);
-        assert_eq!(view.resolve_focus(4), Some(3)); // Notes, the last field
+        view.on_intent(NavIntent::Next);
+        assert_eq!(view.resolve_focus(5), Some(4)); // Notes, the last row
 
         view.on_intent(NavIntent::Next); // clamp at the end, does not wrap to 0
-        assert_eq!(view.resolve_focus(4), Some(3));
+        assert_eq!(view.resolve_focus(5), Some(4));
     }
 
     #[test]
     fn field_focus_clamps_down_when_the_live_field_count_shrinks() {
-        // Focus Notes (index 3 of 4), then a live sync drops uri/notes —
-        // the widget must clamp rather than panic on an out-of-range index.
+        // Focus Notes (index 4 of 5, with Autofill at index 0), then a
+        // live sync drops uri/notes -- the widget must clamp rather than
+        // panic on an out-of-range index.
         let full = full_item("GitHub");
         let id = full.id;
         let store = store_with(vec![full]);
@@ -816,15 +983,17 @@ mod tests {
         view.on_intent(NavIntent::Next);
         view.on_intent(NavIntent::Next);
         view.on_intent(NavIntent::Next);
-        assert_eq!(view.resolve_focus(4), Some(3));
+        view.on_intent(NavIntent::Next);
+        assert_eq!(view.resolve_focus(5), Some(4));
 
         let mut sparse = item("GitHub");
         sparse.id = id;
         store.borrow_mut().apply_sync_ok(vec![sparse]);
 
-        // Only 2 fields now (Username, Password); resolving against that
-        // live count must clamp, not panic or stay at an invalid index 3.
-        assert_eq!(view.resolve_focus(2), Some(1));
+        // Only Autofill+Username+Password now (3 rows); resolving against
+        // that live count must clamp, not panic or stay at an invalid
+        // index 4.
+        assert_eq!(view.resolve_focus(3), Some(2));
     }
 
     #[test]
@@ -841,8 +1010,9 @@ mod tests {
         let store = store_with(vec![full]);
         let mut view = CredentialDetailView::new(store, stub_link_state(), id);
         view.on_focus(FocusEvent::Gained);
+        view.on_intent(NavIntent::Next); // Autofill -> Username
         view.on_intent(NavIntent::Next); // Username -> Password
-        assert_eq!(view.resolve_focus(4), Some(1));
+        assert_eq!(view.resolve_focus(5), Some(2));
 
         let action = view.on_focus(FocusEvent::Activated);
         assert!(matches!(action, Action::PushView(_)), "activating a field must push its action menu");
@@ -858,10 +1028,11 @@ mod tests {
         let store = store_with(vec![full]);
         let mut view = CredentialDetailView::new(store, stub_link_state(), id);
         view.on_focus(FocusEvent::Gained);
+        view.on_intent(NavIntent::Next); // Autofill -> Username
         view.on_intent(NavIntent::Next); // Password
         view.on_intent(NavIntent::Next); // Website
         view.on_intent(NavIntent::Next); // Notes
-        assert_eq!(view.resolve_focus(4), Some(3));
+        assert_eq!(view.resolve_focus(5), Some(4));
 
         let action = view.on_focus(FocusEvent::Activated);
         assert!(matches!(action, Action::None), "activating NOTES must stay a no-op");
@@ -880,7 +1051,8 @@ mod tests {
         let store = store_with(vec![full]);
         let mut view = CredentialDetailView::new(store, stub_link_state(), id);
         view.on_focus(FocusEvent::Gained);
-        view.on_intent(NavIntent::Next); // Password
+        view.on_intent(NavIntent::Next); // Autofill -> Username
+        view.on_intent(NavIntent::Next); // Username -> Password
         view.secret.on_focus(FocusEvent::Activated);
         assert!(view.secret.is_revealed());
 
@@ -1005,15 +1177,18 @@ mod tests {
         let short_area = Rectangle::new(Point::new(0, 0), Size::new(320, 90));
         let mut fb = FrameBuffer565::new(320, 170);
 
-        // Username -> Password -> Website -> Notes: each Next re-renders,
-        // reconciling scroll forward as focus reaches the bottom.
+        // Autofill -> Username -> Password -> Website -> Notes: each Next
+        // re-renders, reconciling scroll forward as focus reaches the
+        // bottom.
         view.on_intent(NavIntent::Next);
         view.render(short_area, &mut fb).unwrap();
         view.on_intent(NavIntent::Next);
         view.render(short_area, &mut fb).unwrap();
         view.on_intent(NavIntent::Next);
         view.render(short_area, &mut fb).unwrap();
-        assert_eq!(view.resolve_focus(4), Some(3)); // Notes
+        view.on_intent(NavIntent::Next);
+        view.render(short_area, &mut fb).unwrap();
+        assert_eq!(view.resolve_focus(5), Some(4)); // Notes
 
         let scroll_at_notes = view.scroll_px.get();
         assert!(scroll_at_notes > 0, "scrolling onto Notes in a short viewport must scroll down");
@@ -1023,7 +1198,7 @@ mod tests {
         // to a bottom-anchored position (the bug this bead fixes).
         view.on_intent(NavIntent::Prev);
         view.render(short_area, &mut fb).unwrap();
-        assert_eq!(view.resolve_focus(4), Some(2)); // Website
+        assert_eq!(view.resolve_focus(5), Some(3)); // Website
 
         let scroll_at_website = view.scroll_px.get();
         assert!(
@@ -1085,7 +1260,9 @@ mod tests {
         view.render(short_area, &mut scratch).unwrap();
         view.on_intent(NavIntent::Next);
         view.render(short_area, &mut scratch).unwrap();
-        assert_eq!(view.resolve_focus(4), Some(3)); // Notes, scrolled to the bottom
+        view.on_intent(NavIntent::Next);
+        view.render(short_area, &mut scratch).unwrap();
+        assert_eq!(view.resolve_focus(5), Some(4)); // Notes, scrolled to the bottom
 
         let mut fb_notes = FrameBuffer565::new(320, 170);
         view.render(short_area, &mut fb_notes).unwrap();
@@ -1093,7 +1270,7 @@ mod tests {
 
         view.on_intent(NavIntent::Prev);
         view.render(short_area, &mut scratch).unwrap();
-        assert_eq!(view.resolve_focus(4), Some(2)); // Website, moved back up
+        assert_eq!(view.resolve_focus(5), Some(3)); // Website, moved back up
 
         let mut fb_website = FrameBuffer565::new(320, 170);
         view.render(short_area, &mut fb_website).unwrap();
@@ -1117,10 +1294,11 @@ mod tests {
 
         let short_area = Rectangle::new(Point::new(0, 0), Size::new(320, 90));
 
+        view.on_intent(NavIntent::Next); // Autofill -> Username
         view.on_intent(NavIntent::Next); // Password
         view.on_intent(NavIntent::Next); // Website
-        view.on_intent(NavIntent::Next); // Notes (last field)
-        assert_eq!(view.resolve_focus(4), Some(3));
+        view.on_intent(NavIntent::Next); // Notes (last row)
+        assert_eq!(view.resolve_focus(5), Some(4));
 
         let mut fb = FrameBuffer565::new(320, 170);
         view.render(short_area, &mut fb).unwrap();
@@ -1201,8 +1379,12 @@ mod tests {
         let id = full.id;
         let store = store_with(vec![full]);
         let mut view = CredentialDetailView::new(store, stub_link_state(), id);
-        view.on_focus(FocusEvent::Gained); // Username focused
+        view.on_focus(FocusEvent::Gained); // Autofill focused
 
+        let hint_on_autofill = view.chrome_contribution().unwrap().hint.unwrap();
+        assert_eq!(hint_on_autofill, "Rotate to switch fields - Hold to go back");
+
+        view.on_intent(NavIntent::Next); // Username focused
         let hint_on_username = view.chrome_contribution().unwrap().hint.unwrap();
         assert_eq!(hint_on_username, "Rotate to switch fields - Hold to go back");
 
@@ -1302,6 +1484,7 @@ mod tests {
             let store = store_with(vec![full]);
             let (mut nav, _secret) = navigator_with_detail(store, id);
 
+            nav.dispatch(NavIntent::Next); // Autofill -> Username
             nav.dispatch(NavIntent::Next); // Username -> Password
             nav.dispatch(NavIntent::Activate); // opens the menu
 
@@ -1321,7 +1504,8 @@ mod tests {
             let store = store_with(vec![full]);
             let (mut nav, secret) = navigator_with_detail(store, id);
 
-            nav.dispatch(NavIntent::Next); // Password
+            nav.dispatch(NavIntent::Next); // Autofill -> Username
+            nav.dispatch(NavIntent::Next); // Username -> Password
             nav.dispatch(NavIntent::Activate); // opens the PASSWORD menu, Reveal focused
             assert!(!secret.is_revealed());
 
@@ -1345,7 +1529,8 @@ mod tests {
             let store = store_with(vec![full]);
             let (mut nav, _secret) = navigator_with_detail(Rc::clone(&store), id);
 
-            nav.dispatch(NavIntent::Next); // Password
+            nav.dispatch(NavIntent::Next); // Autofill -> Username
+            nav.dispatch(NavIntent::Next); // Username -> Password
             nav.dispatch(NavIntent::Activate); // opens the menu, Reveal (row 0) focused
             nav.dispatch(NavIntent::Next); // -> "Type password" (row 1)
 
@@ -1375,7 +1560,8 @@ mod tests {
             let store = store_with(vec![full]);
             let (mut nav, _secret) = navigator_with_detail(store, id);
 
-            nav.dispatch(NavIntent::Activate); // Username is focused by default; opens its menu
+            nav.dispatch(NavIntent::Next); // Autofill -> Username
+            nav.dispatch(NavIntent::Activate); // opens Username's menu
             assert_eq!(nav.current().title, "USERNAME");
 
             nav.dispatch(NavIntent::Activate); // the menu's only row: "Type username"
@@ -1390,6 +1576,7 @@ mod tests {
             let store = store_with(vec![full]);
             let (mut nav, _secret) = navigator_with_detail(store, id);
 
+            nav.dispatch(NavIntent::Next); // Autofill -> Username
             nav.dispatch(NavIntent::Next); // Password
             nav.dispatch(NavIntent::Next); // Website
             nav.dispatch(NavIntent::Activate);
@@ -1410,7 +1597,8 @@ mod tests {
             let store = store_with(vec![full]);
             let (mut nav, secret) = navigator_with_detail(store, id);
 
-            nav.dispatch(NavIntent::Next); // Password
+            nav.dispatch(NavIntent::Next); // Autofill -> Username
+            nav.dispatch(NavIntent::Next); // Username -> Password
             nav.dispatch(NavIntent::Activate); // opens the menu
             assert_eq!(nav.depth(), 2);
 
@@ -1427,6 +1615,7 @@ mod tests {
             let store = store_with(vec![full]);
             let (mut nav, _secret) = navigator_with_detail(store, id);
 
+            nav.dispatch(NavIntent::Next); // Autofill -> Username
             nav.dispatch(NavIntent::Next); // Password
             nav.dispatch(NavIntent::Next); // Website
             nav.dispatch(NavIntent::Next); // Notes
@@ -1454,6 +1643,7 @@ mod tests {
             let link_state = Rc::new(Cell::new(HidLinkState::Connected));
             let (mut nav, _secret) = navigator_with_detail_and_link_state(store, link_state, id);
 
+            nav.dispatch(NavIntent::Next); // Autofill -> Username
             nav.dispatch(NavIntent::Activate); // Username's menu ("Type username", default-focused)
             nav.dispatch(NavIntent::Activate); // runs it
 
@@ -1468,6 +1658,7 @@ mod tests {
             let link_state = Rc::new(Cell::new(HidLinkState::Disconnected));
             let (mut nav, _secret) = navigator_with_detail_and_link_state(store, link_state, id);
 
+            nav.dispatch(NavIntent::Next); // Autofill -> Username
             nav.dispatch(NavIntent::Activate); // Username's menu
             assert_eq!(nav.depth(), 2);
 
@@ -1491,7 +1682,8 @@ mod tests {
                 let link_state = Rc::new(Cell::new(state));
                 let (mut nav, _secret) = navigator_with_detail_and_link_state(store, link_state, id);
 
-                nav.dispatch(NavIntent::Next); // Password
+                nav.dispatch(NavIntent::Next); // Autofill -> Username
+                nav.dispatch(NavIntent::Next); // Username -> Password
                 nav.dispatch(NavIntent::Activate); // menu: Reveal (0, focused), Type password (1)
                 nav.dispatch(NavIntent::Next); // -> "Type password"
                 nav.dispatch(NavIntent::Activate); // run it
@@ -1513,7 +1705,8 @@ mod tests {
             let link_state = Rc::new(Cell::new(HidLinkState::Disconnected));
             let (mut nav, secret) = navigator_with_detail_and_link_state(store, link_state, id);
 
-            nav.dispatch(NavIntent::Next); // Password
+            nav.dispatch(NavIntent::Next); // Autofill -> Username
+            nav.dispatch(NavIntent::Next); // Username -> Password
             nav.dispatch(NavIntent::Activate); // menu, Reveal focused
             nav.dispatch(NavIntent::Activate); // run "Reveal"
 
@@ -1534,6 +1727,7 @@ mod tests {
             let link_state = Rc::new(Cell::new(HidLinkState::Disconnected));
             let (mut nav, _secret) = navigator_with_detail_and_link_state(store, Rc::clone(&link_state), id);
 
+            nav.dispatch(NavIntent::Next); // Autofill -> Username
             nav.dispatch(NavIntent::Activate); // Username's menu
             nav.dispatch(NavIntent::Activate); // "Type username" while disconnected -> routes
             assert_eq!(nav.current().title, "Not Connected");
@@ -1544,6 +1738,183 @@ mod tests {
             nav.dispatch(NavIntent::Activate); // retry "Type username"
 
             assert_eq!(nav.take_output(), vec![OutputRequest { body: OutputRequestBody::TypeText("GitHub-user".to_string()) }]);
+        }
+    }
+
+    /// Bead `ai-bitwarden-hw-key-gty.13`: the item-level Autofill row (see
+    /// the module doc's "Item-level Autofill" bullet) — default focus,
+    /// the atomic `Sequence` emit, connected-gating (mirroring
+    /// `link_state_gating_tests`' "Type X" proofs), and the input-latched
+    /// feedback.
+    mod autofill_tests {
+        use super::*;
+        use crate::platform::{HidKey, OutputStep};
+        use crate::render::Navigator;
+
+        #[test]
+        fn autofill_is_default_focused_on_open() {
+            let full = full_item("GitHub");
+            let id = full.id;
+            let store = store_with(vec![full]);
+            let mut view = CredentialDetailView::new(store, stub_link_state(), id);
+            view.on_focus(FocusEvent::Gained);
+            assert_eq!(view.resolve_focus(5), Some(0));
+        }
+
+        #[test]
+        fn activating_autofill_when_connected_emits_one_atomic_sequence_and_sets_the_typed_latch() {
+            let full = full_item("GitHub");
+            let id = full.id;
+            let store = store_with(vec![full]);
+            let mut view = CredentialDetailView::new(store, stub_link_state(), id);
+            view.on_focus(FocusEvent::Gained);
+
+            let action = view.on_focus(FocusEvent::Activated);
+            match action {
+                Action::Emit(OutputRequest { body: OutputRequestBody::Sequence(steps) }) => {
+                    assert_eq!(
+                        steps,
+                        vec![
+                            OutputStep::Type("GitHub-user".to_string()),
+                            OutputStep::Key(HidKey::Tab),
+                            OutputStep::Type("hunter2".to_string()),
+                        ],
+                        "Autofill must emit exactly one Sequence[Type(username), Key(Tab), Type(password)] -- \
+                         never a trailing Key(Enter) (no auto-submit by default)"
+                    );
+                }
+                Action::None => panic!("activating Autofill while Connected must emit a Sequence, got Action::None"),
+                _ => panic!("activating Autofill while Connected must emit a Sequence"),
+            }
+            assert_eq!(
+                view.autofill_feedback.get(),
+                Some(AutofillFeedback::Sent),
+                "a dispatched Autofill must latch the 'Typed \u{2713}' feedback"
+            );
+        }
+
+        #[test]
+        fn activating_autofill_when_not_connected_routes_to_pairing_instead_of_emitting() {
+            let full = full_item("GitHub");
+            let id = full.id;
+            let store = store_with(vec![full]);
+            let link_state = Rc::new(Cell::new(HidLinkState::Disconnected));
+            let mut view = CredentialDetailView::new(store, link_state, id);
+            view.on_focus(FocusEvent::Gained);
+
+            let action = view.on_focus(FocusEvent::Activated);
+            assert!(
+                matches!(action, Action::PushView(_)),
+                "activating Autofill while not Connected must route to pairing, never emit"
+            );
+            assert_eq!(
+                view.autofill_feedback.get(),
+                None,
+                "the not-connected route (a real pushed screen) is the affordance here, not the Failed latch text"
+            );
+        }
+
+        #[test]
+        fn autofill_feedback_clears_on_the_next_rotate() {
+            let full = full_item("GitHub");
+            let id = full.id;
+            let store = store_with(vec![full]);
+            let mut view = CredentialDetailView::new(store, stub_link_state(), id);
+            view.on_focus(FocusEvent::Gained);
+            view.on_focus(FocusEvent::Activated);
+            assert_eq!(view.autofill_feedback.get(), Some(AutofillFeedback::Sent));
+
+            view.on_intent(NavIntent::Next); // Autofill -> Username: any input clears the latch
+            assert_eq!(view.autofill_feedback.get(), None, "input-latched feedback must clear on the next input");
+        }
+
+        #[test]
+        fn autofill_feedback_clears_when_a_different_row_is_activated_next() {
+            let full = full_item("GitHub");
+            let id = full.id;
+            let store = store_with(vec![full]);
+            let mut view = CredentialDetailView::new(store, stub_link_state(), id);
+            view.on_focus(FocusEvent::Gained);
+            view.on_focus(FocusEvent::Activated); // Autofill: sets Sent
+            assert_eq!(view.autofill_feedback.get(), Some(AutofillFeedback::Sent));
+
+            view.on_intent(NavIntent::Next); // Username
+            view.on_focus(FocusEvent::Activated); // opens Username's menu -- unrelated to Autofill
+            assert_eq!(view.autofill_feedback.get(), None);
+        }
+
+        #[test]
+        fn autofill_acts_in_place_when_connected_unlike_field_rows_which_always_push_a_menu() {
+            // Proved through a real `Navigator` so `apply_action`'s actual
+            // handling of `Action::Emit` (into the pending-output buffer,
+            // not the screen stack) is exercised, not just the raw
+            // `Action` value `on_focus` returns.
+            let full = full_item("GitHub");
+            let id = full.id;
+            let store = store_with(vec![full]);
+            let view = CredentialDetailView::new(store, stub_link_state(), id);
+            let screen = Screen::new("Credential", vec![Box::new(view)]);
+            let mut nav = Navigator::new(screen);
+
+            nav.dispatch(NavIntent::Activate); // Autofill is focused by default
+
+            assert_eq!(nav.depth(), 1, "Autofill must act in place, never push a screen, when Connected");
+            assert_eq!(
+                nav.take_output(),
+                vec![OutputRequest {
+                    body: OutputRequestBody::Sequence(vec![
+                        OutputStep::Type("GitHub-user".to_string()),
+                        OutputStep::Key(HidKey::Tab),
+                        OutputStep::Type("hunter2".to_string()),
+                    ])
+                }]
+            );
+        }
+
+        #[test]
+        fn autofill_routes_to_the_not_connected_screen_via_navigator_when_disconnected() {
+            let full = full_item("GitHub");
+            let id = full.id;
+            let store = store_with(vec![full]);
+            let link_state = Rc::new(Cell::new(HidLinkState::Disconnected));
+            let view = CredentialDetailView::new(store, link_state, id);
+            let screen = Screen::new("Credential", vec![Box::new(view)]);
+            let mut nav = Navigator::new(screen);
+
+            nav.dispatch(NavIntent::Activate);
+
+            assert_eq!(nav.depth(), 2, "not-connected Autofill must route to a real pushed screen");
+            assert_eq!(nav.current().title, "Not Connected");
+            assert!(nav.take_output().is_empty());
+        }
+
+        /// Zoomed visual proof of the redesigned detail page: Autofill
+        /// default-focused (row 0, above USERNAME) and, in a second frame,
+        /// the restyled (chip-less, single-line) field action menu pushed
+        /// from PASSWORD. Same `dump_png` technique bead `ai-bitwarden-hw-key-8kx`'s
+        /// scroll tests already use for zoomed inspection.
+        #[test]
+        fn visual_dump_autofill_default_focused_and_the_restyled_action_menu() {
+            let full = full_item("GitHub");
+            let id = full.id;
+            let store = store_with(vec![full]);
+            let view = CredentialDetailView::new(store, stub_link_state(), id);
+            let screen = Screen::new("Credential", vec![Box::new(view)]);
+            let mut nav = Navigator::new(screen);
+
+            let mut fb_detail = FrameBuffer565::new(320, 170);
+            nav.render(&mut fb_detail).unwrap();
+            let path_detail = dump_png(&fb_detail, "3-gty13-autofill-default-focused");
+
+            nav.dispatch(NavIntent::Next); // Autofill -> Username
+            nav.dispatch(NavIntent::Next); // Username -> Password
+            nav.dispatch(NavIntent::Activate); // opens the restyled PASSWORD menu
+
+            let mut fb_menu = FrameBuffer565::new(320, 170);
+            nav.render(&mut fb_menu).unwrap();
+            let path_menu = dump_png(&fb_menu, "4-gty13-restyled-action-menu");
+
+            eprintln!("wrote {} and {}", path_detail.display(), path_menu.display());
         }
     }
 }
