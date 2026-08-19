@@ -101,10 +101,13 @@ fn driving_to_idle_blanks_the_headless_screenshot_and_an_injected_intent_restore
 
     let kv_storage_path = std::env::temp_dir().join(format!("bhk-idle-wake-e2e-test-{}.json", uuid::Uuid::new_v4()));
     let kv_storage = FileStorage::new(kv_storage_path).expect("open a temp kv store");
+    let vault_storage_path = std::env::temp_dir().join(format!("bhk-idle-wake-e2e-test-vault-{}.json", uuid::Uuid::new_v4()));
+    let vault_storage = FileStorage::new(vault_storage_path).expect("open a temp vault store");
     let mut platform = HostPlatform::new(
         surface,
         HttpInput::new(Arc::clone(&input_queue)),
         kv_storage,
+        vault_storage,
         SharedCapturingKeyboard::new(),
         RecordingPowerControl::new(),
     );

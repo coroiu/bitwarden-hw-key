@@ -79,7 +79,9 @@ fn render_after(app: &mut App, sync: &mut FixedSyncSource, queued: Vec<Vec<NavIn
     let surface = HeadlessSurface::new();
     let storage_path = std::env::temp_dir().join(format!("bhk-list-scroll-edges-test-{}.json", uuid::Uuid::new_v4()));
     let storage = FileStorage::new(storage_path).expect("open a temp kv store");
-    let mut platform = HostPlatform::new(surface, QueuedInput(queued), storage, SharedCapturingKeyboard::new(), RecordingPowerControl::new());
+    let vault_storage_path = std::env::temp_dir().join(format!("bhk-list-scroll-edges-test-vault-{}.json", uuid::Uuid::new_v4()));
+    let vault_storage = FileStorage::new(vault_storage_path).expect("open a temp vault store");
+    let mut platform = HostPlatform::new(surface, QueuedInput(queued), storage, vault_storage, SharedCapturingKeyboard::new(), RecordingPowerControl::new());
 
     let mut iterations = 0;
     // `idle_timeout: None` -- this test is about scroll/selection behavior,

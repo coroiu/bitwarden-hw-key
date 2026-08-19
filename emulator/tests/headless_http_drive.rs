@@ -132,8 +132,16 @@ fn injecting_a_navintent_over_http_moves_the_selection_and_is_observable_in_the_
 
     let kv_storage_path = std::env::temp_dir().join(format!("bhk-headless-http-drive-test-{}.json", uuid::Uuid::new_v4()));
     let kv_storage = FileStorage::new(kv_storage_path).expect("open a temp kv store");
-    let mut platform =
-        HostPlatform::new(surface, HttpInput::new(input_queue), kv_storage, SharedCapturingKeyboard::new(), RecordingPowerControl::new());
+    let vault_storage_path = std::env::temp_dir().join(format!("bhk-headless-http-drive-test-vault-{}.json", uuid::Uuid::new_v4()));
+    let vault_storage = FileStorage::new(vault_storage_path).expect("open a temp vault store");
+    let mut platform = HostPlatform::new(
+        surface,
+        HttpInput::new(input_queue),
+        kv_storage,
+        vault_storage,
+        SharedCapturingKeyboard::new(),
+        RecordingPowerControl::new(),
+    );
 
     // Three items so a moved selection lands on a second, distinguishable
     // row rather than clamping back to the same one.
