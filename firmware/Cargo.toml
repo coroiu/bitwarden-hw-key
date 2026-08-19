@@ -145,6 +145,24 @@ button-driver = { version = "0.2", features = ["esp", "std", "embedded_hal"] }
 # `bhk-core`'s transitive dependency), so this doesn't introduce a new
 # unverified dependency, just makes it directly callable from `main.rs`.
 uuid = { version = "1.8.0", features = ["v4"], optional = true }
+# M2 "Type it" BLE HID actuator (bead ai-bitwarden-hw-key-gty.9):
+# `board::ble_keyboard`'s real `KeyboardOutput` impl. Pinned to 0.11.1
+# (not the crates.io-latest 0.12.0, which needs esp-idf-svc "0.52.0" +
+# edition 2024) per the gty.3 spike's finding -- 0.11.1 pins
+# `esp-idf-svc = "0.51.0"` exactly matching this crate's own pin above,
+# so it doesn't perturb the rest of the dependency graph. Default
+# features (just "std", pulling in `esp-idf-svc/std` +
+# `esp-idf-svc/embassy-sync` transitively -- Cargo unions this with our
+# own esp-idf-svc feature set for the same 0.51.x resolution, no manual
+# feature added here). Confirmed build+link clean on this xtensa target
+# in the gty.3 spike (host-side, no board) -- this bead is the first time
+# it's a REAL (non-spike-gated) product dependency.
+esp32-nimble = "0.11.1"
+# `hid-keymap::text_to_reports` (bead ai-bitwarden-hw-key-gty.2, host
+# unit-tested) is what the typing-worker task in `board::ble_keyboard`
+# calls to turn a `TypeText` request's `String` into the HID boot-
+# keyboard report sequence it writes over BLE.
+hid-keymap = { path = "../hid-keymap" }
 
 [build-dependencies]
 embuild = { version = "0.33", features = ["espidf"] }

@@ -4,10 +4,12 @@
 //! assembled by [`platform::BoardPlatform`] and driven by the unified
 //! `bhk_core::run` loop from `main.rs` (W7).
 //!
-//! [`keyboard::UnavailableKeyboard`] is a placeholder for the
-//! `KeyboardOutput` capability (bead `ai-bitwarden-hw-key-gty.1`, M2 "Type
-//! it"'s output seam) — the real BLE HID actuator is bead
-//! `ai-bitwarden-hw-key-gty.9`.
+//! [`ble_keyboard::BleHidKeyboard`] is the real `KeyboardOutput`
+//! capability (bead `ai-bitwarden-hw-key-gty.9`, M2 "Type it"'s BLE HID
+//! actuator), replacing the `ai-bitwarden-hw-key-gty.1` placeholder
+//! (`UnavailableKeyboard`, now removed — see `ble_keyboard`'s doc comment
+//! for the real implementation and its scope boundary vs. bead
+//! `ai-bitwarden-hw-key-gty.10`).
 //!
 //! # What is and isn't verified
 //!
@@ -17,12 +19,12 @@
 //! `/dev/tty.*` device, confirmed during the W5 SDK spike). See each
 //! submodule's doc comment for exactly what is and isn't verified about
 //! its own piece (pin electrical behavior, panel init sequence, encoder
-//! timing, ...).
+//! timing, BLE HID advertising/pairing/typing, ...).
 
+pub mod ble_keyboard;
 pub mod board_config;
 pub mod clock;
 pub mod framed_log;
-pub mod keyboard;
 pub mod nvs_storage;
 pub mod platform;
 // WS5 (bead ai-bitwarden-hw-key-2ox.5), gated entirely behind the

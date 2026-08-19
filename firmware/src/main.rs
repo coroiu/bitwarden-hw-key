@@ -21,6 +21,19 @@
 //! honestly empty (the render pipeline stays real, the M0
 //! "empty-but-real" shell), not fake placeholder data.
 //!
+//! # Typing: BLE HID (M2 "Type it", bead ai-bitwarden-hw-key-gty.9)
+//!
+//! `board::BoardPlatform::new` (called below, right after `display`/
+//! `input` are constructed) internally initializes NimBLE and starts BLE
+//! HID advertising via `board::ble_keyboard::BleHidKeyboard::new` — the
+//! same "construct it, hand it to `BoardPlatform::new`" pattern this
+//! function already used for the `EspClock`/`NvsStorage` capabilities
+//! before this bead (unlike `display`/`input`, the keyboard capability is
+//! not a separate local variable here). BLE HID typing and the
+//! USB-Serial-JTAG vault sync above run concurrently as independent
+//! FreeRTOS tasks/peripherals, per the ADR's concurrency model — neither
+//! needs to know about the other.
+//!
 //! # Build-only
 //!
 //! This binary compiles and links for `xtensa-esp32s3-espidf`. It has not
@@ -596,7 +609,34 @@ fn main() -> Result<(), EspError> {
     };
 
     let mut platform = BoardPlatform::new(display, input, storage);
+
+    // PSRAM placement diagnostic (bead ai-bitwarden-hw-key-gty.9 PSRAM
+    // follow-up): `App::new` allocates `bhk_core`'s `FrameBuffer565` (a
+    // ~108,800-byte `Vec<Rgb565>`), which should auto-route to PSRAM once
+    // it clears `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL`'s 16KB threshold
+    // (see `sdkconfig.defaults`'s PSRAM block) -- with NO code change to
+    // `core` itself (it's just a plain `Vec` allocation through the
+    // global allocator). `core::FrameBuffer565` doesn't expose its
+    // backing pointer publicly (and per this bead's scope, `core` is not
+    // touched), so this checks PSRAM free-size before/after the
+    // allocation instead of a direct `esp_ptr_external_ram` pointer
+    // check like `board::st7789_surface::DmaBuffer::new` does for
+    // `frame_bytes` -- an indirect but equally decisive signal: nothing
+    // else `App::new` constructs comes close to 100KB, so a PSRAM
+    // free-size drop of that size can only be this allocation.
+    let psram_free_before = unsafe { esp_idf_svc::sys::heap_caps_get_free_size(esp_idf_svc::sys::MALLOC_CAP_SPIRAM) };
     let mut app = App::new(u32::from(DISPLAY_WIDTH), u32::from(DISPLAY_HEIGHT), initial_items);
+    let psram_free_after = unsafe { esp_idf_svc::sys::heap_caps_get_free_size(esp_idf_svc::sys::MALLOC_CAP_SPIRAM) };
+    let psram_drop = psram_free_before.saturating_sub(psram_free_after);
+    log::info!(
+        "psram free before App::new = {psram_free_before}, after = {psram_free_after} (dropped {psram_drop} bytes)"
+    );
+    assert!(
+        psram_drop >= 100_000,
+        "expected FrameBuffer565's ~108,800-byte allocation to come from PSRAM (CONFIG_SPIRAM_USE_MALLOC + \
+         CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL threshold), but PSRAM free size only dropped by {psram_drop} bytes -- \
+         it likely landed in internal DRAM instead, see bead ai-bitwarden-hw-key-gty.9's PSRAM follow-up"
+    );
 
     log::info!("Entering main loop");
     run(&mut platform, &mut app, &mut sync, FRAME_BUDGET, Some(bhk_core::DEFAULT_IDLE_TIMEOUT), || true);

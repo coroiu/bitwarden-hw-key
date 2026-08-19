@@ -1,0 +1,332 @@
+//! [`bhk_core::platform::KeyboardOutput`] for the T-Embed — the real BLE
+//! HID keyboard actuator (bead `ai-bitwarden-hw-key-gty.9`), replacing
+//! the earlier `UnavailableKeyboard` placeholder (bead
+//! `ai-bitwarden-hw-key-gty.1`), now removed.
+//!
+//! Advertises the device as a BLE HID keyboard via
+//! [`esp32_nimble::BLEHIDDevice`] (HID service `0x1812`, Battery `0x180F`,
+//! and Device Info `0x180A`, per the standard BLE HID-over-GATT profile),
+//! accepts a single central connection, and types text enqueued through
+//! [`KeyboardOutput::type_text`] via a dedicated `FreeRTOS` typing-worker
+//! task — mirroring `main.rs`'s `serial_sync_rx_loop` shape (its own
+//! thread, a generous stack, tight lock scoping around the shared state
+//! only) so a slow host or a long type sequence never stalls the render
+//! loop. `type_text` itself only pushes onto a bounded queue and returns
+//! immediately, per the ADR's non-blocking-enqueue contract.
+//!
+//! # Security config — SCOPE BOUNDARY (bead `ai-bitwarden-hw-key-gty.9`)
+//!
+//! Uses [`SecurityIOCap::NoInputNoOutput`] + [`AuthReq::Bond`]: "Just
+//! Works" pairing (no passkey exchange, nothing to display) with bonding
+//! enabled so `CONFIG_BT_NIMBLE_NVS_PERSIST` (bead
+//! `ai-bitwarden-hw-key-gty.8`) has a bond record to actually persist.
+//! This is deliberately the *minimal* security config that gets a working
+//! connection + typing — proper pairing UX (`SecurityIOCap::DisplayOnly`
+//! plus an on-screen 6-digit passkey via `BLEServer::on_passkey_request`)
+//! and verifying bond persistence across a real reboot is bead
+//! `ai-bitwarden-hw-key-gty.10`'s job, not this one's. Do not add
+//! passkey-display UI here.
+//!
+//! # What is and isn't verified
+//!
+//! This module **builds and links** for `xtensa-esp32s3-espidf` — the
+//! first time real (non-spike) `NimBLE` Rust code is part of the product
+//! binary (see bead `ai-bitwarden-hw-key-gty.3`'s spike for the isolated
+//! feasibility probe this is built on). Nothing here has run against real
+//! hardware: advertising, pairing, connection, and actual keystroke
+//! delivery to a host are all UNVERIFIED until a board session — per the
+//! bead's dispatch, this bead is BUILD ONLY, flashing is a separate step
+//! the orchestrator + Andreas do together.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use bhk_core::platform::{HidLinkState, KeyboardOutput, OutputRequest, OutputRequestBody};
+use esp32_nimble::{
+    enums::{AuthReq, SecurityIOCap},
+    hid::*,
+    utilities::mutex::Mutex as NimbleMutex,
+    BLEAdvertisementData, BLECharacteristic, BLEDevice, BLEError, BLEHIDDevice,
+};
+use hid_keymap::HidReport;
+
+/// The one HID report ID this device uses. A single boot-keyboard
+/// collection needs no report multiplexing (contrast the upstream
+/// `esp32-nimble` keyboard example, which also defines a media-keys
+/// collection under report ID `0x02` — out of scope for the M2 `PoC`).
+const KEYBOARD_ID: u8 = 0x01;
+
+/// Standard USB HID boot-keyboard report descriptor: an 8-byte input
+/// report (1 modifier byte + 1 reserved byte + 6 simultaneous keycodes,
+/// matching `hid_keymap::HidReport::to_bytes`'s wire format exactly) plus
+/// a 1-byte LED output report (Num/Caps/Scroll Lock etc. — this actuator
+/// never reads it, but a compliant boot-keyboard HID collection needs it
+/// present for maximum host compatibility, per the bead's "8-byte input,
+/// LED output" scope). Copied from `esp32-nimble`'s own
+/// `examples/ble_keyboard.rs` (the "Keyboard" collection only — that
+/// example's separate Media Keys collection is dropped, out of scope
+/// here).
+const HID_REPORT_DESCRIPTOR: &[u8] = hid!(
+    (USAGE_PAGE, 0x01), // Generic Desktop Ctrls
+    (USAGE, 0x06),      // Keyboard
+    (COLLECTION, 0x01), // Application
+    (REPORT_ID, KEYBOARD_ID),
+    (USAGE_PAGE, 0x07), // Kbrd/Keypad
+    (USAGE_MINIMUM, 0xE0),
+    (USAGE_MAXIMUM, 0xE7),
+    (LOGICAL_MINIMUM, 0x00),
+    (LOGICAL_MAXIMUM, 0x01),
+    (REPORT_SIZE, 0x01),
+    (REPORT_COUNT, 0x08),
+    (HIDINPUT, 0x02), // Modifier byte
+    (REPORT_COUNT, 0x01),
+    (REPORT_SIZE, 0x08),
+    (HIDINPUT, 0x01), // Reserved byte
+    (REPORT_COUNT, 0x05),
+    (REPORT_SIZE, 0x01),
+    (USAGE_PAGE, 0x08), // LEDs
+    (USAGE_MINIMUM, 0x01),
+    (USAGE_MAXIMUM, 0x05),
+    (HIDOUTPUT, 0x02), // 5 LED bits
+    (REPORT_COUNT, 0x01),
+    (REPORT_SIZE, 0x03),
+    (HIDOUTPUT, 0x01), // 3 padding bits
+    (REPORT_COUNT, 0x06),
+    (REPORT_SIZE, 0x08),
+    (LOGICAL_MINIMUM, 0x00),
+    (LOGICAL_MAXIMUM, 0x65),
+    (USAGE_PAGE, 0x07),
+    (USAGE_MINIMUM, 0x00),
+    (USAGE_MAXIMUM, 0x65),
+    (HIDINPUT, 0x00), // 6 keycode bytes
+    (END_COLLECTION),
+);
+
+/// Bound on [`BleHidKeyboard`]'s outbound typing queue. Generous relative
+/// to actual demand: today's UI can only ever have one "Type ..." action
+/// menu row activated at a time (see
+/// `core::credential_detail_view`'s action menu), so in practice at most
+/// one [`OutputRequest`] is ever enqueued between typing-worker drains.
+/// This headroom just absorbs a burst (e.g. a future feature that emits
+/// more than one request per activation) without `type_text` starting to
+/// reject requests the moment the worker is mid-sequence on the previous
+/// one.
+const QUEUE_CAPACITY: usize = 4;
+
+/// Delay between consecutive HID reports (each character is a key-down
+/// followed by a key-up, so this elapses twice per typed character).
+/// Starting point per the bead's "~8-15ms, tune on hw" guidance — 10ms is
+/// the middle of that range. Real-hardware pacing (does the host actually
+/// register every character at this rate, or does it need to be slower/
+/// can it be faster) is UNVERIFIED until a board session; this constant
+/// is deliberately easy to find and retune once there's real evidence.
+const INTER_REPORT_DELAY: Duration = Duration::from_millis(10);
+
+/// How long the typing-worker thread sleeps between polls of the shared
+/// queue when it's empty. Not latency-sensitive (a user just activated a
+/// menu row a moment before this queue could have anything in it, there's
+/// no frame budget riding on this thread specifically), so a plain sleep
+/// poll — not a condvar — keeps this consistent with `serial_sync_rx_loop`
+/// and `usb-link-echo`'s own "sleep between polls" pattern in `main.rs`.
+const QUEUE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// The real BLE HID keyboard actuator. `type_text` only pushes onto a
+/// shared, bounded queue (`Arc<Mutex<VecDeque<OutputRequest>>>`) and
+/// returns immediately; a dedicated typing-worker thread (spawned by
+/// [`BleHidKeyboard::new`]) drains it and writes HID reports over BLE.
+pub struct BleHidKeyboard {
+    queue: Arc<Mutex<VecDeque<OutputRequest>>>,
+}
+
+impl BleHidKeyboard {
+    /// Initializes `NimBLE` security + the HID-over-GATT service set, starts
+    /// advertising, and spawns the typing-worker thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BLEError`] if any `NimBLE` GATT/advertising call fails
+    /// (e.g. `BLEAdvertisementData` construction or `start()`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the typing-worker thread fails to spawn (an
+    /// `std::thread::Builder::spawn` failure here means the OS/FreeRTOS
+    /// couldn't allocate the thread's stack at all — not a recoverable
+    /// runtime condition, mirroring `main.rs`'s own
+    /// `.expect("failed to spawn the serial-sync RX thread")` for the
+    /// same class of failure).
+    pub fn new() -> Result<Self, BLEError> {
+        let device = BLEDevice::take();
+        // "Just Works" pairing + bonding — see this module's doc comment
+        // for why this is the deliberately minimal security config for
+        // THIS bead (gty.9); gty.10 upgrades to DisplayOnly + passkey UI.
+        device.security().set_auth(AuthReq::Bond).set_io_cap(SecurityIOCap::NoInputNoOutput).resolve_rpa();
+
+        let server = device.get_server();
+        let mut hid = BLEHIDDevice::new(server);
+
+        // Report-protocol-mode characteristics (what a paired, fully
+        // negotiated host uses)...
+        let input_report = hid.input_report(KEYBOARD_ID);
+        let _output_report = hid.output_report(KEYBOARD_ID);
+        // ...and boot-protocol-mode characteristics (what a host that
+        // hasn't yet switched to report mode, e.g. very early in a BIOS/
+        // pre-driver-load window, expects) — the bead's "boot+report
+        // modes" ask. Writing every report to both (see `send_report`
+        // below) is safe and simple: `BLECharacteristic::notify` only
+        // actually sends to connections subscribed to *that*
+        // characteristic (see `esp32-nimble`'s `notify`/`subscribed_list`),
+        // so whichever mode the connected host didn't negotiate is a
+        // harmless no-op rather than a wrong or duplicate keystroke.
+        let boot_input = hid.boot_input();
+        let _boot_output = hid.boot_output();
+
+        hid.manufacturer("Bitwarden");
+        // USB-IF-style PnP ID (sig=Bluetooth SIG assigned, per upstream's
+        // own example) — not a registered Bitwarden VID/PID, just a
+        // placeholder distinguishing value; no product requirement ties a
+        // specific PnP ID to this device yet.
+        hid.pnp(0x02, 0x05ac, 0x820a, 0x0210);
+        hid.hid_info(0x00, 0x01);
+        hid.report_map(HID_REPORT_DESCRIPTOR);
+        hid.set_battery_level(100);
+
+        let advertising = device.get_advertising();
+        advertising.lock().scan_response(false).set_data(
+            BLEAdvertisementData::new()
+                .name("Bitwarden Key")
+                .appearance(0x03C1) // HID Generic Keyboard
+                .add_service_uuid(hid.hid_service().lock().uuid()),
+        )?;
+        advertising.lock().start()?;
+
+        let queue: Arc<Mutex<VecDeque<OutputRequest>>> = Arc::new(Mutex::new(VecDeque::new()));
+
+        let worker_queue = Arc::clone(&queue);
+        std::thread::Builder::new()
+            .name("ble-hid-typing".into())
+            .stack_size(16 * 1024)
+            .spawn(move || typing_worker_loop(worker_queue, input_report, boot_input))
+            .expect("failed to spawn the BLE HID typing-worker thread");
+
+        Ok(Self { queue })
+    }
+}
+
+/// `true` if a BLE central is currently connected. Calls
+/// `BLEDevice::take().get_server()` fresh rather than caching a
+/// `&'static mut BLEServer` field — `esp32-nimble` itself does the same
+/// thing internally (e.g. `BLEServer::handle_gap_event`,
+/// `BLECharacteristic::send_value`) since `get_server()` always resolves
+/// to the same lazily-initialized static singleton
+/// (`Lazy::force_mut(&mut BLE_SERVER)`), so this is calling the crate's
+/// own sanctioned access pattern, not inventing a new one.
+fn ble_connected() -> bool {
+    BLEDevice::take().get_server().connected_count() > 0
+}
+
+impl KeyboardOutput for BleHidKeyboard {
+    fn type_text(&mut self, request: OutputRequest) -> bool {
+        // Gate on connection state at enqueue time, not just consumption
+        // time: per the ADR, the UI already gates the "Type ..." action
+        // menu rows on `Connected` (bead `ai-bitwarden-hw-key-gty.7`), but
+        // re-checking here closes the race where the host disconnects
+        // between that menu rendering and the row actually being
+        // activated — rejecting immediately is strictly better than
+        // silently queuing a request that would otherwise sit until
+        // whatever host connects *next* (possibly not the one the user
+        // intended to type into).
+        if !ble_connected() {
+            log::warn!("BleHidKeyboard::type_text: rejecting {request:?}, no host connected");
+            return false;
+        }
+
+        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if queue.len() >= QUEUE_CAPACITY {
+            log::warn!("BleHidKeyboard::type_text: rejecting {request:?}, outbound queue full ({QUEUE_CAPACITY})");
+            return false;
+        }
+        queue.push_back(request);
+        true
+    }
+
+    fn link_state(&self) -> HidLinkState {
+        if ble_connected() {
+            HidLinkState::Connected
+        } else {
+            HidLinkState::Disconnected
+        }
+    }
+}
+
+/// The typing-worker thread body (spawned by [`BleHidKeyboard::new`]):
+/// drains `queue`, runs each request's text through
+/// `hid_keymap::text_to_reports`, and writes the resulting key-down/
+/// key-up report sequence to both HID input-report characteristics with
+/// [`INTER_REPORT_DELAY`] pacing between reports.
+///
+/// Runs on its own dedicated thread rather than inline in the render loop
+/// — same rationale as `main.rs`'s `serial_sync_rx_loop`: a full type
+/// sequence takes tens to hundreds of milliseconds (report count times
+/// [`INTER_REPORT_DELAY`]), which would stall every other frame's input
+/// polling and rendering if it ran on the main task instead.
+///
+/// `queue`/`input_report`/`boot_input` are locked only around the actual
+/// pop/write calls, never across `hid_keymap::text_to_reports` or the
+/// inter-report sleep — keeping lock scope minimal so `type_text` (called
+/// from the render-loop thread) is never kept waiting on this thread's
+/// sleep.
+fn typing_worker_loop(
+    queue: Arc<Mutex<VecDeque<OutputRequest>>>,
+    input_report: Arc<NimbleMutex<BLECharacteristic>>,
+    boot_input: Arc<NimbleMutex<BLECharacteristic>>,
+) -> ! {
+    loop {
+        let next = {
+            let mut guard = queue.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.pop_front()
+        };
+
+        let Some(request) = next else {
+            std::thread::sleep(QUEUE_POLL_INTERVAL);
+            continue;
+        };
+
+        // The host may have disconnected between `type_text`'s enqueue-
+        // time check and this drain (e.g. a queued-but-not-yet-typed
+        // request from just before a disconnect) -- drop rather than type
+        // into whatever host connects next.
+        if !ble_connected() {
+            log::warn!("ble-hid-typing: dropping queued {request:?}, no host connected");
+            continue;
+        }
+
+        let OutputRequestBody::TypeText(text) = request.body;
+        let result = hid_keymap::text_to_reports(&text);
+        // `text` (the plaintext credential field) goes out of scope at
+        // the end of this iteration and is never touched again -- only
+        // `result.reports` (HID scancodes, not the original characters)
+        // is used from here, matching the ADR's "read at emit time, drop
+        // promptly" plaintext-lifetime rule.
+
+        if !result.dropped.is_empty() {
+            log::warn!("ble-hid-typing: dropped {} unmappable character(s) (not in the US-ASCII keymap)", result.dropped.len());
+        }
+
+        for report in result.reports {
+            send_report(&input_report, &boot_input, &report);
+            std::thread::sleep(INTER_REPORT_DELAY);
+        }
+    }
+}
+
+/// Writes one HID report to both the report-mode and boot-mode input
+/// characteristics (see [`BleHidKeyboard::new`]'s doc comment on why
+/// writing to both is safe) and notifies whichever connections are
+/// subscribed.
+fn send_report(input_report: &Arc<NimbleMutex<BLECharacteristic>>, boot_input: &Arc<NimbleMutex<BLECharacteristic>>, report: &HidReport) {
+    let bytes = report.to_bytes();
+    input_report.lock().set_value(&bytes).notify();
+    boot_input.lock().set_value(&bytes).notify();
+}

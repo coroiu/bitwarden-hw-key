@@ -208,6 +208,105 @@ const FRAME_BYTES: usize = DISPLAY_WIDTH as usize * DISPLAY_HEIGHT as usize * 2;
 /// for.
 const DMA_CHUNK_BYTES: usize = FRAME_BYTES / 4;
 
+/// A raw, internal (never-PSRAM), DMA-capable heap allocation for
+/// [`St7789Surface`]'s persistent `frame_bytes` scratch buffer.
+///
+/// # Why not `Vec<u8>` (bead ai-bitwarden-hw-key-gty.9 PSRAM follow-up)
+///
+/// Once PSRAM is enabled (`sdkconfig.defaults`'s `CONFIG_SPIRAM*` block,
+/// needed so `bhk_core`'s `FrameBuffer565` — a *second*, CPU-only
+/// 108,800-byte Rgb565 buffer — auto-routes to PSRAM instead of
+/// competing with BLE/NimBLE for the ~288KB of internal DRAM), ESP-IDF's
+/// default heap allocator (what a plain `vec![0u8; FRAME_BYTES]` goes
+/// through) would be equally free to serve THIS buffer from PSRAM too,
+/// once it clears `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL`'s 16KB threshold
+/// (this buffer is 108,800 bytes). That would be wrong specifically for
+/// this buffer: it's the literal DMA source `SpiDevice::write`'s hot-path
+/// blit hands to the SPI peripheral (see the module doc's "Hot-path
+/// blit" section), and this chip's GDMA cannot source a transfer from
+/// external PSRAM the way this write-only SPI path uses internal DRAM —
+/// silently losing this buffer to PSRAM would re-break (or intermittently
+/// corrupt) the exact DMA blit bead ego already fixed.
+/// `heap_caps_malloc(MALLOC_CAP_DMA | MALLOC_CAP_8BIT)` is the explicit,
+/// capability-based way to pin this ONE allocation to internal
+/// DMA-capable RAM regardless of the PSRAM-routing threshold — mirrors
+/// the same low-level, deliberately `unsafe` style already used for
+/// `spi_buffer` above (`Box::leak`), just via `heap_caps_malloc` instead
+/// of the Rust global allocator, since the Rust global allocator has no
+/// way to express "must be internal + DMA-capable".
+struct DmaBuffer {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl DmaBuffer {
+    /// # Panics
+    ///
+    /// Panics if `heap_caps_malloc` returns null (internal DMA-capable
+    /// RAM exhausted) — an unrecoverable failure for a surface that
+    /// cannot blit without this buffer, matching every other
+    /// `St7789Surface::new` failure mode (all `.expect()`/`?`-propagated
+    /// in `main.rs`).
+    fn new(len: usize) -> Self {
+        // Safety: `heap_caps_malloc` is an ESP-IDF C API. The returned
+        // pointer, checked non-null below, is valid for exactly `len`
+        // bytes and is only ever read/written through this struct's
+        // `Deref`/`DerefMut` (never aliased) or freed in `Drop` (never
+        // both).
+        let ptr: *mut u8 =
+            unsafe { esp_idf_hal::sys::heap_caps_malloc(len, esp_idf_hal::sys::MALLOC_CAP_DMA | esp_idf_hal::sys::MALLOC_CAP_8BIT) }.cast();
+        assert!(!ptr.is_null(), "heap_caps_malloc(MALLOC_CAP_DMA | MALLOC_CAP_8BIT) failed to allocate {len} bytes of internal DMA-capable RAM");
+
+        // Safety: `ptr` is non-null and valid for `len` bytes (just
+        // allocated above). `heap_caps_malloc`, unlike `heap_caps_calloc`,
+        // does NOT zero-initialize -- this buffer is otherwise
+        // uninitialized memory until this write.
+        unsafe { core::ptr::write_bytes(ptr, 0, len) };
+
+        // Startup diagnostic (bead ai-bitwarden-hw-key-gty.9 PSRAM
+        // follow-up): confirms on every boot that this specific
+        // allocation actually landed in internal RAM and not PSRAM --
+        // `assert!` rather than just `log::` so a future sdkconfig
+        // regression (e.g. someone dropping this back to a plain `Vec`)
+        // fails loudly at boot instead of silently reintroducing a DMA
+        // correctness bug that would only show up as a corrupted/blank
+        // panel on real hardware.
+        let external = unsafe { esp_idf_hal::sys::esp_ptr_external_ram(ptr.cast()) };
+        log::info!("st7789: frame_bytes DMA buffer at {ptr:p} ({len} bytes), external_ram={external}");
+        assert!(!external, "frame_bytes (the SPI DMA source) must be internal RAM, not PSRAM -- got external_ram=true at {ptr:p}");
+
+        Self { ptr, len }
+    }
+}
+
+impl std::ops::Deref for DmaBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        // Safety: `ptr` is valid for `len` bytes for the lifetime of
+        // `self` (allocated in `new`, freed only in `Drop`).
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl std::ops::DerefMut for DmaBuffer {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // Safety: same validity as `Deref::deref`; exclusive access is
+        // guaranteed by the `&mut self` borrow (no other reference to
+        // this allocation exists).
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for DmaBuffer {
+    fn drop(&mut self) {
+        // Safety: `ptr` was allocated by `heap_caps_malloc` in `new` and
+        // is freed here exactly once, on `Self`'s only owner going out of
+        // scope.
+        unsafe { esp_idf_hal::sys::heap_caps_free(self.ptr.cast()) }
+    }
+}
+
 /// `CASET` (Set Column Address, DCS `0x2A`) argument bytes for this
 /// panel's full-frame address window: `[start_hi, start_lo, end_hi,
 /// end_lo]`, big-endian, per `mipidsi-0.10.0`'s
@@ -352,8 +451,10 @@ pub struct St7789Surface {
     dc: CtrlPin,
     /// Persistent, pre-allocated scratch buffer for
     /// [`FrameBuffer565::write_be_bytes`]'s output — reused every frame
-    /// rather than allocated fresh, since its size never changes.
-    frame_bytes: Vec<u8>,
+    /// rather than allocated fresh, since its size never changes. Pinned
+    /// to internal DMA-capable RAM (never PSRAM) — see [`DmaBuffer`]'s
+    /// doc comment.
+    frame_bytes: DmaBuffer,
     backlight: CtrlPin,
     /// Kept alive for as long as the display is: dropping this would
     /// (per T-Embed-CC1101's own `factory.cpp`, which drives
@@ -505,7 +606,7 @@ impl St7789Surface {
         Ok(Self {
             spi,
             dc,
-            frame_bytes: vec![0u8; FRAME_BYTES],
+            frame_bytes: DmaBuffer::new(FRAME_BYTES),
             backlight: backlight_pin,
             _peripheral_power: peripheral_power,
         })
