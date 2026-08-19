@@ -300,17 +300,22 @@ impl FrameTiming {
 /// Every iteration, after `app.step(sync)`, `run` checks that call's
 /// return value (whether the vault's item set itself changed — see
 /// `App::step`'s doc comment). Only on `true` does it call
-/// `crate::vault_persistence::save(platform.storage(), &app.
+/// `crate::vault_persistence::save(platform.vault_storage(), &app.
 /// vault_items())`, persisting the freshly-synced vault so it survives a
 /// reboot without a re-sync. This is unconditional (no setting gates it,
 /// unlike the idle-power tiers above) and independent of `PowerState` —
 /// it runs even while blanked, mirroring `app.step` itself. A save
-/// failure is logged (`<P::Storage as Storage>::Error: Debug`, added
+/// failure is logged (`<P::VaultStorage as Storage>::Error: Debug`, added
 /// below for exactly this) and otherwise ignored, per the same
 /// device-specific-errors-stay-out-of-the-core-loop posture as
 /// `FlushErrorTracker` above — there is nothing more this loop could do
 /// about a failed flash write than log it and keep serving the
 /// (unpersisted, but still correct in RAM) vault this frame.
+///
+/// Bead `ai-bitwarden-hw-key-46o.1`: the vault is persisted through
+/// `Platform::vault_storage()`, a dedicated large-capacity store, not
+/// `Platform::storage()` — see `crate::platform::Platform`'s doc comment
+/// for why the two are split.
 pub fn run<P: Platform, S: SyncSource>(
     platform: &mut P,
     app: &mut App,
@@ -322,7 +327,7 @@ pub fn run<P: Platform, S: SyncSource>(
 ) where
     S::Error: std::fmt::Display,
     <P::Display as DisplaySurface>::Error: core::fmt::Debug,
-    <P::Storage as Storage>::Error: core::fmt::Debug,
+    <P::VaultStorage as Storage>::Error: core::fmt::Debug,
 {
     #[cfg(feature = "frame-timing")]
     let mut frame_timing = FrameTiming::new();
@@ -434,7 +439,7 @@ pub fn run<P: Platform, S: SyncSource>(
         // (a sync landing while blanked must still be saved, even though
         // it isn't rendered until the next wake).
         if app.step(sync) {
-            if let Err(error) = vault_persistence::save(platform.storage(), &app.vault_items()) {
+            if let Err(error) = vault_persistence::save(platform.vault_storage(), &app.vault_items()) {
                 log::warn!("failed to persist synced vault to storage: {error:?}");
             }
         }
@@ -658,6 +663,7 @@ mod tests {
         type Storage = StubStorage;
         type Keyboard = RecordingKeyboard;
         type Power = RecordingPower;
+        type VaultStorage = StubStorage;
 
         fn display(&mut self) -> &mut Self::Display {
             &mut self.display
@@ -676,6 +682,13 @@ mod tests {
         }
         fn power(&mut self) -> &mut Self::Power {
             &mut self.power
+        }
+        // Bead ai-bitwarden-hw-key-46o.1: these stub platforms don't
+        // exercise vault persistence, so `vault_storage` reuses the same
+        // `StubStorage` field as `storage` rather than adding a second
+        // field purely to satisfy the trait.
+        fn vault_storage(&mut self) -> &mut Self::VaultStorage {
+            &mut self.storage
         }
     }
 
@@ -699,6 +712,7 @@ mod tests {
         type Storage = StubStorage;
         type Keyboard = RecordingKeyboard;
         type Power = RecordingPower;
+        type VaultStorage = StubStorage;
 
         fn display(&mut self) -> &mut Self::Display {
             &mut self.display
@@ -713,6 +727,9 @@ mod tests {
             &mut self.keyboard
         }
         fn storage(&mut self) -> &mut Self::Storage {
+            &mut self.storage
+        }
+        fn vault_storage(&mut self) -> &mut Self::VaultStorage {
             &mut self.storage
         }
         fn power(&mut self) -> &mut Self::Power {
@@ -923,6 +940,7 @@ mod tests {
         type Storage = StubStorage;
         type Keyboard = RecordingKeyboard;
         type Power = RecordingPower;
+        type VaultStorage = StubStorage;
 
         fn display(&mut self) -> &mut Self::Display {
             &mut self.display
@@ -937,6 +955,9 @@ mod tests {
             &mut self.keyboard
         }
         fn storage(&mut self) -> &mut Self::Storage {
+            &mut self.storage
+        }
+        fn vault_storage(&mut self) -> &mut Self::VaultStorage {
             &mut self.storage
         }
         fn power(&mut self) -> &mut Self::Power {
@@ -1259,6 +1280,7 @@ mod tests {
         type Storage = StubStorage;
         type Keyboard = SettableLinkKeyboard;
         type Power = RecordingPower;
+        type VaultStorage = StubStorage;
 
         fn display(&mut self) -> &mut Self::Display {
             &mut self.display
@@ -1273,6 +1295,9 @@ mod tests {
             &mut self.keyboard
         }
         fn storage(&mut self) -> &mut Self::Storage {
+            &mut self.storage
+        }
+        fn vault_storage(&mut self) -> &mut Self::VaultStorage {
             &mut self.storage
         }
         fn power(&mut self) -> &mut Self::Power {
@@ -1357,6 +1382,7 @@ mod tests {
         type Storage = StubStorage;
         type Keyboard = SettableLinkKeyboard;
         type Power = RecordingPower;
+        type VaultStorage = StubStorage;
 
         fn display(&mut self) -> &mut Self::Display {
             &mut self.display
@@ -1371,6 +1397,9 @@ mod tests {
             &mut self.keyboard
         }
         fn storage(&mut self) -> &mut Self::Storage {
+            &mut self.storage
+        }
+        fn vault_storage(&mut self) -> &mut Self::VaultStorage {
             &mut self.storage
         }
         fn power(&mut self) -> &mut Self::Power {
@@ -1571,6 +1600,14 @@ mod tests {
     /// `StubStorage` -- the one field these persistence tests actually
     /// need to inspect; every other capability is the same harmless stub
     /// every other test in this module already uses.
+    ///
+    /// Bead `ai-bitwarden-hw-key-46o.1`: `run`'s vault-persistence hook now
+    /// calls `Platform::vault_storage()`, not `Platform::storage()` -- both
+    /// accessors below return the SAME `storage` field (mirroring
+    /// `BoardPlatform`'s temporary "one backing store, two capabilities"
+    /// shape, since these tests only need one inspectable store, not two
+    /// genuinely distinct ones), so `run_persists_the_vault_to_storage_...`
+    /// and `run_never_writes_to_storage_...` below keep working unchanged.
     struct RecordingStoragePlatform {
         display: StubDisplay,
         input: QueuedInput,
@@ -1586,6 +1623,7 @@ mod tests {
         type Storage = RecordingStorage;
         type Keyboard = RecordingKeyboard;
         type Power = RecordingPower;
+        type VaultStorage = RecordingStorage;
 
         fn display(&mut self) -> &mut Self::Display {
             &mut self.display
@@ -1600,6 +1638,9 @@ mod tests {
             &mut self.keyboard
         }
         fn storage(&mut self) -> &mut Self::Storage {
+            &mut self.storage
+        }
+        fn vault_storage(&mut self) -> &mut Self::VaultStorage {
             &mut self.storage
         }
         fn power(&mut self) -> &mut Self::Power {

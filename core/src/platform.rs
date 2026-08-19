@@ -303,16 +303,34 @@ pub trait PowerControl {
     fn enter_deep_sleep(&mut self);
 }
 
-/// Capability bundle: groups the six injected platform traits behind a
+/// Capability bundle: groups the seven injected platform traits behind a
 /// single generic parameter, so app-wiring code (the unified main loop,
-/// W7) can be generic over "a platform" instead of threading six separate
+/// W7) can be generic over "a platform" instead of threading seven separate
 /// type parameters through every function signature.
 ///
 /// `Keyboard`/`keyboard()` (bead `ai-bitwarden-hw-key-gty.1`, M2 "Type it")
 /// and `Power`/`power()` (bead `ai-bitwarden-hw-key-194`, deep sleep) are
-/// the two capabilities added after the original four
+/// two capabilities added after the original four
 /// (`Display`/`Input`/`Clock`/`Storage`) from the presentation-surface
 /// ADR — see `.planning/decisions/2026-08-18-m2-ble-hid-output-seam.md`.
+///
+/// `VaultStorage`/`vault_storage()` (bead `ai-bitwarden-hw-key-46o.1`, Ada's
+/// design on epic `ai-bitwarden-hw-key-46o`) is the seventh, splitting the
+/// synced vault blob out of the shared `Storage`/NVS key/value store into
+/// its own large-capacity store — `crate::vault_persistence`'s "the vault
+/// can exceed the 64KB NVS partition" sizing concern (see that module's
+/// doc comment). `Storage`/`storage()` keeps carrying small settings (e.g.
+/// `crate::power::IdlePowerSetting`) and, once bead
+/// `ai-bitwarden-hw-key-gty.10` lands, NimBLE bond/LTK records — only the
+/// vault blob itself moves. `crate::vault_persistence`/`crate::vault_store`
+/// are unchanged by this split: both operate over whatever `Storage` they
+/// are handed, and `crate::run::run` is the only caller that decides which
+/// of the two capabilities that is (`platform.vault_storage()`, not
+/// `platform.storage()`, for the vault). Firmware's `BoardPlatform`
+/// implementation of `VaultStorage` is a temporary alias for its existing
+/// NVS-backed `Storage` until bead `ai-bitwarden-hw-key-46o.3` replaces it
+/// with a real raw-partition-backed store; the emulator's `HostPlatform`
+/// already gets a genuinely separate backing file.
 pub trait Platform {
     type Display: DisplaySurface;
     type Input: InputSource;
@@ -320,6 +338,7 @@ pub trait Platform {
     type Storage: Storage;
     type Keyboard: KeyboardOutput;
     type Power: PowerControl;
+    type VaultStorage: Storage;
 
     fn display(&mut self) -> &mut Self::Display;
     fn input(&mut self) -> &mut Self::Input;
@@ -327,4 +346,10 @@ pub trait Platform {
     fn storage(&mut self) -> &mut Self::Storage;
     fn keyboard(&mut self) -> &mut Self::Keyboard;
     fn power(&mut self) -> &mut Self::Power;
+
+    /// The large-capacity store dedicated to the synced vault blob (see
+    /// this trait's doc comment). `crate::run::run`'s persistence hook and
+    /// each platform's boot-time `crate::vault_persistence::load` call use
+    /// this instead of [`Platform::storage`] for the vault.
+    fn vault_storage(&mut self) -> &mut Self::VaultStorage;
 }

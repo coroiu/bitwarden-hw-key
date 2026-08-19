@@ -225,7 +225,9 @@ fn typing_a_synced_credentials_username_and_password_through_the_full_nav_path_i
 
     let kv_storage_path = std::env::temp_dir().join(format!("bhk-headless-type-e2e-test-{}.json", Uuid::new_v4()));
     let kv_storage = FileStorage::new(kv_storage_path).expect("open a temp kv store");
-    let mut platform = HostPlatform::new(surface, HttpInput::new(input_queue), kv_storage, keyboard, RecordingPowerControl::new());
+    let vault_storage_path = std::env::temp_dir().join(format!("bhk-headless-type-e2e-test-vault-{}.json", Uuid::new_v4()));
+    let vault_storage = FileStorage::new(vault_storage_path).expect("open a temp vault store");
+    let mut platform = HostPlatform::new(surface, HttpInput::new(input_queue), kv_storage, vault_storage, keyboard, RecordingPowerControl::new());
     let mut app = App::new(WIDTH, HEIGHT, initial_items);
 
     // Frame 0: initial render of the Home root screen (no input yet).
@@ -322,7 +324,9 @@ fn autofill_types_username_tab_password_as_one_atomic_sequence_over_http() {
 
     let kv_storage_path = std::env::temp_dir().join(format!("bhk-headless-autofill-e2e-test-{}.json", Uuid::new_v4()));
     let kv_storage = FileStorage::new(kv_storage_path).expect("open a temp kv store");
-    let mut platform = HostPlatform::new(surface, HttpInput::new(input_queue), kv_storage, keyboard, RecordingPowerControl::new());
+    let vault_storage_path = std::env::temp_dir().join(format!("bhk-headless-autofill-e2e-test-vault-{}.json", Uuid::new_v4()));
+    let vault_storage = FileStorage::new(vault_storage_path).expect("open a temp vault store");
+    let mut platform = HostPlatform::new(surface, HttpInput::new(input_queue), kv_storage, vault_storage, keyboard, RecordingPowerControl::new());
     let mut app = App::new(WIDTH, HEIGHT, initial_items);
 
     // Frame 0: initial render of the Home root screen (no input yet).

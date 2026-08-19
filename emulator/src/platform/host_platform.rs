@@ -25,6 +25,16 @@ pub struct HostPlatform<D: DisplaySurface, I: InputSource> {
     input: I,
     clock: HostClock,
     storage: FileStorage,
+    /// The `VaultStorage` capability (bead `ai-bitwarden-hw-key-46o.1`,
+    /// Ada's design on epic `ai-bitwarden-hw-key-46o`): a SECOND, distinct
+    /// `FileStorage` instance backed by its own file
+    /// (`./data/vault_store.json`, vs. `storage` above's
+    /// `./data/kv_store.json`) so the synced vault blob lives in its own
+    /// store, genuinely separate from small settings (e.g.
+    /// `crate::power::IdlePowerSetting`) — not just a second accessor onto
+    /// the same backing file. See `bhk_core::platform::Platform`'s doc
+    /// comment for why the two capabilities are split.
+    vault_storage: FileStorage,
     /// The `KeyboardOutput` capability. Concrete (not a third generic
     /// parameter like `D`/`I`), mirroring `clock`/`storage` above: there is
     /// exactly one host `KeyboardOutput` impl
@@ -47,8 +57,15 @@ pub struct HostPlatform<D: DisplaySurface, I: InputSource> {
 
 impl<D: DisplaySurface, I: InputSource> HostPlatform<D, I> {
     #[must_use]
-    pub fn new(display: D, input: I, storage: FileStorage, keyboard: SharedCapturingKeyboard, power: RecordingPowerControl) -> Self {
-        Self { display, input, clock: HostClock::new(), storage, keyboard, power }
+    pub fn new(
+        display: D,
+        input: I,
+        storage: FileStorage,
+        vault_storage: FileStorage,
+        keyboard: SharedCapturingKeyboard,
+        power: RecordingPowerControl,
+    ) -> Self {
+        Self { display, input, clock: HostClock::new(), storage, vault_storage, keyboard, power }
     }
 }
 
@@ -59,6 +76,7 @@ impl<D: DisplaySurface, I: InputSource> Platform for HostPlatform<D, I> {
     type Storage = FileStorage;
     type Keyboard = SharedCapturingKeyboard;
     type Power = RecordingPowerControl;
+    type VaultStorage = FileStorage;
 
     fn display(&mut self) -> &mut Self::Display {
         &mut self.display
@@ -76,6 +94,10 @@ impl<D: DisplaySurface, I: InputSource> Platform for HostPlatform<D, I> {
         &mut self.storage
     }
 
+    fn vault_storage(&mut self) -> &mut Self::VaultStorage {
+        &mut self.vault_storage
+    }
+
     fn keyboard(&mut self) -> &mut Self::Keyboard {
         &mut self.keyboard
     }
@@ -91,18 +113,22 @@ mod tests {
     use crate::platform::{HeadlessSurface, NoopInput};
     use bhk_core::platform::{Clock, HidLinkState, KeyboardOutput, OutputRequest, OutputRequestBody, PowerControl, Storage};
     use bhk_core::render::{FrameBuffer565, Navigator, Screen};
+    use bhk_core::vault_item::VaultItem;
+    use uuid::Uuid;
+
+    fn temp_storage_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("bhk-emulator-host-platform-test-{name}-{}.json", Uuid::new_v4()))
+    }
 
     #[test]
     fn a_headless_host_platform_can_be_assembled_and_used_through_the_platform_trait() {
-        let storage = FileStorage::new(std::env::temp_dir().join(format!(
-            "bhk-emulator-host-platform-test-{}.json",
-            uuid::Uuid::new_v4()
-        )))
-        .unwrap();
+        let storage = FileStorage::new(temp_storage_path("storage")).unwrap();
+        let vault_storage = FileStorage::new(temp_storage_path("vault-storage")).unwrap();
         let mut platform = HostPlatform::new(
             HeadlessSurface::new(),
             NoopInput::new(),
             storage,
+            vault_storage,
             SharedCapturingKeyboard::new(),
             RecordingPowerControl::new(),
         );
@@ -113,6 +139,14 @@ mod tests {
         assert!(platform.input().poll().is_empty());
         let _now = platform.clock().now();
         assert_eq!(platform.storage().get("missing"), None);
+        // Bead ai-bitwarden-hw-key-46o.1: `vault_storage` is a genuinely
+        // separate store from `storage`, not just a second accessor onto
+        // the same backing file -- prove that by writing through one and
+        // confirming the other never sees it.
+        assert_eq!(platform.vault_storage().get("missing"), None);
+        platform.vault_storage().set("probe", vec![1, 2, 3]).unwrap();
+        assert_eq!(platform.vault_storage().get("probe"), Some(vec![1, 2, 3]));
+        assert_eq!(platform.storage().get("probe"), None, "storage() and vault_storage() must be distinct stores");
         assert_eq!(platform.keyboard().link_state(), HidLinkState::Connected);
         assert!(platform.keyboard().type_text(OutputRequest { body: OutputRequestBody::TypeText("hunter2".to_string()) }));
         assert!(!platform.power().on_external_power());
@@ -123,5 +157,47 @@ mod tests {
         let mut framebuffer = FrameBuffer565::new(10, 10);
         navigator.render(&mut framebuffer).unwrap();
         platform.display().flush(&framebuffer).unwrap();
+    }
+
+    /// Bead `ai-bitwarden-hw-key-46o.1`: proves the whole point of the
+    /// seam -- a vault large enough to have exceeded the old shared 64KB
+    /// NVS partition (see `bhk_core::vault_persistence`'s module doc's
+    /// "NVS sizing" section: ~300 bytes/item with realistic field content
+    /// puts 300 items at ~90KB, over the old ceiling) persists and reloads
+    /// correctly through `Platform::vault_storage()` on the emulator's
+    /// `FileStorage`, which has no such ceiling. 1200 items with realistic
+    /// (long) field content is comfortably past that old boundary.
+    #[test]
+    fn a_large_vault_round_trips_through_vault_storage_past_the_old_64kb_nvs_ceiling() {
+        let storage = FileStorage::new(temp_storage_path("storage-large")).unwrap();
+        let vault_storage = FileStorage::new(temp_storage_path("vault-storage-large")).unwrap();
+        let mut platform = HostPlatform::new(
+            HeadlessSurface::new(),
+            NoopInput::new(),
+            storage,
+            vault_storage,
+            SharedCapturingKeyboard::new(),
+            RecordingPowerControl::new(),
+        );
+
+        let items: Vec<VaultItem> = (0..1200)
+            .map(|i| VaultItem {
+                id: Uuid::new_v4(),
+                name: format!("A Realistically Long Service Name For Item {i}"),
+                username: format!("someone.with.a.long.username+{i}@example.com"),
+                password: format!("a-fairly-long-generated-password-string-{i}!"),
+                uri: Some(format!("https://login.example{i}.com/account/sign-in")),
+                notes: Some("A realistic notes field with a full sentence of content, matching the heavier-field-content case the old NVS sizing writeup called out as exceeding 64KB.".to_string()),
+            })
+            .collect();
+
+        bhk_core::vault_persistence::save(platform.vault_storage(), &items).expect("save must succeed on the emulator's FileStorage");
+
+        let loaded = bhk_core::vault_persistence::load(platform.vault_storage());
+        assert_eq!(loaded, items, "1200 realistic-content items must round-trip exactly through vault_storage()");
+
+        // And `storage()` (settings) must remain untouched by this --
+        // proving the split, not just that `vault_storage()` itself works.
+        assert_eq!(platform.storage().get(bhk_core::vault_persistence::VAULT_STORAGE_KEY), None);
     }
 }

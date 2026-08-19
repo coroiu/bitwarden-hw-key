@@ -121,6 +121,14 @@ fn main() {
     server.set_typed_keyboard(keyboard.handle());
 
     let kv_storage = FileStorage::new_default().expect("Failed to open kv store");
+    // Bead ai-bitwarden-hw-key-46o.1: the synced vault gets its own
+    // large-capacity store, distinct from `kv_storage`'s settings
+    // (`IdlePowerSetting`) -- a second `FileStorage` backed by its own
+    // file (`./data/vault_store.json`, vs. `kv_storage`'s
+    // `./data/kv_store.json`) so the two never collide. See
+    // `bhk_core::platform::Platform`'s doc comment for why the vault is
+    // split out of the shared `Storage`/NVS-style key/value store.
+    let vault_storage = FileStorage::new("./data/vault_store.json").expect("Failed to open vault store");
 
     // Bead ai-bitwarden-hw-key-dh9: seed `server`'s shared credential
     // handle from the persisted vault BEFORE `server` moves into the HTTP
@@ -132,8 +140,9 @@ fn main() {
     // already loaded the pre-existing `DesktopStorage`/`credentials.json`
     // dev-aid persistence path -- that already-live data takes priority;
     // this is only a fallback for the case it had nothing (see
-    // `seed_if_empty`'s own doc comment).
-    let persisted_vault_items = bhk_core::vault_persistence::load(&kv_storage);
+    // `seed_if_empty`'s own doc comment). Bead ai-bitwarden-hw-key-46o.1:
+    // loads from `vault_storage`, not `kv_storage` -- the vault's home now.
+    let persisted_vault_items = bhk_core::vault_persistence::load(&vault_storage);
     server.seed_if_empty(persisted_vault_items.iter().map(vault_item_to_credential).collect());
 
     // The single persisted idle-power toggle (epic `ai-bitwarden-hw-key-194`)
@@ -186,7 +195,7 @@ fn main() {
         // joins `storage`/`input_queue`/`surface` as a 4th `HostPlatform`
         // ingredient.
         let surface_handle = surface.handle();
-        let mut platform = HostPlatform::new(surface, HttpInput::new(input_queue), kv_storage, keyboard, power);
+        let mut platform = HostPlatform::new(surface, HttpInput::new(input_queue), kv_storage, vault_storage, keyboard, power);
         run_headless(
             &mut platform,
             &mut app,
@@ -198,7 +207,7 @@ fn main() {
             deep_sleep_timeout,
         );
     } else {
-        run_windowed(&mut app, &mut sync_source, kv_storage, &shutdown_signal, keyboard, power, idle_timeout, deep_sleep_timeout);
+        run_windowed(&mut app, &mut sync_source, kv_storage, vault_storage, &shutdown_signal, keyboard, power, idle_timeout, deep_sleep_timeout);
     }
 
     println!("Emulator closed.");
@@ -238,6 +247,7 @@ fn run_windowed(
     app: &mut App,
     sync_source: &mut PushSyncSource,
     storage: FileStorage,
+    vault_storage: FileStorage,
     shutdown_signal: &Arc<std::sync::atomic::AtomicBool>,
     keyboard: SharedCapturingKeyboard,
     power: RecordingPowerControl,
@@ -259,7 +269,7 @@ fn run_windowed(
 
     let display = MinifbSurface::new(Rc::clone(&window), WIDTH, HEIGHT, WINDOW_SCALE);
     let input = WindowedInput::new(Rc::clone(&window));
-    let mut platform = HostPlatform::new(display, input, storage, keyboard, power);
+    let mut platform = HostPlatform::new(display, input, storage, vault_storage, keyboard, power);
 
     println!("Emulator started!");
 
