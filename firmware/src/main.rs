@@ -745,8 +745,26 @@ fn main() -> Result<(), EspError> {
          it likely landed in internal DRAM instead, see bead ai-bitwarden-hw-key-gty.9's PSRAM follow-up"
     );
 
+    // Bead ai-bitwarden-hw-key-gty.15: seed `App`'s live idle-power cell
+    // from whatever was loaded above, so the Settings screen's "Screen
+    // sleep" row reflects it (and can toggle it) from the very first
+    // frame. `App::new` has no `Storage` access of its own (see its doc
+    // comment) -- this is the one-time boot seed; `run` reads/persists it
+    // live from here on (see that module's doc comment).
+    app.set_idle_power(idle_power);
+
     log::info!("Entering main loop");
-    run(&mut platform, &mut app, &mut sync, FRAME_BUDGET, idle_power.idle_timeout(), idle_power.deep_sleep_timeout(), || true);
+    // `Some(bhk_core::power::DEFAULT_IDLE_TIMEOUT)`/deep-sleep-armed-gated
+    // `Option<Duration>`, NOT `idle_power.idle_timeout()`/
+    // `.deep_sleep_timeout()` -- those bake in `idle_power.enabled` as it
+    // was AT BOOT, which would make a later Settings-screen toggle
+    // (disabled -> enabled) unable to ever re-enable the screensaver for
+    // the rest of this run (the fixed argument would already be `None`).
+    // `run` derives the live enabled/disabled gating itself, every
+    // iteration, from `App::idle_power()` -- see its doc comment's "Live
+    // idle-power gating" section.
+    let deep_sleep_timeout = if bhk_core::power::DEEP_SLEEP_ARMED { Some(bhk_core::power::DEFAULT_DEEP_SLEEP_TIMEOUT) } else { None };
+    run(&mut platform, &mut app, &mut sync, FRAME_BUDGET, Some(bhk_core::power::DEFAULT_IDLE_TIMEOUT), deep_sleep_timeout, || true);
 
     Ok(())
 }

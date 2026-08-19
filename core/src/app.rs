@@ -17,10 +17,19 @@
 //! `.planning/decisions/2026-08-18-home-menu-information-architecture.md`.
 //! The vault list ([`credential_list_screen`]) now nests one level under
 //! Home (stack depth 1 -> 2 -> 3 for Home -> Vault -> credential detail),
-//! with Pair device/Settings as sibling stub rows pushing
-//! [`placeholder_screen`]s. Long-press Back on the Home root is a
+//! with Pair device as a sibling stub row still pushing a
+//! [`placeholder_screen`]. Long-press Back on the Home root is a
 //! documented no-op (`Navigator::pop` already refuses to pop the root
 //! screen — no new behavior was needed here, just a new root).
+//!
+//! Settings (bead `ai-bitwarden-hw-key-gty.15`) is no longer a stub: its
+//! row pushes the real [`settings_screen`] — a "Screen sleep" toggle
+//! (`IdlePowerSetting`, live via [`App::idle_power`]/
+//! [`App::set_idle_power`]/[`App::take_settings_dirty`]) and a "Clear all
+//! items" destructive action, pushing [`confirm_clear_screen`] ->
+//! [`cleared_message_screen`] (routed through [`App::
+//! take_vault_clear_requested`]/[`App::clear_vault`] — see those
+//! functions' doc comments for the full seam `crate::run::run` completes).
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -29,8 +38,11 @@ use crate::credential_detail_view::CredentialDetailView;
 use crate::credential_list_view::CredentialListView;
 use crate::home_menu::HomeMenu;
 use crate::input::NavIntent;
-use crate::platform::{HidLinkState, OutputRequest};
-use crate::render::{Action, FrameBuffer565, MessageView, Navigator, Screen};
+use crate::platform::{HidLinkState, OutputRequest, Storage};
+use crate::power::IdlePowerSetting;
+use crate::render::theme::palette;
+use crate::render::{Action, ConfirmView, FrameBuffer565, MenuItem, MessageView, Navigator, Screen};
+use crate::settings_view::SettingsView;
 use crate::sync_source::SyncSource;
 use crate::vault_item::VaultItem;
 use crate::vault_store::{SyncStatus, VaultStore};
@@ -50,8 +62,15 @@ use crate::vault_store::{SyncStatus, VaultStore};
 /// gives "Vault is one press away" (per the ADR's rationale) without
 /// auto-entering it on boot — Home is still what's on screen first, so
 /// Pair device/Settings stay discoverable.
-fn home_screen(store: Rc<RefCell<VaultStore>>, link_state: Rc<Cell<HidLinkState>>) -> Screen {
+fn home_screen(
+    store: Rc<RefCell<VaultStore>>,
+    link_state: Rc<Cell<HidLinkState>>,
+    idle_power: Rc<Cell<IdlePowerSetting>>,
+    settings_dirty: Rc<Cell<bool>>,
+    vault_clear_requested: Rc<Cell<bool>>,
+) -> Screen {
     let store_for_activate = Rc::clone(&store);
+    let store_for_settings = Rc::clone(&store);
     let menu = HomeMenu::new(store, move |index| match index {
         0 => {
             let store = Rc::clone(&store_for_activate);
@@ -59,7 +78,13 @@ fn home_screen(store: Rc<RefCell<VaultStore>>, link_state: Rc<Cell<HidLinkState>
             Action::PushView(Box::new(move || credential_list_screen(store, link_state)))
         }
         1 => Action::PushView(Box::new(|| placeholder_screen("Pair device", "BLE pairing is coming soon"))),
-        2 => Action::PushView(Box::new(|| placeholder_screen("Settings", "Settings are coming soon"))),
+        2 => {
+            let store = Rc::clone(&store_for_settings);
+            let idle_power = Rc::clone(&idle_power);
+            let settings_dirty = Rc::clone(&settings_dirty);
+            let vault_clear_requested = Rc::clone(&vault_clear_requested);
+            Action::PushView(Box::new(move || settings_screen(store, idle_power, settings_dirty, vault_clear_requested)))
+        }
         // Unreachable in practice: `HomeMenu` always clamps `selected`
         // to its fixed 3-row range (see its `on_intent`/`move_selection`
         // clamp), so this callback is never invoked with an out-of-range
@@ -70,6 +95,112 @@ fn home_screen(store: Rc<RefCell<VaultStore>>, link_state: Rc<Cell<HidLinkState>
         _ => Action::None,
     });
     Screen::new("Home", vec![Box::new(menu)]).with_hint("Rotate to move - Press to select")
+}
+
+/// Builds the Settings screen (bead `ai-bitwarden-hw-key-gty.15`, Uma's
+/// design): a [`SettingsView`] with two fixed rows — "Screen sleep" (index
+/// 0, a live toggle) and "Clear all items" (index 1, a destructive action
+/// pushing [`confirm_clear_screen`]). Reached from [`home_screen`]'s
+/// Settings row, replacing the old stub [`placeholder_screen`].
+fn settings_screen(
+    store: Rc<RefCell<VaultStore>>,
+    idle_power: Rc<Cell<IdlePowerSetting>>,
+    settings_dirty: Rc<Cell<bool>>,
+    vault_clear_requested: Rc<Cell<bool>>,
+) -> Screen {
+    let idle_power_for_view = Rc::clone(&idle_power);
+    let settings = SettingsView::new(idle_power_for_view, move |index| match index {
+        0 => {
+            // "Screen sleep": flip the shared `idle_power` cell in place
+            // and flag the change for `crate::run::run` to persist (via
+            // `App::take_settings_dirty`) and re-derive its live
+            // idle/deep-sleep gating from (via `App::idle_power`) — see
+            // that module's doc comment for the full seam. Reversible and
+            // non-destructive, so this returns `Action::None`: no confirm
+            // step, no navigation, per Uma's design.
+            let mut setting = idle_power.get();
+            setting.enabled = !setting.enabled;
+            idle_power.set(setting);
+            settings_dirty.set(true);
+            Action::None
+        }
+        1 => {
+            let store = Rc::clone(&store);
+            let vault_clear_requested = Rc::clone(&vault_clear_requested);
+            Action::PushView(Box::new(move || confirm_clear_screen(store, vault_clear_requested)))
+        }
+        // Unreachable in practice: `SettingsView` always has exactly two
+        // fixed rows -- see `home_screen`'s identical `_ => Action::None`
+        // choice above.
+        _ => Action::None,
+    });
+    Screen::new("Settings", vec![Box::new(settings)]).with_hint("Rotate to move - Press to select - Hold: back")
+}
+
+/// Builds the "Clear all items" confirmation screen (Uma's design, bead
+/// `ai-bitwarden-hw-key-gty.15`). Reads `store.items().len()` once, at
+/// push time (never re-read afterward -- a [`ConfirmView`] is a static,
+/// one-shot pushed screen, unlike [`SettingsView`]/[`HomeMenu`]'s
+/// live-rebuilding adapters), to choose between:
+/// - `count == 0`: a non-destructive "Vault is already empty" message with
+///   a single "Back" row (no destructive option to offer).
+/// - `count > 0`: the real destructive confirm — "Cancel" (index 0,
+///   default-focused, the safe row) and "Clear everything" (index 1, in
+///   [`palette::STATUS_ERROR`]).
+///
+/// Confirming (index 1) does **not** touch `Storage` or the in-RAM store
+/// directly — core widgets are platform-free and can't reach `Storage`,
+/// and mutating the store here would race `crate::run::run`'s own
+/// `App::step`/persistence sequencing. Instead it flips
+/// `vault_clear_requested` (mirroring the vault-persist-on-dirty seam
+/// already in `run`); `run` observes it via `App::take_vault_clear_
+/// requested` and performs the actual `crate::vault_persistence::
+/// clear_all` against `Platform::vault_storage()`.
+///
+/// **Known limitation** (not silently shipped as a surprise — see bead
+/// `ai-bitwarden-hw-key-gty.15`'s comments): this only clears the
+/// device's local cache/persisted blob. `SyncSource::sync()` is polled
+/// every frame per its own doc comment; if the companion app is still
+/// actively connected and re-pushing the same vault, the very next sync
+/// resyncs the cleared items right back. "Clear all items" is a local
+/// wipe, not a request for the companion to forget anything.
+fn confirm_clear_screen(store: Rc<RefCell<VaultStore>>, vault_clear_requested: Rc<Cell<bool>>) -> Screen {
+    let count = store.borrow().items().len();
+
+    if count == 0 {
+        let confirm = ConfirmView::new("Vault is already empty", vec![MenuItem::new("Back")]).on_activate_index(|_| Action::PopView);
+        return Screen::new("Clear all items", vec![Box::new(confirm)]).with_hint("Press to select - Hold: back");
+    }
+
+    let headline = format!("Clear all {count} item{}?", if count == 1 { "" } else { "s" });
+    let confirm = ConfirmView::new(
+        headline,
+        vec![MenuItem::new("Cancel"), MenuItem::new("Clear everything").with_label_color(palette::STATUS_ERROR)],
+    )
+    .with_subline("This can't be undone.")
+    .on_activate_index(move |index| match index {
+        0 => Action::PopView,
+        1 => {
+            vault_clear_requested.set(true);
+            Action::PushView(Box::new(cleared_message_screen))
+        }
+        // Unreachable: this `ConfirmView` always has exactly the two rows
+        // constructed above.
+        _ => Action::None,
+    });
+
+    Screen::new("Clear all items", vec![Box::new(confirm)]).with_hint("Press to select - Hold: cancel")
+}
+
+/// Pushed once "Clear everything" is confirmed: a plain non-focusable
+/// [`MessageView`] — manual dismiss only, via long-press Back (per Uma's
+/// design), same "Hold to go back" convention every other `MessageView`-
+/// based screen in this module already uses ([`placeholder_screen`],
+/// `credential_detail_view`'s `not_connected_screen`). No timer/
+/// auto-dismiss seam.
+fn cleared_message_screen() -> Screen {
+    let view = MessageView::new("Cleared").with_subline("Vault is now empty");
+    Screen::new("Clear all items", vec![Box::new(view)]).with_hint("Hold: back")
 }
 
 /// Builds a stubbed screen for a not-yet-implemented feature (Pair device,
@@ -153,6 +284,33 @@ pub struct App {
     /// `ChromeContribution::ble`, or to gate a "Type X" row on
     /// `HidLinkState::Connected` — bead `ai-bitwarden-hw-key-gty.7`).
     link_state: Rc<Cell<HidLinkState>>,
+    /// The live idle-power setting (bead `ai-bitwarden-hw-key-gty.15`,
+    /// Settings screen's "Screen sleep" toggle), shared with
+    /// [`SettingsView`] the same "own it in `App`, hand out `Rc` clones"
+    /// shape `store`/`link_state` already use — except the *write*
+    /// direction is reversed from `link_state`'s: `SettingsView`'s
+    /// activation callback (built in `settings_screen`) writes into this
+    /// cell directly (and flags [`Self::settings_dirty`]); `App` only
+    /// ever *reads* it, via [`Self::idle_power`], for `crate::run::run` to
+    /// re-derive its live idle/deep-sleep gating and persist on change.
+    /// [`Self::set_idle_power`] is the one exception: called once at boot
+    /// by `main.rs` to seed this cell from whatever was loaded from
+    /// `Storage`, before the run loop starts.
+    idle_power: Rc<Cell<IdlePowerSetting>>,
+    /// Set by `SettingsView`'s toggle-row callback whenever it writes a
+    /// new value into [`Self::idle_power`]; drained by
+    /// [`Self::take_settings_dirty`] — `crate::run::run`'s signal to
+    /// persist the setting via `Storage`, mirroring the vault's own
+    /// persist-on-change hook.
+    settings_dirty: Rc<Cell<bool>>,
+    /// Set by the "Clear all items" confirm screen's destructive row
+    /// (`confirm_clear_screen`) when activated; drained by
+    /// [`Self::take_vault_clear_requested`] — `crate::run::run`'s signal
+    /// to actually wipe the vault via `crate::vault_persistence::
+    /// clear_all` against `Platform::vault_storage()`. A flag rather than
+    /// a direct call for the same reason `settings_dirty` is: core
+    /// widgets are platform-free and can't reach `Storage` themselves.
+    vault_clear_requested: Rc<Cell<bool>>,
     navigator: Navigator,
     framebuffer: FrameBuffer565,
     /// Whether the current screen state has changed since the last
@@ -193,10 +351,31 @@ impl App {
         // than assuming any particular capability exists.
         let link_state = Rc::new(Cell::new(HidLinkState::Unavailable));
 
-        let navigator = Navigator::new(home_screen(Rc::clone(&store), Rc::clone(&link_state)));
+        // Defaults to `IdlePowerSetting::default()` (`enabled: true`) --
+        // matching every build before this setting existed, and matching
+        // what a `Storage` that has never had this key written loads as
+        // (see `IdlePowerSetting::load`'s doc comment). `main.rs` calls
+        // [`Self::set_idle_power`] once at boot with whatever was actually
+        // loaded, before `crate::run::run` starts -- this constructor has
+        // no `Storage` access of its own (the core stays platform-free),
+        // so it can't load it here directly.
+        let idle_power = Rc::new(Cell::new(IdlePowerSetting::default()));
+        let settings_dirty = Rc::new(Cell::new(false));
+        let vault_clear_requested = Rc::new(Cell::new(false));
+
+        let navigator = Navigator::new(home_screen(
+            Rc::clone(&store),
+            Rc::clone(&link_state),
+            Rc::clone(&idle_power),
+            Rc::clone(&settings_dirty),
+            Rc::clone(&vault_clear_requested),
+        ));
         Self {
             store,
             link_state,
+            idle_power,
+            settings_dirty,
+            vault_clear_requested,
             navigator,
             framebuffer: FrameBuffer565::new(width, height),
             dirty: true,
@@ -249,6 +428,65 @@ impl App {
             self.link_state.set(state);
             self.dirty = true;
         }
+    }
+
+    /// The current live idle-power setting — read fresh from the shared
+    /// cell every call, never cached. `crate::run::run` calls this every
+    /// iteration to re-derive its idle/deep-sleep gating (see that
+    /// module's doc comment); it's also what [`Self::take_settings_dirty`]'s
+    /// caller persists via `IdlePowerSetting::save`.
+    #[must_use]
+    pub fn idle_power(&self) -> IdlePowerSetting {
+        self.idle_power.get()
+    }
+
+    /// Seeds the live idle-power cell from `setting` — called once by
+    /// `main.rs` at boot, right after `App::new`, with whatever
+    /// `IdlePowerSetting::load` read from `Storage` (this constructor has
+    /// no `Storage` access of its own; see `App::new`'s doc comment).
+    /// Does **not** mark [`Self::settings_dirty`] — applying an
+    /// already-persisted value isn't itself a change to persist, unlike a
+    /// later `SettingsView` toggle.
+    pub fn set_idle_power(&mut self, setting: IdlePowerSetting) {
+        self.idle_power.set(setting);
+    }
+
+    /// Drains and returns whether the idle-power setting has changed
+    /// since the last call — `crate::run::run`'s signal to persist
+    /// [`Self::idle_power`] via `Storage`. Uses the same one-shot-drain
+    /// (`Cell::take`) shape as [`Self::take_output`]/`Navigator::
+    /// take_output`: a call with nothing newly changed returns `false`
+    /// rather than replaying an old change.
+    pub fn take_settings_dirty(&mut self) -> bool {
+        self.settings_dirty.take()
+    }
+
+    /// Drains and returns whether the Settings screen's "Clear all items"
+    /// confirm has been activated since the last call — `crate::run::
+    /// run`'s signal to call [`Self::clear_vault`]. Same one-shot-drain
+    /// shape as [`Self::take_settings_dirty`].
+    pub fn take_vault_clear_requested(&mut self) -> bool {
+        self.vault_clear_requested.take()
+    }
+
+    /// Wipes the synced vault: clears the in-RAM [`VaultStore`] and
+    /// removes the persisted blob from `storage` — see
+    /// `crate::vault_persistence::clear_all`, which this delegates to
+    /// directly. Called by `crate::run::run` once it observes
+    /// [`Self::take_vault_clear_requested`] report `true`; never called by
+    /// a core widget itself (core is platform-free and has no `Storage`
+    /// access — see `confirm_clear_screen`'s doc comment for the full
+    /// seam).
+    ///
+    /// # Errors
+    ///
+    /// Returns `S::Error` if the underlying `Storage::remove` fails. The
+    /// in-RAM store is cleared regardless — see `vault_persistence::
+    /// clear_all`'s own doc comment for why a flash-write failure doesn't
+    /// leave the UI-visible state out of sync with "the user asked to
+    /// clear everything."
+    pub fn clear_vault<S: Storage>(&mut self, storage: &mut S) -> Result<(), S::Error> {
+        crate::vault_persistence::clear_all(&self.store, storage)
     }
 
     /// How many screens are on the navigator's stack (>= 1). Exposed for
@@ -381,7 +619,7 @@ mod tests {
     use crate::render::theme::palette;
     use crate::render::ROW_HEIGHT;
     use embedded_graphics::pixelcolor::Rgb565;
-    use embedded_graphics::prelude::Point;
+    use embedded_graphics::prelude::{Point, RgbColor};
     use uuid::Uuid;
 
     fn item(name: &str) -> VaultItem {
@@ -604,12 +842,14 @@ mod tests {
     }
 
     #[test]
-    fn home_items_1_and_2_push_placeholder_screens_for_the_not_yet_implemented_features() {
-        // Pair device (item 1) and Settings (item 2) are real, pushable
-        // stub screens per the ADR ("stubbed items are real placeholder
-        // screens, not disabled rows") -- proven here the same way the
-        // Vault row is proven above: drive real input through the real
-        // `App`, assert the stack actually grew.
+    fn home_item_1_pushes_a_placeholder_screen_for_the_not_yet_implemented_pair_device_feature() {
+        // Pair device (item 1) is still a real, pushable stub screen per
+        // the ADR ("stubbed items are real placeholder screens, not
+        // disabled rows") -- proven here the same way the Vault row is
+        // proven above: drive real input through the real `App`, assert
+        // the stack actually grew. Settings (item 2) is no longer a stub
+        // as of bead `ai-bitwarden-hw-key-gty.15` -- see the `settings_*`
+        // tests below.
         let mut app = App::new(320, 170, vec![]);
         assert_eq!(app.navigator_depth(), 1);
 
@@ -618,12 +858,113 @@ mod tests {
         assert_eq!(app.navigator_depth(), 2, "activating the Pair device row should push a placeholder screen");
         app.handle_input(vec![NavIntent::Back]);
         assert_eq!(app.navigator_depth(), 1);
+    }
 
-        app.handle_input(vec![NavIntent::Next]); // Vault -> Pair device -> Settings
+    /// Navigates from a fresh `App`'s Home root to the Settings screen:
+    /// Vault -> Pair device -> Settings, then `Activate`.
+    fn enter_settings(app: &mut App) {
+        app.handle_input(vec![NavIntent::Next, NavIntent::Next]); // Vault -> Pair device -> Settings
         app.handle_input(vec![NavIntent::Activate]);
-        assert_eq!(app.navigator_depth(), 2, "activating the Settings row should push a placeholder screen");
+    }
+
+    #[test]
+    fn home_item_2_pushes_the_real_settings_screen() {
+        let mut app = App::new(320, 170, vec![]);
+        enter_settings(&mut app);
+        assert_eq!(app.navigator_depth(), 2, "activating the Settings row should push the real Settings screen");
+    }
+
+    #[test]
+    fn settings_screen_sleep_toggle_flips_idle_power_marks_dirty_and_does_not_navigate() {
+        let mut app = App::new(320, 170, vec![]);
+        assert!(app.idle_power().enabled, "fresh app defaults to the screensaver enabled");
+        assert!(!app.take_settings_dirty(), "nothing changed yet");
+
+        enter_settings(&mut app);
+        assert_eq!(app.navigator_depth(), 2);
+
+        // "Screen sleep" is row 0, default-focused: press without any
+        // rotation.
+        app.handle_input(vec![NavIntent::Activate]);
+
+        assert_eq!(app.navigator_depth(), 2, "toggling Screen sleep must not navigate anywhere");
+        assert!(!app.idle_power().enabled, "the toggle must flip the live idle-power cell");
+        assert!(app.take_settings_dirty(), "toggling must flag the change for run() to persist");
+        assert!(!app.take_settings_dirty(), "a second drain with nothing newly changed must report false");
+
+        // Toggle back on, proving it's a real flip, not a one-way latch.
+        app.handle_input(vec![NavIntent::Activate]);
+        assert!(app.idle_power().enabled);
+        assert!(app.take_settings_dirty());
+    }
+
+    #[test]
+    fn settings_clear_all_items_pushes_the_destructive_confirm_screen_with_cancel_default_focused() {
+        let mut app = App::new(320, 170, vec![item("GitHub"), item("AWS")]);
+        enter_settings(&mut app);
+
+        app.handle_input(vec![NavIntent::Next]); // Screen sleep -> Clear all items
+        app.handle_input(vec![NavIntent::Activate]);
+        assert_eq!(app.navigator_depth(), 3, "activating Clear all items should push the confirm screen");
+        assert!(!app.take_vault_clear_requested(), "opening the confirm screen must not itself request a clear");
+
+        // Cancel (row 0, default-focused per Uma's design) is a plain pop
+        // -- no navigation to `NavIntent::Next` was issued above.
+        app.handle_input(vec![NavIntent::Activate]);
+        assert_eq!(app.navigator_depth(), 2, "Cancel must return to Settings without clearing anything");
+        assert!(!app.take_vault_clear_requested());
+        assert_eq!(app.vault_items().len(), 2, "Cancel must not touch the vault");
+    }
+
+    #[test]
+    fn settings_clear_all_items_long_press_cancel_returns_without_clearing() {
+        // Long-press Back on the confirm screen is a plain `Navigator`
+        // pop (see `Navigator::dispatch`'s `Back` arm) -- "Cancel" for
+        // free, per Uma's design, with no special-cased widget handling.
+        let mut app = App::new(320, 170, vec![item("GitHub")]);
+        enter_settings(&mut app);
+        app.handle_input(vec![NavIntent::Next]);
+        app.handle_input(vec![NavIntent::Activate]);
+        assert_eq!(app.navigator_depth(), 3);
+
         app.handle_input(vec![NavIntent::Back]);
-        assert_eq!(app.navigator_depth(), 1);
+        assert_eq!(app.navigator_depth(), 2, "long-press Back must cancel (pop), same as pressing Cancel");
+        assert!(!app.take_vault_clear_requested());
+        assert_eq!(app.vault_items().len(), 1);
+    }
+
+    #[test]
+    fn settings_clear_all_items_confirm_requests_the_clear_and_shows_the_cleared_message() {
+        let mut app = App::new(320, 170, vec![item("GitHub"), item("AWS")]);
+        enter_settings(&mut app);
+        app.handle_input(vec![NavIntent::Next]);
+        app.handle_input(vec![NavIntent::Activate]); // -> confirm screen, Cancel default-focused
+
+        app.handle_input(vec![NavIntent::Next]); // Cancel -> Clear everything
+        app.handle_input(vec![NavIntent::Activate]);
+
+        assert_eq!(app.navigator_depth(), 4, "confirming should push the Cleared message screen");
+        assert!(app.take_vault_clear_requested(), "confirming must flag the clear for run() to actually perform");
+        assert!(!app.take_vault_clear_requested(), "a second drain with nothing newly requested must report false");
+
+        // Manual dismiss (long-press Back) returns toward Settings.
+        app.handle_input(vec![NavIntent::Back]);
+        assert_eq!(app.navigator_depth(), 3);
+    }
+
+    #[test]
+    fn settings_clear_all_items_with_an_already_empty_vault_offers_only_a_back_row() {
+        let mut app = App::new(320, 170, vec![]);
+        enter_settings(&mut app);
+        app.handle_input(vec![NavIntent::Next]); // Screen sleep -> Clear all items
+        app.handle_input(vec![NavIntent::Activate]);
+        assert_eq!(app.navigator_depth(), 3);
+
+        // The single "Back" row (index 0, the only row) is non-destructive
+        // -- activating it must never request a clear.
+        app.handle_input(vec![NavIntent::Activate]);
+        assert_eq!(app.navigator_depth(), 2, "the N=0 variant's Back row must pop, same as Cancel");
+        assert!(!app.take_vault_clear_requested(), "the empty-vault variant must never offer a destructive option");
     }
 
     /// Builds a single-widget `Screen` whose only row emits `body` via
@@ -670,5 +1011,58 @@ mod tests {
         let mut app = App::new(320, 170, vec![item("GitHub")]);
         app.handle_input(vec![NavIntent::Next, NavIntent::Activate, NavIntent::Back]);
         assert!(app.take_output().is_empty());
+    }
+
+    // --- Visual dump (bead ai-bitwarden-hw-key-gty.15): Settings screen +
+    // confirm-clear screen at zoom, for eyeballing -- same `dump_png`
+    // technique bead `ai-bitwarden-hw-key-gty.13`'s own visual-dump tests
+    // use (`credential_detail_view.rs`'s private `dump_png`), duplicated
+    // here rather than shared: it's a few lines, private to each module's
+    // own test cfg, and there's no existing shared test-support module to
+    // put it in.
+
+    fn dump_png(fb: &FrameBuffer565, suffix: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("bhk-core-gty15-settings-{suffix}.png"));
+        let zoom = 3_u32;
+        let mut image = image::RgbImage::new(fb.width() * zoom, fb.height() * zoom);
+        for pixel in fb.pixels() {
+            let color = pixel.1;
+            let rgb = image::Rgb([color.r() << 3, color.g() << 2, color.b() << 3]);
+            #[allow(clippy::cast_sign_loss)]
+            let (x0, y0) = (pixel.0.x as u32 * zoom, pixel.0.y as u32 * zoom);
+            for dy in 0..zoom {
+                for dx in 0..zoom {
+                    image.put_pixel(x0 + dx, y0 + dy, rgb);
+                }
+            }
+        }
+        image.save(&path).expect("failed to encode/write PNG");
+        path
+    }
+
+    #[test]
+    fn visual_dump_settings_screen_toggle_states_and_the_confirm_screen() {
+        let mut app = App::new(320, 170, vec![item("GitHub"), item("AWS"), item("Postgres")]);
+
+        // 1. Settings list, "Screen sleep" default-focused, toggle On
+        // (the fresh-app default).
+        enter_settings(&mut app);
+        assert!(app.idle_power().enabled);
+        let path_on = dump_png(app.render(), "1-toggle-on");
+
+        // 2. Toggle it off (press, still on row 0), then move focus down
+        // to "Clear all items" -- toggle Off label + Clear-all-items
+        // focused (its caret visible) in the same frame.
+        app.handle_input(vec![NavIntent::Activate, NavIntent::Next]);
+        assert!(!app.idle_power().enabled);
+        let path_off = dump_png(app.render(), "2-toggle-off-clear-focused");
+
+        // 3. Activate "Clear all items" -> the destructive confirm screen
+        // (Cancel default-focused, "Clear everything" in STATUS_ERROR).
+        app.handle_input(vec![NavIntent::Activate]);
+        assert_eq!(app.navigator_depth(), 3);
+        let path_confirm = dump_png(app.render(), "3-confirm-clear");
+
+        eprintln!("wrote {}, {}, and {}", path_on.display(), path_off.display(), path_confirm.display());
     }
 }

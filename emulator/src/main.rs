@@ -152,8 +152,18 @@ fn main() {
     // Defaults to enabled (screensaver on, matching every build before this
     // setting existed) if never explicitly saved.
     let idle_power = IdlePowerSetting::load(&kv_storage);
-    let idle_timeout = idle_power.idle_timeout();
-    let deep_sleep_timeout = idle_power.deep_sleep_timeout();
+    // Bead ai-bitwarden-hw-key-gty.15: these are `run`'s POLICY CONSTANTS
+    // (the magnitude to use *if* the tier is enabled), not
+    // `idle_power.idle_timeout()`/`.deep_sleep_timeout()` -- those bake in
+    // `idle_power.enabled` as it was AT BOOT, which would make a later
+    // Settings-screen toggle (disabled -> enabled) unable to ever
+    // re-enable the screensaver for the rest of this run. `run` derives
+    // the live enabled/disabled gating itself, every iteration, from
+    // `App::idle_power()` (seeded from `idle_power` below via `App::
+    // set_idle_power`) -- see `run`'s doc comment's "Live idle-power
+    // gating" section.
+    let idle_timeout = Some(bhk_core::DEFAULT_IDLE_TIMEOUT);
+    let deep_sleep_timeout = if bhk_core::power::DEEP_SLEEP_ARMED { Some(bhk_core::DEFAULT_DEEP_SLEEP_TIMEOUT) } else { None };
 
     std::thread::spawn(move || {
         println!("HTTP server running on http://127.0.0.1:8080");
@@ -176,6 +186,11 @@ fn main() {
     let initial_items = sync_source.sync().expect("PushSyncSource::sync is Infallible");
 
     let mut app = App::new(WIDTH, HEIGHT, initial_items);
+    // Bead ai-bitwarden-hw-key-gty.15: seed `App`'s live idle-power cell
+    // from whatever was loaded above, so the Settings screen's "Screen
+    // sleep" row reflects it (and can toggle it) from the very first
+    // frame -- see `App::set_idle_power`'s doc comment.
+    app.set_idle_power(idle_power);
 
     // The `PowerControl` capability, per `HostPlatform`'s doc comment: one
     // `RecordingPowerControl`, shared by both run modes the same way
