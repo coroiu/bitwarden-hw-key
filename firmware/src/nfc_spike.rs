@@ -92,6 +92,13 @@ pub fn spawn(nfc: Nfc) {
         .expect("nfc: failed to spawn the thread");
 }
 
+/// `bytes` without its zero tail, at most 64 of them: enough to see what a
+/// frame that does not decode looks like.
+fn trim(bytes: &[u8]) -> &[u8] {
+    let end = bytes.iter().rposition(|byte| *byte != 0).map_or(0, |last| last + 1);
+    &bytes[..end.min(64)]
+}
+
 fn log_heap(when: &str) {
     // SAFETY: plain heap queries, no preconditions.
     let (free, largest) = unsafe {
@@ -167,7 +174,8 @@ impl Pn532 {
         let mut buf = vec![0; READ_BUF];
         let len = (1 + reply_len + pn532_frame::OVERHEAD).min(READ_BUF);
         self.read(&mut buf[..len])?;
-        let reply = pn532_frame::decode(&buf[1..len]).map_err(|e| format!("decode: {e:?}"))?;
+        let reply = pn532_frame::decode(&buf[1..len])
+            .map_err(|e| format!("decode {:02x}: {e:?}; {len} bytes read: {:02x?}", command[0], trim(&buf[..len])))?;
         match reply.split_first() {
             Some((&code, data)) if code == command[0] + 1 => Ok(data.to_vec()),
             _ => Err(format!("unexpected response {reply:02x?}")),
@@ -238,7 +246,7 @@ impl Pn532 {
         command.extend_from_slice(&[0; 18]); // FeliCa parameters
         command.extend_from_slice(&[0; 10]); // NFCID3t
         command.extend_from_slice(&[0, 0]); // no general or historical bytes
-        self.command(&command, 64, Some(TARGET_WAIT))
+        self.command(&command, pn532_frame::MAX_PAYLOAD, Some(TARGET_WAIT))
     }
 }
 
