@@ -285,6 +285,18 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
             .unwrap_or_else(|status| Outcome::Done(status_response(status)))
     }
 
+    /// [`Authenticator::begin`] for an NFC reader that cannot poll: it cannot
+    /// be held, so [`NfcConsent::HeldTap`] gives way to the default two-tap.
+    pub(crate) fn begin_nfc_without_polling(&mut self, request: &[u8], now_ms: u64) -> Outcome {
+        let configured = self.nfc_consent;
+        if configured == NfcConsent::HeldTap {
+            self.nfc_consent = NfcConsent::default();
+        }
+        let outcome = self.begin(request, Transport::Nfc, now_ms);
+        self.nfc_consent = configured;
+        outcome
+    }
+
     fn dispatch(
         &mut self,
         request: &[u8],
