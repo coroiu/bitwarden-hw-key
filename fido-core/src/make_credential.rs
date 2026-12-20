@@ -4,22 +4,19 @@ use ciborium::Value;
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 
 use crate::cbor::{self, Map};
-use crate::credential::{rp_id_hash, truncate_name};
+use crate::credential::rp_id_hash;
 use crate::info::{AAGUID, COSE_ALG_ES256};
+use crate::params::{
+    self, as_array, as_bytes, as_map, as_text, descriptor_ids, get, option, optional_name, required,
+};
 use crate::status::Status;
 
-/// A relying party ID is a domain name, so no longer than one.
-const MAX_RP_ID_LEN: usize = 253;
 /// The `WebAuthn` limit for `user.id`.
 const MAX_USER_HANDLE_LEN: usize = 64;
-/// Parsing recurses, and the firmware stack is small.
-const MAX_CBOR_DEPTH: usize = 8;
 
-const FLAG_UP: u8 = 0x01;
-const FLAG_UV: u8 = 0x04;
+pub(crate) const FLAG_UP: u8 = 0x01;
+pub(crate) const FLAG_UV: u8 = 0x04;
 const FLAG_AT: u8 = 0x40;
-
-type Entries = [(Value, Value)];
 
 /// A parsed and validated request. Names are already truncated.
 pub(crate) struct MakeCredential {
@@ -33,51 +30,6 @@ pub(crate) struct MakeCredential {
     pub(crate) exclude: Vec<Vec<u8>>,
     pub(crate) rk: bool,
     pub(crate) uv: bool,
-}
-
-fn get<'a>(map: &'a Entries, key: &Value) -> Option<&'a Value> {
-    map.iter().find(|(k, _)| k == key).map(|(_, v)| v)
-}
-
-fn required(map: &Entries, key: impl Into<Value>) -> Result<&Value, Status> {
-    get(map, &key.into()).ok_or(Status::MissingParameter)
-}
-
-fn as_map(value: &Value) -> Result<&Entries, Status> {
-    value
-        .as_map()
-        .map(Vec::as_slice)
-        .ok_or(Status::CborUnexpectedType)
-}
-
-fn as_array(value: &Value) -> Result<&[Value], Status> {
-    value
-        .as_array()
-        .map(Vec::as_slice)
-        .ok_or(Status::CborUnexpectedType)
-}
-
-fn as_bytes(value: &Value) -> Result<&[u8], Status> {
-    value
-        .as_bytes()
-        .map(Vec::as_slice)
-        .ok_or(Status::CborUnexpectedType)
-}
-
-fn as_text(value: &Value) -> Result<&str, Status> {
-    value.as_text().ok_or(Status::CborUnexpectedType)
-}
-
-fn optional_name(map: &Entries, key: &str) -> Result<Option<String>, Status> {
-    get(map, &key.into())
-        .map(|v| as_text(v).map(truncate_name))
-        .transpose()
-}
-
-fn option(options: &Entries, key: &str) -> Result<Option<bool>, Status> {
-    get(options, &key.into())
-        .map(|v| v.as_bool().ok_or(Status::CborUnexpectedType))
-        .transpose()
 }
 
 /// Whether `pubKeyCredParams` offers ES256.
@@ -94,41 +46,20 @@ fn offers_es256(params: &Value) -> Result<bool, Status> {
     Ok(found)
 }
 
-fn excluded_ids(list: &Value) -> Result<Vec<Vec<u8>>, Status> {
-    let mut ids = Vec::new();
-    for descriptor in as_array(list)? {
-        let descriptor = as_map(descriptor)?;
-        let id = as_bytes(required(descriptor, "id")?)?;
-        if as_text(required(descriptor, "type")?)? == "public-key" {
-            ids.push(id.to_vec());
-        }
-    }
-    Ok(ids)
-}
-
 impl MakeCredential {
     /// Parses the CBOR parameters that follow the command byte.
     ///
     /// Extensions and `pinUvAuthParam` are ignored: there are none, and there
     /// is no `clientPin`.
     pub(crate) fn parse(params: &[u8]) -> Result<Self, Status> {
-        let mut rest = params;
-        let value: Value =
-            ciborium::de::from_reader_with_recursion_limit(&mut rest, MAX_CBOR_DEPTH)
-                .map_err(|_| Status::InvalidCbor)?;
-        if !rest.is_empty() {
-            return Err(Status::InvalidCbor);
-        }
+        let value = params::decode(params)?;
         let request = as_map(&value)?;
 
         let client_data_hash = as_bytes(required(request, 0x01)?)?
             .try_into()
             .map_err(|_| Status::InvalidLength)?;
         let rp = as_map(required(request, 0x02)?)?;
-        let rp_id = as_text(required(rp, "id")?)?;
-        if rp_id.is_empty() || rp_id.len() > MAX_RP_ID_LEN {
-            return Err(Status::InvalidLength);
-        }
+        let rp_id = params::rp_id(required(rp, "id")?)?;
         let user = as_map(required(request, 0x03)?)?;
         let user_handle = as_bytes(required(user, "id")?)?;
         if user_handle.is_empty() || user_handle.len() > MAX_USER_HANDLE_LEN {
@@ -136,7 +67,7 @@ impl MakeCredential {
         }
         let es256 = offers_es256(required(request, 0x04)?)?;
         let exclude = get(request, &0x05.into())
-            .map(excluded_ids)
+            .map(descriptor_ids)
             .transpose()?
             .unwrap_or_default();
         let options = get(request, &0x07.into())

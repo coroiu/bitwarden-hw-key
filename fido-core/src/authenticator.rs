@@ -6,6 +6,14 @@
 //! is pending; any request in the meantime is answered
 //! `CTAP1_ERR_CHANNEL_BUSY`.
 //!
+//! The response of a resolved prompt is both returned by `resolve` and held
+//! for the transport that began it: see [`Authenticator::take_response`].
+//!
+//! NFC under [`NfcConsent::TwoTap`] differs: [`Authenticator::begin`] answers
+//! "not approved" at once and leaves a prompt marked [`Prompt::arm_only`],
+//! which the UI finds through [`Authenticator::pending`]. No transport waits
+//! for it, so requests that need no user are still answered meanwhile.
+//!
 //! Every `now_ms` is the same monotonic millisecond count that
 //! [`crate::pin`] uses. Every response is a status byte, followed by the CBOR
 //! body on success.
@@ -14,6 +22,7 @@ use rand_core::CryptoRngCore;
 
 use crate::credential::{rp_id_hash, Algorithm, CredentialRecord, PrivateKey, Source};
 use crate::credential_set::CredentialSet;
+use crate::get_assertion::{GetAssertion, Signing};
 use crate::info::{self, MAX_MSG_SIZE};
 use crate::make_credential::MakeCredential;
 use crate::pin::{DevicePin, PinError};
@@ -21,11 +30,22 @@ use crate::rng;
 use crate::status::Status;
 use crate::store::{DeviceCredentialStore, FidoStore, StoreError};
 
+mod consent;
+mod local;
+
+use consent::{Arm, Request};
+pub use consent::{NfcConsent, ARM_TIMEOUT_MS};
+pub use local::DeleteError;
+
 /// How long the user has to answer a prompt.
 pub const PROMPT_TIMEOUT_MS: u64 = 30 * 1000;
 
 const CMD_MAKE_CREDENTIAL: u8 = 0x01;
+const CMD_GET_ASSERTION: u8 = 0x02;
 const CMD_GET_INFO: u8 = 0x04;
+const CMD_RESET: u8 = 0x07;
+const CMD_GET_NEXT_ASSERTION: u8 = 0x08;
+const CMD_SELECTION: u8 = 0x0B;
 
 /// The transport a request arrived on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +68,21 @@ pub enum PromptKind {
     /// No room for another passkey. Approving acknowledges it
     /// (`CTAP2_ERR_KEY_STORE_FULL`).
     StorageFull,
+    /// Sign in with the one matching passkey.
+    SignIn,
+    /// Sign in with one of several passkeys; approving picks one.
+    SignInPick,
+    /// The host asks which authenticator the user means.
+    Selection,
+}
+
+/// One account a sign-in prompt offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    pub user_name: Option<String>,
+    pub user_display_name: Option<String>,
+    /// For the "Device" / "Vault" badge.
+    pub source: Source,
 }
 
 /// A request waiting for the user.
@@ -57,6 +92,7 @@ pub struct Prompt {
     pub id: u32,
     pub kind: PromptKind,
     pub transport: Transport,
+    /// Empty for [`PromptKind::Selection`].
     pub rp_id: String,
     pub user_name: Option<String>,
     pub user_display_name: Option<String>,
@@ -64,6 +100,11 @@ pub struct Prompt {
     /// request arrived.
     pub needs_pin: bool,
     pub deadline_ms: u64,
+    /// The accounts of a sign-in, the default (most recently used) first.
+    /// Empty for other kinds.
+    pub accounts: Vec<Account>,
+    /// No host is waiting: approving arms the next NFC tap.
+    pub arm_only: bool,
 }
 
 /// The user's (or the transport's) answer to a prompt.
@@ -86,6 +127,7 @@ pub enum Decision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// The response to send now.
+    /// Under NFC two-tap this may also have left a prompt behind.
     Done(Vec<u8>),
     /// The response follows from [`Authenticator::resolve`] or
     /// [`Authenticator::tick`].
@@ -99,6 +141,8 @@ pub enum ResolveError {
     NoSuchPrompt,
     /// Approval needs the PIN first.
     PinRequired,
+    /// The prompt offers no account with that index.
+    NoSuchAccount,
 }
 
 impl std::fmt::Display for ResolveError {
@@ -106,6 +150,7 @@ impl std::fmt::Display for ResolveError {
         f.write_str(match self {
             Self::NoSuchPrompt => "no such prompt is pending",
             Self::PinRequired => "approval needs the PIN",
+            Self::NoSuchAccount => "no such account",
         })
     }
 }
@@ -114,7 +159,17 @@ impl std::error::Error for ResolveError {}
 
 struct Pending {
     prompt: Prompt,
-    request: MakeCredential,
+    request: Request,
+}
+
+/// A request that needs the user, before it has a prompt.
+struct Ask {
+    kind: PromptKind,
+    rp_id: String,
+    user_name: Option<String>,
+    user_display_name: Option<String>,
+    accounts: Vec<Account>,
+    request: Request,
 }
 
 /// The authenticator: credentials, PIN and the pending request.
@@ -124,6 +179,10 @@ pub struct Authenticator<S, R> {
     rng: R,
     pending: Option<Pending>,
     next_prompt_id: u32,
+    nfc_consent: NfcConsent,
+    arm: Option<Arm>,
+    /// The response of the last resolved prompt, until its transport takes it.
+    response: Option<(u32, Vec<u8>)>,
 }
 
 fn status_response(status: Status) -> Vec<u8> {
@@ -140,6 +199,9 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
             rng,
             pending: None,
             next_prompt_id: 1,
+            nfc_consent: NfcConsent::default(),
+            arm: None,
+            response: None,
         }
     }
 
@@ -178,9 +240,32 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         self.pin.verify(storage, pin, now_ms)
     }
 
-    /// Ends the PIN unlock window, for example on sleep.
+    /// Ends the PIN unlock window, for example on sleep. An NFC approval
+    /// waiting for its tap is dropped too.
     pub fn lock_pin(&mut self) {
         self.pin.lock();
+        self.arm = None;
+    }
+
+    /// Changes how NFC collects consent. Drops any approval waiting for a tap.
+    pub fn set_nfc_consent(&mut self, consent: NfcConsent) {
+        self.nfc_consent = consent;
+        self.arm = None;
+    }
+
+    /// Whether an approval is waiting for the second NFC tap.
+    #[must_use]
+    pub fn is_armed(&self, now_ms: u64) -> bool {
+        self.arm.as_ref().is_some_and(|arm| arm.is_live(now_ms))
+    }
+
+    /// Hands the response of a resolved prompt to the transport that began it,
+    /// once. Only the most recent one is held.
+    pub fn take_response(&mut self, prompt_id: u32) -> Option<Vec<u8>> {
+        match &self.response {
+            Some((id, _)) if *id == prompt_id => self.response.take().map(|(_, r)| r),
+            _ => None,
+        }
     }
 
     /// The prompt waiting for an answer.
@@ -201,7 +286,9 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         transport: Transport,
         now_ms: u64,
     ) -> Result<Outcome, Status> {
-        if self.pending.is_some() {
+        // With a host waiting, nothing else is served. An arm-only prompt has
+        // none, and the second tap starts with `getInfo`.
+        if self.pending().is_some_and(|prompt| !prompt.arm_only) {
             return Err(Status::ChannelBusy);
         }
         if request.len() > usize::from(MAX_MSG_SIZE) {
@@ -210,11 +297,27 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         let (&command, params) = request.split_first().ok_or(Status::InvalidLength)?;
         match command {
             CMD_MAKE_CREDENTIAL => self.make_credential(params, transport, now_ms),
+            CMD_GET_ASSERTION => self.get_assertion(params, transport, now_ms),
             CMD_GET_INFO => {
                 let body = info::get_info(self.pin.is_set()).map_err(|_| Status::Other)?;
                 let response = [&[Status::Ok.code()], body.as_slice()].concat();
                 Ok(Outcome::Done(response))
             }
+            CMD_SELECTION if params.is_empty() => {
+                let ask = Ask {
+                    kind: PromptKind::Selection,
+                    rp_id: String::new(),
+                    user_name: None,
+                    user_display_name: None,
+                    accounts: Vec::new(),
+                    request: Request::Selection,
+                };
+                self.ask(ask, transport, now_ms)
+            }
+            CMD_SELECTION => Err(Status::InvalidLength),
+            // Reset is only offered on the device, and the account is picked
+            // there, so there is never a next assertion.
+            CMD_RESET | CMD_GET_NEXT_ASSERTION => Err(Status::NotAllowed),
             _ => Err(Status::InvalidCommand),
         }
     }
@@ -229,28 +332,15 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         if request.uv && !self.pin.is_set() {
             return Err(Status::UnsupportedOption);
         }
-
-        let kind = self.register_kind(&request);
-        let creates = matches!(
-            kind,
-            PromptKind::Register | PromptKind::RegisterReplacesExisting
-        );
-        let prompt = Prompt {
-            id: self.next_prompt_id,
-            kind,
-            transport,
+        let ask = Ask {
+            kind: self.register_kind(&request),
             rp_id: request.rp_id.clone(),
             user_name: request.user_name.clone(),
             user_display_name: request.user_display_name.clone(),
-            needs_pin: creates && request.uv && !self.pin.is_unlocked(now_ms),
-            deadline_ms: now_ms.saturating_add(PROMPT_TIMEOUT_MS),
+            accounts: Vec::new(),
+            request: Request::MakeCredential(request),
         };
-        self.next_prompt_id = self.next_prompt_id.wrapping_add(1);
-        self.pending = Some(Pending {
-            prompt: prompt.clone(),
-            request,
-        });
-        Ok(Outcome::Pending(prompt))
+        self.ask(ask, transport, now_ms)
     }
 
     fn register_kind(&self, request: &MakeCredential) -> PromptKind {
@@ -272,7 +362,142 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         }
     }
 
-    /// Applies a decision and returns the response for the host.
+    fn get_assertion(
+        &mut self,
+        params: &[u8],
+        transport: Transport,
+        now_ms: u64,
+    ) -> Result<Outcome, Status> {
+        let request = GetAssertion::parse(params)?;
+        if request.uv && !self.pin.is_set() {
+            return Err(Status::UnsupportedOption);
+        }
+        // Without user presence a discoverable lookup would tell any host who
+        // has an account here.
+        if !request.up && request.allow_list.is_none() {
+            return Err(Status::InvalidOption);
+        }
+
+        let hash = rp_id_hash(&request.rp_id);
+        let matches: Vec<&CredentialRecord> = match &request.allow_list {
+            // The relying party already knows the user: take the first match.
+            Some(list) => list
+                .iter()
+                .find_map(|id| self.credentials.find(&hash, id))
+                .into_iter()
+                .collect(),
+            None => self.credentials.discoverable(&hash),
+        };
+        let first = *matches.first().ok_or(Status::NoCredentials)?;
+
+        if !request.up {
+            let user_verified = request.uv;
+            if user_verified && !self.pin.is_unlocked(now_ms) {
+                return Err(Status::OperationDenied);
+            }
+            let signing = Signing {
+                user_present: false,
+                user_verified,
+                counter: self.credentials.current_counter(first),
+                user_selected: false,
+            };
+            let key = first.private_key.signing_key().map_err(|_| Status::Other)?;
+            return request.response(first, &key, signing).map(Outcome::Done);
+        }
+
+        let accounts: Vec<Account> = matches
+            .iter()
+            .map(|r| Account {
+                user_name: r.user_name.clone(),
+                user_display_name: r.user_display_name.clone(),
+                source: r.source.clone(),
+            })
+            .collect();
+        let single = accounts.len() == 1;
+        let candidates = matches.iter().map(|r| r.credential_id.clone()).collect();
+        let ask = Ask {
+            kind: if single {
+                PromptKind::SignIn
+            } else {
+                PromptKind::SignInPick
+            },
+            rp_id: request.rp_id.clone(),
+            user_name: first.user_name.clone().filter(|_| single),
+            user_display_name: first.user_display_name.clone().filter(|_| single),
+            accounts,
+            request: Request::GetAssertion {
+                request,
+                candidates,
+            },
+        };
+        self.ask(ask, transport, now_ms)
+    }
+
+    /// Prompts for a request that needs the user, or completes it at once if
+    /// an earlier NFC tap was approved for it.
+    fn ask(&mut self, ask: Ask, transport: Transport, now_ms: u64) -> Result<Outcome, Status> {
+        let not_approved = match (transport, self.nfc_consent) {
+            (
+                Transport::Nfc,
+                NfcConsent::TwoTap {
+                    not_approved_status,
+                },
+            ) => Some(not_approved_status),
+            _ => None,
+        };
+        if not_approved.is_some() {
+            let covered = self
+                .arm
+                .as_ref()
+                .is_some_and(|arm| arm.covers(ask.kind, &ask.request, now_ms));
+            let covering = if covered { self.arm.take() } else { None };
+            if let Some(arm) = covering {
+                return Ok(Outcome::Done(self.complete(
+                    ask.kind,
+                    ask.request,
+                    &arm.account,
+                )));
+            }
+        }
+        if let Some(pending) = &self.pending {
+            // Only an arm-only prompt gets here; see `dispatch`.
+            return match not_approved {
+                Some(status) if pending.request.repeats(&ask.request) => {
+                    Ok(Outcome::Done(status_response(status)))
+                }
+                _ => Err(Status::ChannelBusy),
+            };
+        }
+
+        let verifies = !matches!(
+            ask.kind,
+            PromptKind::ExcludedMatch | PromptKind::StorageFull
+        );
+        let prompt = Prompt {
+            id: self.next_prompt_id,
+            kind: ask.kind,
+            transport,
+            rp_id: ask.rp_id,
+            user_name: ask.user_name,
+            user_display_name: ask.user_display_name,
+            needs_pin: verifies && ask.request.uv() && !self.pin.is_unlocked(now_ms),
+            deadline_ms: now_ms.saturating_add(PROMPT_TIMEOUT_MS),
+            accounts: ask.accounts,
+            arm_only: not_approved.is_some(),
+        };
+        self.next_prompt_id = self.next_prompt_id.wrapping_add(1);
+        self.pending = Some(Pending {
+            prompt: prompt.clone(),
+            request: ask.request,
+        });
+        Ok(match not_approved {
+            Some(status) => Outcome::Done(status_response(status)),
+            None => Outcome::Pending(prompt),
+        })
+    }
+
+    /// Applies a decision and returns the response for the host. For an
+    /// [`Prompt::arm_only`] prompt there is none: the result is empty.
     ///
     /// An approval at or after the deadline counts as a timeout.
     ///
@@ -290,42 +515,108 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
             .as_ref()
             .filter(|p| p.prompt.id == prompt_id)
             .ok_or(ResolveError::NoSuchPrompt)?;
-        let status = match decision {
-            Decision::Deny => Status::OperationDenied,
-            Decision::Timeout => Status::UserActionTimeout,
-            Decision::Cancel => Status::KeepaliveCancel,
-            Decision::Approve { .. } if now_ms >= pending.prompt.deadline_ms => {
-                Status::UserActionTimeout
-            }
-            Decision::Approve { pin_ok, .. } => match pending.prompt.kind {
-                PromptKind::ExcludedMatch => Status::CredentialExcluded,
-                PromptKind::StorageFull => Status::KeyStoreFull,
-                PromptKind::Register | PromptKind::RegisterReplacesExisting => {
-                    let uv = pending.request.uv;
-                    let verified = self.pin.is_set() && (pin_ok || self.pin.is_unlocked(now_ms));
-                    if uv && !verified {
-                        return Err(ResolveError::PinRequired);
-                    }
-                    let pending = self.pending.take().ok_or(ResolveError::NoSuchPrompt)?;
-                    return Ok(self
-                        .create_credential(pending.request)
-                        .unwrap_or_else(status_response));
+        let approved = match decision {
+            Decision::Approve { account, pin_ok } if now_ms < pending.prompt.deadline_ms => {
+                let account = match &pending.request {
+                    Request::MakeCredential(request) => request.user_handle.clone(),
+                    Request::GetAssertion { candidates, .. } => candidates
+                        .get(account.unwrap_or(0))
+                        .ok_or(ResolveError::NoSuchAccount)?
+                        .clone(),
+                    Request::Selection => Vec::new(),
+                };
+                let verifies = !matches!(
+                    pending.prompt.kind,
+                    PromptKind::ExcludedMatch | PromptKind::StorageFull
+                );
+                let user_verified = self.pin.is_set() && (pin_ok || self.pin.is_unlocked(now_ms));
+                if verifies && pending.request.uv() && !user_verified {
+                    return Err(ResolveError::PinRequired);
                 }
-            },
+                Ok((account, user_verified))
+            }
+            Decision::Approve { .. } | Decision::Timeout => Err(Status::UserActionTimeout),
+            Decision::Deny => Err(Status::OperationDenied),
+            Decision::Cancel => Err(Status::KeepaliveCancel),
         };
-        self.pending = None;
-        Ok(status_response(status))
+
+        let Pending { prompt, request } = self.pending.take().ok_or(ResolveError::NoSuchPrompt)?;
+        if prompt.arm_only {
+            if let Ok((account, user_verified)) = approved {
+                self.arm = Some(Arm::new(
+                    prompt.kind,
+                    &request,
+                    account,
+                    user_verified,
+                    now_ms,
+                ));
+            }
+            return Ok(Vec::new());
+        }
+        let response = match approved {
+            Ok((account, _)) => self.complete(prompt.kind, request, &account),
+            Err(status) => status_response(status),
+        };
+        self.response = Some((prompt.id, response.clone()));
+        Ok(response)
     }
 
     /// Ends the pending prompt once its deadline has passed, returning the
-    /// response for the host.
+    /// response for the host, if one is waiting.
     pub fn tick(&mut self, now_ms: u64) -> Option<Vec<u8>> {
         let prompt = self.pending()?;
         if now_ms < prompt.deadline_ms {
             return None;
         }
         let id = prompt.id;
-        self.resolve(id, Decision::Timeout, now_ms).ok()
+        self.resolve(id, Decision::Timeout, now_ms)
+            .ok()
+            .filter(|response| !response.is_empty())
+    }
+
+    /// Carries out an approved request. `account` is the picked credential ID
+    /// of a sign-in; any verification `request` asked for has happened.
+    fn complete(&mut self, kind: PromptKind, request: Request, account: &[u8]) -> Vec<u8> {
+        let response = match (kind, request) {
+            (PromptKind::ExcludedMatch, _) => Err(Status::CredentialExcluded),
+            (PromptKind::StorageFull, _) => Err(Status::KeyStoreFull),
+            (_, Request::MakeCredential(request)) => self.create_credential(request),
+            (_, Request::GetAssertion { request, .. }) => {
+                self.sign_assertion(&request, account, kind == PromptKind::SignInPick)
+            }
+            (_, Request::Selection) => Ok(status_response(Status::Ok)),
+        };
+        response.unwrap_or_else(status_response)
+    }
+
+    fn sign_assertion(
+        &mut self,
+        request: &GetAssertion,
+        credential_id: &[u8],
+        user_selected: bool,
+    ) -> Result<Vec<u8>, Status> {
+        let hash = rp_id_hash(&request.rp_id);
+        // A sync or a delete may have removed it while the user decided.
+        let record = self
+            .credentials
+            .find(&hash, credential_id)
+            .ok_or(Status::NoCredentials)?
+            .clone();
+        let key = record
+            .private_key
+            .signing_key()
+            .map_err(|_| Status::Other)?;
+        let counter = self
+            .credentials
+            .record_use(&hash, credential_id)
+            .map_err(|_| Status::Other)?;
+        let signing = Signing {
+            user_present: true,
+            user_verified: request.uv,
+            counter,
+            user_selected,
+        };
+        request.response(&record, &key, signing)
     }
 
     /// Generates, persists and attests a new credential. `request.uv` has been
@@ -361,5 +652,7 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
     }
 }
 
+#[cfg(test)]
+mod assertion_tests;
 #[cfg(test)]
 mod tests;

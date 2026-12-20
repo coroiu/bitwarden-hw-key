@@ -163,6 +163,11 @@ impl<S: FidoStore> DeviceCredentialStore<S> {
         &mut self.storage
     }
 
+    #[cfg(test)]
+    pub(crate) fn storage(&self) -> &S {
+        &self.storage
+    }
+
     /// Gives the storage back.
     pub fn into_storage(self) -> S {
         self.storage
@@ -262,6 +267,38 @@ impl<S: FidoStore> DeviceCredentialStore<S> {
         self.slots[index] = Slot::Empty;
         self.forget_use(credential_id);
         Ok(())
+    }
+
+    /// Removes every device credential, readable or not, and the whole
+    /// overlay.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure; what was already removed stays removed.
+    pub(crate) fn wipe(&mut self) -> Result<(), StoreError<S::Error>> {
+        for index in 0..CAPACITY {
+            self.storage
+                .remove(&slot_key(index))
+                .map_err(StoreError::Storage)?;
+            self.slots[index] = Slot::Empty;
+        }
+        self.storage.remove(USE_KEY).map_err(StoreError::Storage)?;
+        self.uses.clear();
+        self.storage.remove(META_KEY).map_err(StoreError::Storage)?;
+        self.next_seq = 1;
+        Ok(())
+    }
+
+    /// The signature counter to send with no user presence: the last one
+    /// sent, without recording anything.
+    pub(crate) fn current_counter(&self, credential_id: &[u8], vault_counter: Option<u32>) -> u32 {
+        vault_counter.map_or(0, |vault| {
+            let local = self
+                .uses
+                .get(&ByteBuf::from(credential_id))
+                .map_or(0, |u| u.counter);
+            vault.max(local)
+        })
     }
 
     /// Records an assertion and returns the signature counter to send.

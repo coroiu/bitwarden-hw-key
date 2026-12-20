@@ -96,6 +96,13 @@ impl<S: FidoStore> CredentialSet<S> {
         found
     }
 
+    /// The signature counter of `record` as of its last recorded assertion.
+    #[must_use]
+    pub fn current_counter(&self, record: &CredentialRecord) -> u32 {
+        self.device
+            .current_counter(&record.credential_id, vault_counter(record))
+    }
+
     /// Records an assertion in the overlay and returns the signature counter
     /// to send. Vault records themselves are never written.
     ///
@@ -110,11 +117,15 @@ impl<S: FidoStore> CredentialSet<S> {
         let record = self
             .find(rp_id_hash, credential_id)
             .ok_or(StoreError::NotFound)?;
-        let vault_counter = match record.source {
-            Source::Device => None,
-            Source::Vault { .. } => Some(record.counter),
-        };
+        let vault_counter = vault_counter(record);
         self.device.record_use(credential_id, vault_counter)
+    }
+}
+
+fn vault_counter(record: &CredentialRecord) -> Option<u32> {
+    match record.source {
+        Source::Device => None,
+        Source::Vault { .. } => Some(record.counter),
     }
 }
 
