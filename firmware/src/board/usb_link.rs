@@ -86,7 +86,8 @@ impl<'d> UsbLink<'d> {
     /// PHY stays on USB-Serial-JTAG.
     #[cfg(all(feature = "usb-otg", not(feature = "usb-link-echo")))]
     pub fn start_composite(&mut self) -> bool {
-        let started = usb_otg_ffi::start();
+        // Keyboard interface hard-wired on; a Settings toggle comes later.
+        let started = usb_otg_ffi::start(true);
         self.route = if started { Route::Cdc } else { Route::Jtag };
         started
     }

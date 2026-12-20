@@ -1,4 +1,4 @@
-// Composite USB device (CDC-ACM + FIDO HID) on the ESP32-S3 USB-OTG
+// Composite USB device (CDC-ACM + FIDO HID + optional boot keyboard) on the ESP32-S3 USB-OTG
 // peripheral. Plain C types only: the Rust side declares these functions by
 // hand (firmware/src/board/usb_otg_ffi.rs), so bindgen never sees a TinyUSB
 // header. Keep the two files in step.
@@ -11,9 +11,11 @@
 #define BHK_USB_HID_REPORT_SIZE 64
 
 // Switches the internal PHY from USB-Serial-JTAG to USB-OTG and starts the
-// device. Returns false if it could not be started (the PHY is then back on
-// USB-Serial-JTAG), or if it is already running.
-bool bhk_usb_start(void);
+// device. With keyboard set, the configuration also carries a boot keyboard
+// HID interface (ITF 3, EP 0x84); without, the device is as before. Returns
+// false if it could not be started (the PHY is then back on USB-Serial-JTAG),
+// or if it is already running.
+bool bhk_usb_start(bool keyboard);
 
 // Disconnects, stops TinyUSB, deletes the OTG PHY and hands the pins back to
 // USB-Serial-JTAG. No other bhk_usb call may be in flight. Meant to be
@@ -58,3 +60,10 @@ bool bhk_usb_hid_recv(uint8_t *buf64, uint32_t timeout_ms);
 // Queues a FIDO HID input report (device to host), waiting up to timeout_ms
 // for queue space. buf64 must hold BHK_USB_HID_REPORT_SIZE bytes.
 bool bhk_usb_hid_send(const uint8_t *buf64, uint32_t timeout_ms);
+
+// Last LED report byte the host set on the keyboard interface (Caps Lock is
+// bit 1). Zero before any, and after each mount.
+uint8_t bhk_usb_kbd_leds(void);
+
+// True while running with the keyboard interface in the configuration.
+bool bhk_usb_kbd_present(void);

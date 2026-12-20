@@ -5,7 +5,9 @@
 //! step with `bhk_usb.h`; nothing checks the signatures.
 
 extern "C" {
-    fn bhk_usb_start() -> bool;
+    fn bhk_usb_start(keyboard: bool) -> bool;
+    fn bhk_usb_kbd_leds() -> u8;
+    fn bhk_usb_kbd_present() -> bool;
     fn bhk_usb_stop_to_jtag();
     fn bhk_usb_mounted() -> bool;
     fn bhk_usb_suspended() -> bool;
@@ -26,9 +28,27 @@ pub fn stop_to_jtag() {
     unsafe { bhk_usb_stop_to_jtag() };
 }
 
-pub fn start() -> bool {
+/// Starts the composite device; `keyboard` adds the boot keyboard interface
+/// to the configuration.
+pub fn start(keyboard: bool) -> bool {
     // SAFETY: no preconditions; refuses a second start.
-    unsafe { bhk_usb_start() }
+    unsafe { bhk_usb_start(keyboard) }
+}
+
+/// Last LED byte the host set on the keyboard interface (Caps Lock is bit 1).
+// Consumed by the typing worker (USB-KB-6).
+#[allow(dead_code)]
+pub fn kbd_leds() -> u8 {
+    // SAFETY: no preconditions; reads a byte.
+    unsafe { bhk_usb_kbd_leds() }
+}
+
+/// True while running with the keyboard interface in the configuration.
+// Consumed by the transport router (USB-KB-6).
+#[allow(dead_code)]
+pub fn kbd_present() -> bool {
+    // SAFETY: no preconditions; reads flags.
+    unsafe { bhk_usb_kbd_present() }
 }
 
 pub fn mounted() -> bool {

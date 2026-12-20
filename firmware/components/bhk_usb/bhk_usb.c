@@ -1,6 +1,7 @@
-// Composite USB device: a CDC-ACM pair (grouped by an IAD) plus one FIDO HID
-// interface, on raw TinyUSB. See bhk_usb.h for the API.
+// Composite USB device: a CDC-ACM pair (grouped by an IAD), one FIDO HID
+// interface and an optional boot keyboard, on raw TinyUSB. See bhk_usb.h.
 #include "bhk_usb.h"
+#include "bhk_usb_layout.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -16,11 +17,6 @@
 #include "hal/usb_serial_jtag_ll.h"
 #include "tusb.h"
 
-// Duplicates of ESPRESSIF_VID and COMPOSITE_PID in device-link/src/usb.rs,
-// which host tools match on. Change both together.
-#define BHK_USB_VID 0x303A
-#define BHK_USB_PID 0x4005
-
 #define TUD_TASK_STACK_BYTES 4096
 #define TUD_TASK_PRIORITY 5
 #define TUD_TASK_CORE 1
@@ -30,52 +26,7 @@
 // Duplicate of SAFE_MODE_TOUCH_BAUD in device-link/src/usb.rs.
 #define BHK_USB_SAFE_MODE_BAUD 1200
 
-_Static_assert(CFG_TUD_HID_EP_BUFSIZE == BHK_USB_HID_REPORT_SIZE, "HID buffer must hold one report");
-
-// --- Descriptors -----------------------------------------------------------
-
-enum { ITF_CDC = 0, ITF_CDC_DATA, ITF_HID, ITF_COUNT };
-enum { STR_LANGID = 0, STR_MANUFACTURER, STR_PRODUCT, STR_SERIAL, STR_CDC, STR_HID, STR_COUNT };
-
-#define EP_CDC_NOTIF 0x81
-#define EP_CDC_OUT 0x02
-#define EP_CDC_IN 0x82
-#define EP_HID_OUT 0x03
-#define EP_HID_IN 0x83
-#define HID_POLL_INTERVAL_MS 5
-
-// FIDO: usage page 0xF1D0, usage 0x01, 64-byte input and output reports, no
-// report id.
-static const uint8_t s_hid_report_descriptor[] = {
-    TUD_HID_REPORT_DESC_FIDO_U2F(BHK_USB_HID_REPORT_SIZE),
-};
-
-static const tusb_desc_device_t s_device_descriptor = {
-    .bLength = sizeof(tusb_desc_device_t),
-    .bDescriptorType = TUSB_DESC_DEVICE,
-    .bcdUSB = 0x0200,
-    // Required for a device with an interface association descriptor.
-    .bDeviceClass = TUSB_CLASS_MISC,
-    .bDeviceSubClass = MISC_SUBCLASS_COMMON,
-    .bDeviceProtocol = MISC_PROTOCOL_IAD,
-    .bMaxPacketSize0 = CFG_TUD_ENDPOINT0_SIZE,
-    .idVendor = BHK_USB_VID,
-    .idProduct = BHK_USB_PID,
-    .bcdDevice = 0x0100,
-    .iManufacturer = STR_MANUFACTURER,
-    .iProduct = STR_PRODUCT,
-    .iSerialNumber = STR_SERIAL,
-    .bNumConfigurations = 1,
-};
-
-#define CONFIG_TOTAL_LEN (TUD_CONFIG_DESC_LEN + TUD_CDC_DESC_LEN + TUD_HID_INOUT_DESC_LEN)
-
-static const uint8_t s_configuration_descriptor[] = {
-    TUD_CONFIG_DESCRIPTOR(1, ITF_COUNT, 0, CONFIG_TOTAL_LEN, 0, 100),
-    TUD_CDC_DESCRIPTOR(ITF_CDC, STR_CDC, EP_CDC_NOTIF, 8, EP_CDC_OUT, EP_CDC_IN, CFG_TUD_CDC_EP_BUFSIZE),
-    TUD_HID_INOUT_DESCRIPTOR(ITF_HID, STR_HID, HID_ITF_PROTOCOL_NONE, sizeof(s_hid_report_descriptor),
-                             EP_HID_OUT, EP_HID_IN, BHK_USB_HID_REPORT_SIZE, HID_POLL_INTERVAL_MS),
-};
+// Descriptors, endpoint map and HID callback routing: bhk_usb_layout.h.
 
 static char s_serial[13];
 
@@ -85,6 +36,7 @@ static const char *const s_strings[STR_COUNT] = {
     [STR_SERIAL] = s_serial,
     [STR_CDC] = "Bitwarden Key sync",
     [STR_HID] = "Bitwarden Key FIDO",
+    [STR_KBD] = "Bitwarden Key keyboard",
 };
 
 // --- State -----------------------------------------------------------------
@@ -97,6 +49,8 @@ static QueueHandle_t s_hid_rx;
 static QueueHandle_t s_hid_tx;
 static volatile bool s_stop;
 static volatile bool s_running;
+static volatile bool s_keyboard; // started with the keyboard interface
+static volatile uint8_t s_kbd_leds;
 static volatile uint32_t s_bus_resets;
 static volatile uint32_t s_task_beats;
 static volatile bool s_ping_pending;
@@ -110,8 +64,8 @@ static void hid_tx_kick(void) {
     uint8_t report[BHK_USB_HID_REPORT_SIZE];
 
     xSemaphoreTake(s_hid_tx_lock, portMAX_DELAY);
-    if (tud_hid_ready() && xQueuePeek(s_hid_tx, report, 0) == pdTRUE &&
-        tud_hid_report(0, report, sizeof(report))) {
+    if (tud_hid_n_ready(BHK_HID_INSTANCE_FIDO) && xQueuePeek(s_hid_tx, report, 0) == pdTRUE &&
+        tud_hid_n_report(BHK_HID_INSTANCE_FIDO, 0, report, sizeof(report))) {
         xQueueReceive(s_hid_tx, report, 0);
     }
     xSemaphoreGive(s_hid_tx_lock);
@@ -125,7 +79,7 @@ uint8_t const *tud_descriptor_device_cb(void) {
 
 uint8_t const *tud_descriptor_configuration_cb(uint8_t index) {
     (void)index;
-    return s_configuration_descriptor;
+    return s_keyboard ? s_configuration_descriptor_kbd : s_configuration_descriptor;
 }
 
 uint16_t const *tud_descriptor_string_cb(uint8_t index, uint16_t langid) {
@@ -152,45 +106,50 @@ uint16_t const *tud_descriptor_string_cb(uint8_t index, uint16_t langid) {
 }
 
 uint8_t const *tud_hid_descriptor_report_cb(uint8_t instance) {
-    (void)instance;
-    return s_hid_report_descriptor;
+    return instance == BHK_HID_INSTANCE_KBD ? s_kbd_report_descriptor : s_hid_report_descriptor;
 }
 
 uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id, hid_report_type_t report_type,
                                uint8_t *buffer, uint16_t reqlen) {
-    (void)instance;
     (void)report_id;
     (void)report_type;
-    (void)buffer;
-    (void)reqlen;
-    return 0; // stall: FIDO has no control-pipe reports
+    // Never the last input report: during a type it holds a keystroke.
+    return bhk_route_get_report(instance, buffer, reqlen);
 }
 
 void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id, hid_report_type_t report_type,
                            uint8_t const *buffer, uint16_t bufsize) {
-    (void)instance;
     (void)report_id;
-    if (report_type != HID_REPORT_TYPE_OUTPUT || bufsize == 0 || bufsize > BHK_USB_HID_REPORT_SIZE) {
-        return;
+    switch (bhk_route_set_report(instance, report_type == HID_REPORT_TYPE_OUTPUT, bufsize)) {
+    case BHK_SET_REPORT_FIDO: {
+        uint8_t report[BHK_USB_HID_REPORT_SIZE] = {0};
+        memcpy(report, buffer, bufsize);
+        // Never block the TinyUSB task: a full queue drops the report, and the
+        // CTAPHID layer above times the transaction out.
+        xQueueSend(s_hid_rx, report, 0);
+        break;
     }
-    uint8_t report[BHK_USB_HID_REPORT_SIZE] = {0};
-    memcpy(report, buffer, bufsize);
-    // Never block the TinyUSB task: a full queue drops the report, and the
-    // CTAPHID layer above times the transaction out.
-    xQueueSend(s_hid_rx, report, 0);
+    case BHK_SET_REPORT_KBD_LEDS:
+        s_kbd_leds = buffer[0];
+        break;
+    case BHK_SET_REPORT_DROP:
+        break;
+    }
 }
 
 void tud_hid_report_complete_cb(uint8_t instance, uint8_t const *report, uint16_t len) {
-    (void)instance;
     (void)report;
     (void)len;
-    hid_tx_kick();
+    if (bhk_route_report_complete_kicks_fido(instance)) {
+        hid_tx_kick();
+    }
 }
 
 // A new host session must not see reports from the previous one.
 void tud_mount_cb(void) {
     xQueueReset(s_hid_rx);
     xQueueReset(s_hid_tx);
+    s_kbd_leds = 0;
 }
 
 void tud_resume_cb(void) {
@@ -261,10 +220,12 @@ static bool create_sync_objects(void) {
     return s_task_done != NULL && s_hid_tx_lock != NULL && s_hid_rx != NULL && s_hid_tx != NULL;
 }
 
-bool bhk_usb_start(void) {
+bool bhk_usb_start(bool keyboard) {
     if (s_phy != NULL || !create_sync_objects()) {
         return false;
     }
+    s_keyboard = keyboard;
+    s_kbd_leds = 0;
 
     uint8_t mac[6] = {0};
     esp_efuse_mac_get_default(mac); // read only; all zeros if it fails
@@ -399,4 +360,12 @@ bool bhk_usb_hid_send(const uint8_t *buf64, uint32_t timeout_ms) {
     }
     hid_tx_kick();
     return true;
+}
+
+uint8_t bhk_usb_kbd_leds(void) {
+    return s_kbd_leds;
+}
+
+bool bhk_usb_kbd_present(void) {
+    return s_running && s_keyboard;
 }

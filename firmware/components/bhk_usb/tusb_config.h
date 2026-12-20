@@ -1,4 +1,4 @@
-// TinyUSB configuration for the composite CDC-ACM + FIDO HID device.
+// TinyUSB configuration for the composite CDC-ACM + FIDO HID + keyboard HID device.
 #pragma once
 
 #define CFG_TUSB_MCU OPT_MCU_ESP32S3
@@ -14,7 +14,7 @@
 #define CFG_TUSB_MEM_ALIGN __attribute__((aligned(4)))
 
 #define CFG_TUD_CDC 1
-#define CFG_TUD_HID 1
+#define CFG_TUD_HID 2
 #define CFG_TUD_MSC 0
 #define CFG_TUD_MIDI 0
 #define CFG_TUD_VENDOR 0
