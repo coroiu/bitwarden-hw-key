@@ -32,6 +32,19 @@ Andreas does not want to be a question-answering bottleneck; he wants the vision
 
 Even then, lead with a recommendation, not an open question. Reserve `AskUserQuestion` for the three cases above.
 
+**Default to acting.** Decide without asking when a bead's approach is already designed, a claim can be checked with a command, or the work is reversible. Say what you decided; don't present a menu.
+
+**Never ask** for permission to verify something. Run the command.
+
+**Verify before you believe.** Agents report optimistically and are sometimes
+wrong in ways that look like success:
+- "Tests pass" — run them, and read the counts. A crate with 0 tests passing
+  is not evidence.
+- "Pushed" — `git rev-parse --abbrev-ref <branch>@{u}`. 
+- "Builds" — run the build yourself.
+- A counter reading zero is not a pass; it may mean the test never ran.
+- Read the actual test body before trusting a test name.
+
 **Merge authority:** You (orchestrator) hold **full authority to merge into `main`**. Andreas does not want to be the merge gate. Strive to keep as much *completed* work merged into `main` as possible. Guardrail: "done" means **CI green + code-reviewed**; never merge broken or half-finished branches. Beads + worktrees + review remain the safety net — you pull the trigger.
 
 ## The Team (Roles)
@@ -49,9 +62,30 @@ Work is done by a small team of specialized agents plus one main-thread persona.
 | **Tester** | Tess | `tester` agent | The three run modes (headless/windowed/real-target); proves changes work via builds, tests, headless screenshots. |
 | Support | scout / detective / scribe / code-reviewer / merge-supervisor | agents | Search / bug investigation / docs / code review / merge conflicts. |
 
+**Model tiers:** Opus for Ada (judgment calls expensive to get subtly wrong), Sonnet for Tess, Tao, code-reviewer, scribe, detective, merge-supervisor, Haiku only for scout. **code-reviewer must never be cheaper than Sonnet** — it is the quality gate before merge. The real cost lever is dispatching fewer, better-specified agents.
+
 **Design flow:** Vera (what & why) → Ada + Fern (how, sustainably) → Uma (how it feels) → Ruby (build it) → Tess (prove it) → code-reviewer (quality gate) → **orchestrator merges to `main`** (CI green + reviewed).
 
 **Advisory agents** (Vera, Tao, Ada, Fern, Uma) are read-only / report-only — they produce plans, designs, and audits, not commits. **Supervisors** (Ruby, Tess, merge) implement in worktrees under the beads workflow below.
+
+## Reporting to Andreas (terseness)
+
+**Andreas asked for this explicitly: report tersely.** He assumes
+the reasoning already happened in thinking tokens and does not need it narrated.
+Output tokens are a real cost.
+
+- **Default: 1-5 lines.** What happened, what it means, what you did next.
+- **No teaching passages.** Do not re-explain a mechanism he has already been
+  told, or walk through the causal chain when the conclusion is the point.
+- **No poetry.** No "the thing hiding behind the thing", no dramatic framing, no
+  restating a finding for effect. Say it once, plainly.
+- **Drop the recap.** He has the previous messages. Do not summarise the session
+  state unless he asks or you are closing it.
+- **Bullets over prose** for multi-part status. One line per item.
+- **What still earns length:** a decision he has to make (state it + your
+  recommendation), a physical action only he can take, a correction to something
+  he believes, or full error/test output. Never compress those.
+- Numbers are fine and welcome; the prose around them is what to cut.
 
 ## Why Beads & Worktrees Matter
 
@@ -87,7 +121,7 @@ For trivial changes (<10 lines) on a **feature branch**, you can bypass the full
 1. **Read the actual code** — Don't just grep for keywords. Open the file, understand the context.
 2. **Identify the specific location** — File, function, line number where the issue lives.
 3. **Understand why** — What's the root cause? Don't guess. Trace the logic.
-4. **Log your findings** — `bd comment {ID} "INVESTIGATION: ..."` so supervisors have full context.
+4. **Log your findings** — `bd comments add {ID} "INVESTIGATION: ..."` so supervisors have full context.
 
 **Anti-pattern:** "I think the bug is probably in X" → dispatching without reading X.
 **Good pattern:** "Read src/foo.ts:142-180. The bug is at line 156 — null check missing."
@@ -109,9 +143,9 @@ Every task goes through beads. No exceptions (unless user approves a quick fix).
 
 1. **Investigate deeply** — Read the relevant files (not just grep). Identify the specific line/function.
 2. **Discuss** — Present findings with evidence, propose plan, highlight trade-offs
-3. **User confirms** approach
+3. **Decide.** For routine calls, decide and say why (see *Operating Mode*).
 4. **Create bead** — `bd create "Task" -d "Details"`
-5. **Log investigation** — `bd comment {ID} "INVESTIGATION: root cause at file:line, fix is..."`
+5. **Log investigation** — `bd comments add {ID} "INVESTIGATION: root cause at file:line, fix is..."`
 6. **Dispatch** — `Task(subagent_type="{tech}-supervisor", prompt="BEAD_ID: {id}\n\n{brief summary}")`
 
 Dispatch prompts are auto-logged to the bead by a PostToolUse hook.
@@ -130,7 +164,14 @@ Use when: new feature, multiple approaches, multi-file changes, or unclear requi
 
 ## Beads Commands
 
+**Storage and sync (bd 1.3.4+, since 2026-12-20):** the board lives in an embedded Dolt database under `.beads/` (not committed to git). It syncs through `refs/dolt/data` on `origin`, separately from `git push`, and nothing syncs it automatically.
+
+- Run `bd sync` (pull + push) when you start and after you finish board changes.
+- Fresh clone or new machine: `bd bootstrap`.
+- `.beads/issues.jsonl` is a **frozen pre-migration snapshot** (auto-export is off). Never read it as current state or import it over the database.
+
 ```bash
+bd sync                                               # Pull + push the board
 bd create "Title" -d "Description"                    # Create task
 bd create "Title" -d "..." --type epic                # Create epic
 bd create "Title" -d "..." --parent {EPIC_ID}         # Child task
@@ -138,7 +179,7 @@ bd create "Title" -d "..." --parent {ID} --deps {ID}  # Child with dependency
 bd list                                               # List beads
 bd show ID                                            # Details
 bd ready                                              # Unblocked tasks
-bd update ID --status inreview                        # Mark done
+bd comments add ID "READY_FOR_REVIEW: ..."       # Hand off for review (bead stays in_progress)
 bd close ID                                           # Close
 bd dep relate {NEW_ID} {OLD_ID}                       # Link related beads
 ```
@@ -175,7 +216,12 @@ bd dep relate {NEW_ID} {OLD_ID}  # Traceability link
 
 Search before investigating unfamiliar code: `.beads/memory/recall.sh "keyword"`
 
-Log learnings: `bd comment {ID} "LEARNED: [insight]"` — captured automatically to `.beads/memory/knowledge.jsonl`
+Log learnings: `bd comments add {ID} "LEARNED: [insight]"` — captured automatically to `.beads/memory/knowledge.jsonl`
+
+## Session Skills
+
+- `session-resume` / `session-close` — pick up and hand off a work session
+- `auto-run` — work through the board without stopping to ask
 
 ## Supervisors
 
@@ -229,8 +275,8 @@ The device must be exercisable by agents in three modes — **headless** (no win
   - A buggy firmware (e.g. the deferred remote-verify capture path, bead `ai-bitwarden-hw-key-zmu`) can crash the device into a reboot-loop that also blocks espflash auto-reset, needing a manual BOOT+RESET into download mode to reflash — i.e. a bad build can soft-brick the running app until reflashed. Keep hardware-risky paths off-by-default and fail-safe.
 - **Windowed-mode visual verification via screencapture:** on this Mac the terminal running Claude Code has macOS Screen Recording permission, and BOTH the orchestrator AND subagents (e.g. the tester) can run `screencapture -x <file>.png` to grab the live minifb emulator window and inspect it. Do NOT assume windowed rendering is un-verifiable by agents — it is verifiable. (This is how the W7 blank-window bug should have been caught.)
 - **Rendering-change verification discipline:** "tests pass + a 1x PNG + the binary launches" is INSUFFICIENT. Inspect framebuffers/PNGs at ZOOM (sub-pixel / text-overflow bugs) and, for windowed mode, screencapture the LIVE window. Evidence: W3 (sub-row text overflow) and W7/c2f (blank window) both passed weak checks and were caught only by zoomed/live inspection.
-- **Beads/worktree hygiene:** commit pending `.beads/issues.jsonl` before a merge; `git branch -d` may balk because beads auto-syncs to branch tips — verify `git log main..<branch>` is empty, then `git branch -D`; when dispatching a supervisor, tell it to create its worktree from local `main` and verify the base commit (a supervisor once branched off a stale feature branch); never put backticks in a `bd -d "..."` description (the shell command-substitutes them); `bd comment` is deprecated — use `bd comments add`. **`bd list` (no flags) SILENTLY TRUNCATES its output** (it hid a real open bead in a board sweep, 2026-08-19) — for any complete/audit sweep use `bd list --json` (or `bd list --status open`) and cross-check against `.beads/issues.jsonl`, don't trust bare `bd list`.
-- **Beads daemon can wedge on writes.** Symptoms: bd create / bd dep add time out on the .beads/bd.sock socket; 'sqlite3: database is locked'; 'Database out of sync with JSONL'. Seen causes: a stale long-lived bd daemon process, plus timed-out bd-create commands that get backgrounded and linger as zombies holding the SQLite lock. Recovery: pgrep -x bd then kill the stray processes (kill -9 is SQLite-safe since the DB rolls back incomplete transactions and .beads/issues.jsonl is the source of truth), rm -f .beads/bd.sock .beads/bd.sock.startlock, then bd --no-daemon sync --import-only to reconcile the DB from the JSONL. Prefer 'bd --no-daemon' for writes while flaky. Note: a supervisor gaming the Stop-hook's bead-comment check is a symptom of this, fix the daemon, do not game the hook.
+- **Beads/worktree hygiene:** `git branch -d` may balk on a merged bead branch — verify `git log main..<branch>` is empty, then `git branch -D`; when dispatching a supervisor, tell it to create its worktree from local `main` and verify the base commit (a supervisor once branched off a stale feature branch); never put backticks in a `bd -d "..."` description (the shell command-substitutes them). **`bd list` stops at 50 results by default** (a truncated list once hid a real open bead, 2026-08-19) — for audit sweeps use `bd list --limit 0` (add `--all` to include closed).
+- **If `bd` misbehaves:** there is no beads daemon or SQLite database any more, so old recovery steps (`--no-daemon`, `sync --import-only`, deleting `bd.sock`) no longer apply. Start with `bd where` and `bd dolt status`. `bd sync` exit code 2 is a merge conflict to resolve by hand. **Never delete `.beads/` to "reset":** changes not yet synced exist only there. Do not game the Stop-hook's bead checks when `bd` fails — report the failure.
 - **sdkconfig.defaults must live at Cargo workspace root.** esp-idf-sys resolves sdkconfig.defaults relative to CARGO_WORKSPACE_ROOT at build time, not the firmware crate directory. After the workspace split, the firmware/sdkconfig.defaults path was silently dead (no error, just ignored). Symptom: config changes (e.g., stack size) had no effect. Fix: move sdkconfig.defaults to the workspace root.
 - **CRITICAL sdkconfig incremental-reconfigure trap (confirmed 2026-08-18, bead 17r).** Even with `sdkconfig.defaults` correct at the workspace root, esp-idf-sys does NOT reliably re-run its CMake reconfigure when the CONTENT of `sdkconfig.defaults` changes on an already-populated `target/` — an incremental build keeps the STALE generated `sdkconfig.h`, so the config change silently doesn't apply. This bit us hard: the main checkout's `target/` had `CONFIG_ESP_MAIN_TASK_STACK_SIZE 3584` baked in while `sdkconfig.defaults` said `32768`, giving a **3.5 KB main-task stack** that overflowed in the u8g2 render path on a vigorous encoder spin (crash + reboot). The bead 1k8 detail-view stack fix was effectively ABSENT in main-checkout builds — it only "worked" in fresh supervisor worktrees that rebuilt esp-idf-sys from scratch. **Before flashing hardware, force a genuine reconfigure and VERIFY:** `cargo clean -p esp-idf-sys && . $HOME/export-esp.sh && cargo build -p firmware`, then confirm `target/xtensa-esp32s3-espidf/debug/build/esp-idf-sys-*/out/build/config/sdkconfig.h` shows the intended value (`CONFIG_ESP_MAIN_TASK_STACK_SIZE 32768`), not the stale one. Do NOT trust that a flashed binary honors `sdkconfig.defaults` just because the file is correct.
 - **T-Embed CC1101 variant display pinmap differs from plain T-Embed.** Not just the rotary encoder (GPIO4/5 vs different pins), but also the display: SPI SCLK GPIO11, MOSI GPIO9, CS GPIO41, DC GPIO16, backlight GPIO21 (plain code drove GPIO15, which is panel POWER-ENABLE on CC1101, leaving the backlight dark). Always verify pinouts for hardware variants.

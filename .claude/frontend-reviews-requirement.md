@@ -3,7 +3,7 @@
 <CRITICAL-REQUIREMENT>
 You MUST run BOTH review skills on ALL modified component files BEFORE marking the task as complete.
 
-This is NOT optional. Before marking `inreview`:
+This is NOT optional. Before reporting ready for review:
 
 ### 1. RAMS Accessibility Review
 
@@ -43,14 +43,14 @@ Implement → Run tests → Run RAMS → Run web-interface-guidelines → Fix is
 
 After running both reviews, add a comment to the bead:
 ```bash
-bd comment {BEAD_ID} "Reviews: RAMS 95/100, WIG passed. Fixed: [issues if any]"
+bd comments add {BEAD_ID} "Reviews: RAMS 95/100, WIG passed. Fixed: [issues if any]"
 ```
 
 This creates an audit trail and confirms you read and acted on the results.
 
 ### Completion Checklist
 
-Before marking `inreview`, verify:
+Before reporting ready for review, verify:
 - [ ] RAMS review completed on all modified components
 - [ ] Web Interface Guidelines review completed
 - [ ] CRITICAL accessibility issues fixed

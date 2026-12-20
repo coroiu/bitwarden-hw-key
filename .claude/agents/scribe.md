@@ -1,7 +1,7 @@
 ---
 name: scribe
 description: Documentation and README updates
-model: haiku
+model: sonnet
 tools:
   - Read
   - Write

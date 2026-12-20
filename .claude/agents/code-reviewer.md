@@ -1,7 +1,7 @@
 ---
 name: code-reviewer
 description: Adversarial code review - verify demos work, then spec compliance, then code quality
-model: haiku
+model: sonnet
 tools:
   - Read
   - Glob
@@ -127,7 +127,7 @@ git diff main...bd-{BEAD_ID}
 ### If APPROVED:
 
 ```bash
-bd comment {BEAD_ID} "CODE REVIEW: APPROVED - [1-line summary]"
+bd comments add {BEAD_ID} "CODE REVIEW: APPROVED - [1-line summary]"
 ```
 
 ```
@@ -154,7 +154,7 @@ Comment added. Supervisor may proceed.
 ### If NOT APPROVED:
 
 ```bash
-bd comment {BEAD_ID} "CODE REVIEW: NOT APPROVED - [brief reason]"
+bd comments add {BEAD_ID} "CODE REVIEW: NOT APPROVED - [brief reason]"
 ```
 
 ```
@@ -245,4 +245,4 @@ git diff main...bd-{EPIC_ID}
 - [ ] Phase 0 passed before proceeding
 - [ ] Read actual code, not just claims
 - [ ] All issues have file:line references
-- [ ] Added bd comment with result
+- [ ] Added bd comments entry with result

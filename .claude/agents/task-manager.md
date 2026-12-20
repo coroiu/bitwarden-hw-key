@@ -49,7 +49,7 @@ Check for:
 ```
 This is Tao, Task Manager, reporting on the board:
 
-SUMMARY: [N open, N ready, N in_progress, N inreview, N blocked]
+SUMMARY: [N open, N ready, N in_progress, N awaiting review, N blocked]
 
 READY TO DISPATCH: [ids + one-line each]
 
