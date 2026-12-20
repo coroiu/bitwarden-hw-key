@@ -850,12 +850,7 @@ mod tests {
             }
         }
 
-        fn usb_port(
-            port_name: &str,
-            vid: u16,
-            pid: u16,
-            interface: Option<u8>,
-        ) -> SerialPortInfo {
+        fn usb_port(port_name: &str, vid: u16, pid: u16, interface: Option<u8>) -> SerialPortInfo {
             SerialPortInfo {
                 port_name: port_name.to_string(),
                 port_type: SerialPortType::UsbPort(UsbPortInfo {
@@ -870,12 +865,20 @@ mod tests {
         }
 
         fn target_ids(ports: &[SerialPortInfo]) -> Vec<String> {
-            usb_serial_targets(ports).into_iter().map(|d| d.id).collect()
+            usb_serial_targets(ports)
+                .into_iter()
+                .map(|d| d.id)
+                .collect()
         }
 
         #[test]
         fn usb_serial_targets_includes_the_usb_serial_jtag_port() {
-            let ports = [usb_port("/dev/cu.usbmodem1101", ESPRESSIF_VID, USJ_PID, None)];
+            let ports = [usb_port(
+                "/dev/cu.usbmodem1101",
+                ESPRESSIF_VID,
+                USJ_PID,
+                None,
+            )];
 
             let targets = usb_serial_targets(&ports);
 
@@ -924,13 +927,22 @@ mod tests {
                     usb_port("/dev/tty.usbmodem1101", ESPRESSIF_VID, pid, Some(1)),
                 ];
 
-                assert_eq!(target_ids(&ports), ["/dev/cu.usbmodem1101"], "pid {pid:#06x}");
+                assert_eq!(
+                    target_ids(&ports),
+                    ["/dev/cu.usbmodem1101"],
+                    "pid {pid:#06x}"
+                );
             }
         }
 
         #[test]
         fn usb_serial_targets_keeps_linux_tty_nodes() {
-            let ports = [usb_port("/dev/ttyACM0", ESPRESSIF_VID, COMPOSITE_PID, Some(0))];
+            let ports = [usb_port(
+                "/dev/ttyACM0",
+                ESPRESSIF_VID,
+                COMPOSITE_PID,
+                Some(0),
+            )];
 
             assert_eq!(target_ids(&ports), ["/dev/ttyACM0"]);
         }
