@@ -73,6 +73,20 @@ impl std::fmt::Debug for PrivateKey {
     }
 }
 
+/// Longest user name, user display name and relying party name that is stored,
+/// in bytes. Longer ones would let 50 records outgrow the NVS partition.
+pub const MAX_NAME_LEN: usize = 64;
+
+/// Cuts `name` to at most [`MAX_NAME_LEN`] bytes, on a `char` boundary.
+#[must_use]
+pub fn truncate_name(name: &str) -> String {
+    let mut end = name.len().min(MAX_NAME_LEN);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name[..end].to_owned()
+}
+
 /// The SHA-256 of a relying party ID, as CTAP2 scopes credentials.
 #[must_use]
 pub fn rp_id_hash(rp_id: &str) -> [u8; 32] {

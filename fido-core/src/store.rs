@@ -157,6 +157,12 @@ impl<S: FidoStore> DeviceCredentialStore<S> {
         store
     }
 
+    /// The underlying storage, shared with the PIN record. Callers must not
+    /// write the keys this store owns.
+    pub(crate) fn storage_mut(&mut self) -> &mut S {
+        &mut self.storage
+    }
+
     /// Gives the storage back.
     pub fn into_storage(self) -> S {
         self.storage
