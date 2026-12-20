@@ -47,9 +47,9 @@ pub struct BoardPlatform<D: DisplaySurface, I: InputSource> {
     keyboard: BleHidKeyboard,
     /// The `PowerControl` capability (epic `ai-bitwarden-hw-key-194`, the
     /// deep-sleep mechanism). Concrete, mirroring `keyboard` above.
+    power: BoardPowerControl,
     /// Replaced by the real authenticator once this platform has one.
     fido: NoFido,
-    power: BoardPowerControl,
 }
 
 impl<D: DisplaySurface, I: InputSource> BoardPlatform<D, I> {
@@ -75,11 +75,11 @@ impl<D: DisplaySurface, I: InputSource> Platform for BoardPlatform<D, I> {
     type Storage = NvsStorage;
     type Keyboard = BleHidKeyboard;
     type Power = BoardPowerControl;
+    type Fido = NoFido;
     /// Bead `ai-bitwarden-hw-key-46o.3`: a real raw-partition-backed
     /// store, no longer aliasing `Storage`/`NvsStorage` (see
     /// `vault_storage`'s doc comment below and [`VaultBlobStorage`]'s own
     /// module doc for the full design).
-    type Fido = NoFido;
     type VaultStorage = VaultBlobStorage;
 
     fn display(&mut self) -> &mut Self::Display {

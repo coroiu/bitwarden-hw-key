@@ -53,9 +53,9 @@ pub struct HostPlatform<D: DisplaySurface, I: InputSource> {
     /// [`RecordingPowerControl`]'s doc comment for why the host's
     /// implementation is a recording/no-op stub rather than anything that
     /// actually sleeps the process.
+    power: RecordingPowerControl,
     /// Replaced by the real authenticator once this platform has one.
     fido: NoFido,
-    power: RecordingPowerControl,
 }
 
 impl<D: DisplaySurface, I: InputSource> HostPlatform<D, I> {
