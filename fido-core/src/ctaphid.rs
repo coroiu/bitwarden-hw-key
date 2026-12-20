@@ -297,7 +297,10 @@ impl Ctaphid {
         } = assembly;
         match command {
             CMD_PING => self.send(cid, CMD_PING, &data),
-            CMD_WINK if data.is_empty() => self.send(cid, CMD_WINK, &[]),
+            CMD_WINK if data.is_empty() => {
+                auth.request_wink();
+                self.send(cid, CMD_WINK, &[]);
+            }
             CMD_CBOR if !data.is_empty() => match auth.begin(&data, Transport::Usb, now_ms) {
                 Outcome::Done(response) => self.send(cid, CMD_CBOR, &response),
                 Outcome::Pending(prompt) => {

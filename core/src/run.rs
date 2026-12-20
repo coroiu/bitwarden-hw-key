@@ -258,6 +258,9 @@ impl FrameTiming {
     }
 }
 
+/// How long a wink blanks the display.
+const WINK_DARK: Duration = Duration::from_millis(200);
+
 /// What the security key has put above the user's screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Interrupt {
@@ -473,6 +476,8 @@ pub fn run<P: Platform, S: SyncSource>(
     // the module doc's "Deep sleep" section.
     let mut deep_sleep_triggered = false;
     let mut shown: Option<Interrupt> = None;
+    // Set while a wink holds the display dark.
+    let mut wink_until = None;
     let mut input_guard = InputGuard::default();
 
     platform.fido().set_vault_passkeys(&app.vault_items());
@@ -512,6 +517,34 @@ pub fn run<P: Platform, S: SyncSource>(
                 Err(error) => power_errors.on_err(&error),
             }
             power_state = PowerState::Active;
+        }
+
+        // A wink from the host flashes the screen. Waking a sleeping display
+        // is flash enough.
+        if platform.fido().take_wink() && wink_until.is_none() {
+            let power = if power_state == PowerState::Asleep {
+                power_state = PowerState::Active;
+                last_input = frame_start;
+                app.mark_dirty();
+                DisplayPower::On
+            } else {
+                wink_until = Some(frame_start + WINK_DARK);
+                DisplayPower::Off
+            };
+            match platform.display().set_power(power) {
+                Ok(()) => power_errors.on_ok(),
+                Err(error) => power_errors.on_err(&error),
+            }
+        }
+        if wink_until.is_some_and(|until| frame_start >= until) {
+            wink_until = None;
+            if power_state == PowerState::Active {
+                match platform.display().set_power(DisplayPower::On) {
+                    Ok(()) => power_errors.on_ok(),
+                    Err(error) => power_errors.on_err(&error),
+                }
+                app.mark_dirty();
+            }
         }
 
         // Published every iteration, asleep or not, and before this

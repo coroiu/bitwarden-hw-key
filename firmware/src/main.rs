@@ -117,6 +117,10 @@ use serial_sync::SerialSyncSource;
 use crate::board::{boot_guard, framed_log, mem_report, reboot, UsbLink, UsbSerialJtagLink};
 #[cfg(all(feature = "usb-otg", not(feature = "usb-link-echo")))]
 use crate::board::usb_composite;
+#[cfg(all(feature = "usb-otg", not(feature = "usb-link-echo")))]
+use crate::board::fido_usb;
+#[cfg(not(feature = "usb-link-echo"))]
+use crate::board::{fido_store::BoardFidoStore, hw_rng::HardwareRng};
 
 // WS5 (bead ai-bitwarden-hw-key-2ox.5): the agent verify-seam, behind the
 // off-by-default `remote-verify` feature.
@@ -602,6 +606,12 @@ fn main() -> Result<(), EspError> {
     let input = CompositeInput::new(input, Arc::clone(&injected));
 
     let nvs_partition = EspDefaultNvsPartition::take()?;
+    // The security key, with the device passkeys. `run` hands it the vault's.
+    let fido: board::platform::BoardFido = Arc::new(Mutex::new(fido_core::authenticator::Authenticator::new(
+        BoardFidoStore::open(nvs_partition.clone()),
+        HardwareRng,
+        bhk_core::fido::now_ms(),
+    )));
     let mut storage = NvsStorage::new(nvs_partition)?;
     // Bead ai-bitwarden-hw-key-46o.3: see `open_vault_storage`'s doc comment.
     let vault_storage = open_vault_storage(&mut storage);
@@ -706,7 +716,8 @@ fn main() -> Result<(), EspError> {
 
     mem_report::stage("serial RX thread");
 
-    let mut platform = BoardPlatform::new(display, input, storage, vault_storage, BoardPowerControl::new(power_usb_link), optional.ble);
+    let power = BoardPowerControl::new(power_usb_link);
+    let mut platform = BoardPlatform::new(display, input, storage, vault_storage, power, Arc::clone(&fido), optional.ble);
     mem_report::stage("BLE");
 
     // PSRAM placement diagnostic (bead ai-bitwarden-hw-key-gty.9 PSRAM
@@ -744,6 +755,9 @@ fn main() -> Result<(), EspError> {
     // comment) -- this is the one-time boot seed; `run` reads/persists it
     // live from here on (see that module's doc comment).
     app.set_idle_power(idle_power);
+    // Serial commands can press buttons in this build: say so on every screen.
+    #[cfg(feature = "remote-verify")]
+    app.set_test_build(true);
 
     // After the RX thread, which must exist whatever happens here. The
     // display has raised GPIO15 (peripheral power) by now.
@@ -761,6 +775,7 @@ fn main() -> Result<(), EspError> {
         app.set_safe_usb(!composite);
         if let Some(link) = composite_link {
             usb_composite::start(&link);
+            fido_usb::spawn(fido, link);
         }
         // SAFETY: reads a heap statistic.
         let internal_free = unsafe { esp_idf_svc::sys::heap_caps_get_free_size(esp_idf_svc::sys::MALLOC_CAP_INTERNAL) };

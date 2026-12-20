@@ -38,7 +38,12 @@ pub mod board_config;
 #[cfg(not(feature = "usb-link-echo"))]
 pub mod boot_guard;
 pub mod clock;
+// The security key's NVS store, and its USB transport.
+pub mod fido_store;
+#[cfg(all(feature = "usb-otg", not(feature = "usb-link-echo")))]
+pub mod fido_usb;
 pub mod framed_log;
+pub mod hw_rng;
 #[cfg_attr(feature = "usb-link-echo", allow(dead_code))]
 pub mod mem_report;
 #[cfg(feature = "nfc")]

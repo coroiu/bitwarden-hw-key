@@ -22,9 +22,10 @@ use fido_core::store::FidoStore;
 use iso_dep::describe::Describer;
 use iso_dep::{Event, Target, ATS};
 use pn532_frame::{Received, TargetStatus};
-use rand_core::{CryptoRng, CryptoRngCore, RngCore};
+use rand_core::CryptoRngCore;
 
 use crate::board::board_config::NfcPeripherals;
+use crate::board::hw_rng::HardwareRng;
 use crate::board::nfc_pn532::{Error, Pn532};
 
 /// A reader keeps talking (presence checks at least) while the card is there.
@@ -56,35 +57,6 @@ impl FidoStore for RamStore {
         Ok(())
     }
 }
-
-/// The hardware RNG, a true one while the radio (BLE) runs.
-pub struct HardwareRng;
-
-impl RngCore for HardwareRng {
-    fn next_u32(&mut self) -> u32 {
-        let mut bytes = [0; 4];
-        self.fill_bytes(&mut bytes);
-        u32::from_le_bytes(bytes)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut bytes = [0; 8];
-        self.fill_bytes(&mut bytes);
-        u64::from_le_bytes(bytes)
-    }
-
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        // SAFETY: `dest` is a valid, writable buffer of the given length.
-        unsafe { esp_idf_svc::sys::esp_fill_random(dest.as_mut_ptr().cast(), dest.len()) }
-    }
-
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
-        self.fill_bytes(dest);
-        Ok(())
-    }
-}
-
-impl CryptoRng for HardwareRng {}
 
 /// An authenticator of the NFC thread's own, holding nothing across reboots.
 /// The UI does not see it, so nothing that needs the user can be approved.

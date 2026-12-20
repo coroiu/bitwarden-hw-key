@@ -23,11 +23,18 @@ const META_KEY: &str = "meta";
 const USE_KEY: &str = "use";
 const VERSION: u8 = 1;
 
+/// What [`FidoStore::get`] returns for a key that exists, or may exist, but
+/// cannot be read. It decodes as nothing, so whatever is stored there is
+/// treated as unreadable: a credential slot is never overwritten and the PIN
+/// counts as locked. Answering `None` would let the next write destroy it.
+pub const UNREADABLE: &[u8] = &[0xFF];
+
 /// Persistent key/value storage. Same shape as `bhk_core::platform::Storage`,
 /// repeated here so this crate does not depend on `bhk-core`.
 pub trait FidoStore {
     type Error;
 
+    /// `None` only if the key is absent; [`UNREADABLE`] if reading failed.
     fn get(&self, key: &str) -> Option<Vec<u8>>;
 
     /// # Errors
@@ -122,6 +129,9 @@ pub struct DeviceCredentialStore<S> {
     storage: S,
     slots: Vec<Slot>,
     uses: Uses,
+    /// The stored overlay could not be read: leave it alone, so that a later
+    /// boot may still recover its counters.
+    keep_uses: bool,
     next_seq: u64,
 }
 
@@ -135,15 +145,19 @@ impl<S: FidoStore> DeviceCredentialStore<S> {
                 Some(bytes) => decode(&bytes).map_or(Slot::Unreadable, |r| Slot::Used(Box::new(r))),
             })
             .collect();
-        let uses: Uses = storage
-            .get(USE_KEY)
-            .and_then(|b| decode(&b))
-            .unwrap_or_default();
+        let (uses, keep_uses) = match storage.get(USE_KEY) {
+            None => (Uses::new(), false),
+            Some(bytes) => match decode(&bytes) {
+                Some(uses) => (uses, false),
+                None => (Uses::new(), true),
+            },
+        };
         let meta: u64 = storage.get(META_KEY).and_then(|b| decode(&b)).unwrap_or(1);
         let mut store = Self {
             storage,
             slots,
             uses,
+            keep_uses,
             next_seq: meta,
         };
         // A lost or stale `meta` must not make sequence numbers repeat.
@@ -284,6 +298,7 @@ impl<S: FidoStore> DeviceCredentialStore<S> {
         }
         self.storage.remove(USE_KEY).map_err(StoreError::Storage)?;
         self.uses.clear();
+        self.keep_uses = false;
         self.storage.remove(META_KEY).map_err(StoreError::Storage)?;
         self.next_seq = 1;
         Ok(())
@@ -327,7 +342,9 @@ impl<S: FidoStore> DeviceCredentialStore<S> {
                 counter,
             },
         );
-        save(&mut self.storage, USE_KEY, &uses)?;
+        if !self.keep_uses {
+            save(&mut self.storage, USE_KEY, &uses)?;
+        }
         self.uses = uses;
         self.next_seq += 1;
         Ok(counter)
@@ -335,7 +352,7 @@ impl<S: FidoStore> DeviceCredentialStore<S> {
 
     /// Best effort: a stale entry for a gone credential is harmless.
     fn forget_use(&mut self, credential_id: &[u8]) {
-        if self.uses.remove(&ByteBuf::from(credential_id)).is_some() {
+        if self.uses.remove(&ByteBuf::from(credential_id)).is_some() && !self.keep_uses {
             let _ = save(&mut self.storage, USE_KEY, &self.uses);
         }
     }

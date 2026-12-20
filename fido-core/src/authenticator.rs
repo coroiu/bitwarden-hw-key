@@ -18,6 +18,8 @@
 //! [`crate::pin`] uses. Every response is a status byte, followed by the CBOR
 //! body on success.
 
+use std::time::Instant;
+
 use rand_core::CryptoRngCore;
 
 use crate::credential::{rp_id_hash, Algorithm, CredentialRecord, PrivateKey, Source};
@@ -37,6 +39,21 @@ mod local;
 use consent::{Arm, Request};
 pub use consent::{NfcConsent, ARM_TIMEOUT_MS};
 pub use local::DeleteError;
+
+/// How long the key operations of the last makeCredential or getAssertion
+/// took, for the transport to log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timing {
+    pub operation: &'static str,
+    /// Generating the key, or decoding the stored one.
+    pub key_us: u64,
+    /// Signing and encoding the response.
+    pub sign_us: u64,
+}
+
+fn elapsed_us(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
 
 /// How long the user has to answer a prompt.
 pub const PROMPT_TIMEOUT_MS: u64 = 30 * 1000;
@@ -189,6 +206,9 @@ pub struct Authenticator<S, R> {
     response: Option<(u32, Vec<u8>)>,
     nfc_enabled: bool,
     usb_mounted: bool,
+    /// The host asked the user to be shown which device this is.
+    wink: bool,
+    timing: Option<Timing>,
 }
 
 fn status_response(status: Status) -> Vec<u8> {
@@ -203,6 +223,8 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         Self {
             nfc_enabled,
             usb_mounted: false,
+            wink: false,
+            timing: None,
             credentials: CredentialSet::new(DeviceCredentialStore::open(storage)),
             pin,
             rng,
@@ -315,6 +337,21 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
     /// For the USB transport to report its state.
     pub fn set_usb_mounted(&mut self, mounted: bool) {
         self.usb_mounted = mounted;
+    }
+
+    /// For a transport: the host sent a wink.
+    pub fn request_wink(&mut self) {
+        self.wink = true;
+    }
+
+    /// Whether a wink is waiting to be shown; clears it.
+    pub fn take_wink(&mut self) -> bool {
+        std::mem::take(&mut self.wink)
+    }
+
+    /// The timing of the last key operation, once.
+    pub fn take_timing(&mut self) -> Option<Timing> {
+        self.timing.take()
     }
 
     /// Ends the PIN unlock window, for example on sleep. An NFC approval
@@ -542,8 +579,17 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
                 counter: self.credentials.current_counter(first),
                 user_selected: false,
             };
+            let started = Instant::now();
             let key = first.private_key.signing_key().map_err(|_| Status::Other)?;
-            return request.response(first, &key, signing).map(Outcome::Done);
+            let key_us = elapsed_us(started);
+            let started = Instant::now();
+            let response = request.response(first, &key, signing)?;
+            self.timing = Some(Timing {
+                operation: "GetAssertion",
+                key_us,
+                sign_us: elapsed_us(started),
+            });
+            return Ok(Outcome::Done(response));
         }
 
         let accounts: Vec<Account> = matches
@@ -748,10 +794,12 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
             .find(&hash, credential_id)
             .ok_or(Status::NoCredentials)?
             .clone();
+        let started = Instant::now();
         let key = record
             .private_key
             .signing_key()
             .map_err(|_| Status::Other)?;
+        let key_us = elapsed_us(started);
         let counter = self
             .credentials
             .record_use(&hash, credential_id)
@@ -762,15 +810,30 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
             counter,
             user_selected,
         };
-        request.response(&record, &key, signing)
+        let started = Instant::now();
+        let response = request.response(&record, &key, signing);
+        self.timing = Some(Timing {
+            operation: "GetAssertion",
+            key_us,
+            sign_us: elapsed_us(started),
+        });
+        response
     }
 
     /// Generates, persists and attests a new credential. `request.uv` has been
     /// satisfied by the caller.
     fn create_credential(&mut self, request: MakeCredential) -> Result<Vec<u8>, Status> {
+        let started = Instant::now();
         let key = rng::signing_key(&mut self.rng);
+        let key_us = elapsed_us(started);
         let credential_id = rng::credential_id(&mut self.rng).into_bytes().to_vec();
+        let started = Instant::now();
         let response = request.response(&credential_id, &key, request.uv)?;
+        self.timing = Some(Timing {
+            operation: "MakeCredential",
+            key_us,
+            sign_us: elapsed_us(started),
+        });
         let record = CredentialRecord {
             source: Source::Device,
             credential_id,

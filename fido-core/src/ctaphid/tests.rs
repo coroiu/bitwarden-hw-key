@@ -173,7 +173,10 @@ fn a_message_over_the_maximum_is_refused_at_its_first_packet() {
 fn wink_is_acknowledged_and_takes_no_data() {
     let mut device = Device::new();
     let cid = device.open();
+    assert!(!device.auth.take_wink());
     assert_eq!(device.exchange(cid, WINK, &[]), [message(cid, WINK, &[])]);
+    assert!(device.auth.take_wink(), "the UI is asked to flash");
+    assert!(!device.auth.take_wink());
     assert_eq!(device.exchange(cid, WINK, &[1]), error(cid, INVALID_LEN));
 }
 
