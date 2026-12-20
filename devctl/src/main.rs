@@ -98,6 +98,14 @@ enum Decision {
         pin: Option<String>,
     },
     Deny,
+    /// Start NFC mode, as the device's PIN screen does (no prompt involved).
+    NfcMode {
+        /// Device PIN digits.
+        #[arg(long)]
+        pin: String,
+    },
+    /// End NFC mode.
+    EndNfcMode,
 }
 
 impl From<Decision> for FidoTestDecision {
@@ -108,6 +116,8 @@ impl From<Decision> for FidoTestDecision {
                 pin,
             },
             Decision::Deny => Self::Deny,
+            Decision::NfcMode { pin } => Self::NfcMode { pin },
+            Decision::EndNfcMode => Self::EndNfcMode,
         }
     }
 }

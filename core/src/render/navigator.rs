@@ -35,7 +35,7 @@ pub struct Navigator {
     pending_output: Vec<OutputRequest>,
     pending_answers: Vec<(u32, PromptAnswer)>,
     pending_pin: Vec<PinRequest>,
-    pending_disarm: bool,
+    pending_end_nfc: bool,
     /// The stack depth below the interrupt screen, while one is shown.
     interrupt_floor: Option<usize>,
     test_build: bool,
@@ -53,7 +53,7 @@ impl Navigator {
             pending_output: Vec::new(),
             pending_answers: Vec::new(),
             pending_pin: Vec::new(),
-            pending_disarm: false,
+            pending_end_nfc: false,
             interrupt_floor: None,
             test_build: false,
             safe_usb: false,
@@ -81,6 +81,12 @@ impl Navigator {
     #[must_use]
     pub fn depth(&self) -> usize {
         self.stack.len()
+    }
+
+    /// Whether only the root screen is showing, with no interrupt on it.
+    #[must_use]
+    pub fn at_root(&self) -> bool {
+        self.interrupt_floor.is_none() && self.stack.len() == 1
     }
 
     /// Pushes a new screen, establishing its initial focus.
@@ -135,7 +141,7 @@ impl Navigator {
             Action::Emit(request) => self.pending_output.push(request),
             Action::Answer { prompt_id, answer } => self.pending_answers.push((prompt_id, answer)),
             Action::Pin(request) => self.pending_pin.push(request),
-            Action::Disarm => self.pending_disarm = true,
+            Action::EndNfcMode => self.pending_end_nfc = true,
             Action::None => {}
         }
     }
@@ -161,9 +167,9 @@ impl Navigator {
         std::mem::take(&mut self.pending_pin)
     }
 
-    /// Whether the user withdrew an NFC approval since the last call.
-    pub fn take_disarm(&mut self) -> bool {
-        std::mem::take(&mut self.pending_disarm)
+    /// Whether the user left NFC mode since the last call.
+    pub fn take_end_nfc_mode(&mut self) -> bool {
+        std::mem::take(&mut self.pending_end_nfc)
     }
 
     /// Tells every screen that the display is going to sleep.

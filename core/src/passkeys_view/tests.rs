@@ -326,7 +326,7 @@ fn interrupted(bench: &mut Bench, meanwhile: impl FnOnce(&mut Bench)) {
     let depth = bench.app.navigator_depth();
     bench
         .app
-        .present_interrupt(crate::fido_request_view::tap_again_screen(
+        .present_interrupt(crate::fido_request_view::nfc_mode_screen(
             Duration::from_secs(20),
         ));
     bench.settle();

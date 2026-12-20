@@ -91,25 +91,6 @@ fn nfc(auth: &mut Auth, message: &[u8], now_ms: u64) -> Vec<u8> {
     done(auth, message, Transport::Nfc, now_ms)
 }
 
-/// The first tap: refused, leaving an arm-only prompt.
-fn first_tap(auth: &mut Auth, message: &[u8], now_ms: u64) -> Prompt {
-    assert_eq!(nfc(auth, message, now_ms), NOT_APPROVED);
-    let prompt = auth.pending().expect("a prompt").clone();
-    assert!(prompt.arm_only);
-    assert_eq!(prompt.transport, Transport::Nfc);
-    prompt
-}
-
-fn arm(auth: &mut Auth, message: &[u8], account: Option<usize>, now_ms: u64) {
-    let prompt = first_tap(auth, message, now_ms);
-    assert_eq!(
-        auth.resolve(prompt.id, approve(account), now_ms).unwrap(),
-        [0u8; 0]
-    );
-    assert_eq!(auth.take_response(prompt.id), None);
-    assert!(auth.is_armed(now_ms));
-}
-
 fn sign_in(
     auth: &mut Auth,
     request: &GetAssertionRequest,
@@ -133,7 +114,6 @@ fn a_device_passkey_signs_an_assertion() {
     assert_eq!(prompt.user_name.as_deref(), Some("user1"));
     assert_eq!(prompt.accounts.len(), 1);
     assert_eq!(prompt.accounts[0].source, Source::Device);
-    assert!(!prompt.arm_only);
 
     let response = auth.resolve(prompt.id, approve(None), 6).unwrap();
     let assertion = verify_assertion(&response, &request, &key);
@@ -322,143 +302,6 @@ fn selection_reset_and_next_assertion() {
 }
 
 #[test]
-fn two_taps_arm_then_complete_once() {
-    let mut auth = authenticator();
-    let (_, key) = register(&mut auth, 1);
-    let request = GetAssertionRequest::new(RP);
-    let message = request.to_bytes();
-
-    arm(&mut auth, &message, None, 100);
-    assert_eq!(auth.pending(), None);
-    let response = nfc(&mut auth, &message, 200);
-    let _ = verify_assertion(&response, &request, &key);
-    assert!(!auth.is_armed(200));
-
-    // Single use: the next tap starts over.
-    first_tap(&mut auth, &message, 300);
-}
-
-#[test]
-fn two_taps_register() {
-    let mut auth = authenticator();
-    let request = registration(1);
-    arm(&mut auth, &request.to_bytes(), None, 0);
-    assert!(auth.list_credentials().is_empty());
-
-    let _ = verify_attestation(&nfc(&mut auth, &request.to_bytes(), 1), &request);
-    assert_eq!(auth.list_credentials().len(), 1);
-}
-
-#[test]
-fn an_approval_expires() {
-    let mut auth = authenticator();
-    register(&mut auth, 1);
-    let message = GetAssertionRequest::new(RP).to_bytes();
-
-    arm(&mut auth, &message, None, 100);
-    assert!(auth.is_armed(100 + ARM_TIMEOUT_MS - 1));
-    assert!(!auth.is_armed(100 + ARM_TIMEOUT_MS));
-    first_tap(&mut auth, &message, 100 + ARM_TIMEOUT_MS);
-}
-
-#[test]
-fn an_unmatched_tap_does_not_consume_the_approval() {
-    let mut auth = authenticator();
-    let (_, key) = register(&mut auth, 1);
-    let other = MakeCredentialRequest::new("other.test", &[1]);
-    let request = GetAssertionRequest::new(RP);
-    let message = request.to_bytes();
-    arm(&mut auth, &message, None, 0);
-
-    // Another relying party, another operation, another account.
-    for unmatched in [other.to_bytes(), registration(2).to_bytes(), vec![0x0B]] {
-        let prompt = first_tap(&mut auth, &unmatched, 1);
-        assert!(auth.is_armed(1));
-        auth.resolve(prompt.id, Decision::Cancel, 1).unwrap();
-    }
-    let _ = verify_assertion(&nfc(&mut auth, &message, 2), &request, &key);
-}
-
-#[test]
-fn an_approval_is_bound_to_the_picked_account() {
-    let mut auth = authenticator();
-    let (first, first_key) = register(&mut auth, 1);
-    let (second, _) = register(&mut auth, 2);
-    let request = GetAssertionRequest::new(RP);
-    arm(&mut auth, &request.to_bytes(), Some(1), 0);
-
-    let only_second = GetAssertionRequest {
-        allow: vec![second],
-        ..GetAssertionRequest::new(RP)
-    };
-    let prompt = first_tap(&mut auth, &only_second.to_bytes(), 1);
-    auth.resolve(prompt.id, Decision::Cancel, 1).unwrap();
-
-    let response = nfc(&mut auth, &request.to_bytes(), 2);
-    let assertion = verify_assertion(&response, &request, &first_key);
-    assert_eq!(assertion.credential_id, first);
-    assert!(assertion.user_selected);
-}
-
-#[test]
-fn a_waiting_tap_prompt_still_serves_the_retap() {
-    let mut auth = authenticator();
-    register(&mut auth, 1);
-    let message = GetAssertionRequest::new(RP).to_bytes();
-    let prompt = first_tap(&mut auth, &message, 0);
-
-    // The reader taps again before the press: same answer, same prompt.
-    assert_eq!(nfc(&mut auth, &[0x04], 1)[0], 0);
-    assert_eq!(nfc(&mut auth, &message, 1), NOT_APPROVED);
-    assert_eq!(auth.pending(), Some(&prompt));
-    // Anything else needing the user is busy, on either transport.
-    assert_eq!(nfc(&mut auth, &[0x0B], 1), [0x06]);
-    assert_eq!(done(&mut auth, &message, Transport::Usb, 1), [0x06]);
-    // Unanswered, it times out with nothing to send and nothing armed.
-    assert_eq!(auth.tick(PROMPT_TIMEOUT_MS), None);
-    assert_eq!(auth.pending(), None);
-    assert!(!auth.is_armed(PROMPT_TIMEOUT_MS));
-}
-
-#[test]
-fn a_verified_tap_needs_the_pin_once() {
-    let mut auth = authenticator();
-    let (_, key) = register(&mut auth, 1);
-    auth.set_pin(PIN).unwrap();
-    let request = GetAssertionRequest {
-        uv: Some(true),
-        ..GetAssertionRequest::new(RP)
-    };
-    let prompt = first_tap(&mut auth, &request.to_bytes(), 0);
-    assert!(prompt.needs_pin);
-    assert_eq!(
-        auth.resolve(prompt.id, approve(None), 1),
-        Err(ResolveError::PinRequired)
-    );
-    let with_pin = Decision::Approve {
-        account: None,
-        pin_ok: true,
-    };
-    auth.resolve(prompt.id, with_pin, 2).unwrap();
-    let response = nfc(&mut auth, &request.to_bytes(), 3);
-    assert_eq!(
-        verify_assertion(&response, &request, &key).flags,
-        FLAG_UP | FLAG_UV
-    );
-}
-
-#[test]
-fn held_tap_prompts_like_usb() {
-    let mut auth = authenticator();
-    auth.set_nfc_consent(NfcConsent::HeldTap);
-    let outcome = auth.begin(&[0x0B], Transport::Nfc, 0);
-    let Outcome::Pending(prompt) = outcome else {
-        panic!("not pending: {outcome:?}");
-    };
-    assert!(!prompt.arm_only);
-}
-
-#[test]
 fn factory_reset_wipes_the_device_but_not_the_vault() {
     let mut storage = MemStore::default();
     // A slot nothing can decode still has to go.
@@ -522,122 +365,6 @@ fn deleting_needs_the_pin() {
     );
 }
 
-/// Approving a registration must not let the next tap sign in with a passkey
-/// whose ID the host chose as `user.id`.
-fn assert_no_sign_in_after(
-    auth: &mut Auth,
-    registration: &MakeCredentialRequest,
-    kind: PromptKind,
-) {
-    let victim = registration.user_id.clone();
-    let prompt = first_tap(auth, &registration.to_bytes(), 0);
-    assert_eq!(prompt.kind, kind);
-    auth.resolve(prompt.id, approve(None), 0).unwrap();
-    let request = GetAssertionRequest {
-        allow: vec![victim],
-        ..GetAssertionRequest::new(RP)
-    };
-    first_tap(auth, &request.to_bytes(), 1);
-    assert!(auth.is_armed(1), "not consumed");
-}
-
-fn victim_registration() -> MakeCredentialRequest {
-    MakeCredentialRequest {
-        rk: Some(true),
-        ..MakeCredentialRequest::new(RP, &[7; 16])
-    }
-}
-
-#[test]
-fn a_register_approval_does_not_sign() {
-    let mut auth = authenticator();
-    auth.set_vault_passkeys(vec![vault_passkey(7, "victim", 0)]);
-    assert_no_sign_in_after(&mut auth, &victim_registration(), PromptKind::Register);
-}
-
-#[test]
-fn an_excluded_match_approval_does_not_sign() {
-    let mut auth = authenticator();
-    auth.set_vault_passkeys(vec![vault_passkey(7, "victim", 0)]);
-    let request = MakeCredentialRequest {
-        exclude: vec![vec![7; 16]],
-        ..victim_registration()
-    };
-    assert_no_sign_in_after(&mut auth, &request, PromptKind::ExcludedMatch);
-}
-
-#[test]
-fn a_storage_full_approval_does_not_sign() {
-    let mut auth = authenticator();
-    for user in 0..crate::store::CAPACITY {
-        register(&mut auth, u8::try_from(user).unwrap() + 100);
-    }
-    auth.set_vault_passkeys(vec![vault_passkey(7, "victim", 0)]);
-    assert_no_sign_in_after(&mut auth, &victim_registration(), PromptKind::StorageFull);
-}
-
-#[test]
-fn a_registration_approval_covers_only_what_was_shown() {
-    let shown = registration(1);
-    let changed = [
-        MakeCredentialRequest {
-            rk: None,
-            ..shown.clone()
-        },
-        MakeCredentialRequest {
-            user_name: Some("mallory".to_owned()),
-            ..shown.clone()
-        },
-        MakeCredentialRequest {
-            user_display_name: Some("Mallory".to_owned()),
-            ..shown.clone()
-        },
-    ];
-    for request in changed {
-        let mut auth = authenticator();
-        arm(&mut auth, &shown.to_bytes(), None, 0);
-        first_tap(&mut auth, &request.to_bytes(), 1);
-        assert!(auth.is_armed(1));
-        assert!(auth.list_credentials().is_empty());
-    }
-}
-
-#[test]
-fn a_changed_retap_is_not_the_waiting_request() {
-    let mut auth = authenticator();
-    first_tap(&mut auth, &registration(1).to_bytes(), 0);
-    let changed = MakeCredentialRequest {
-        user_name: Some("mallory".to_owned()),
-        ..registration(1)
-    };
-    assert_eq!(nfc(&mut auth, &changed.to_bytes(), 1), [0x06]);
-}
-
-#[test]
-fn a_wrong_pin_drops_an_approval() {
-    let mut auth = authenticator();
-    register(&mut auth, 1);
-    auth.set_pin(PIN).unwrap();
-    arm(&mut auth, &GetAssertionRequest::new(RP).to_bytes(), None, 0);
-
-    assert!(auth.verify_pin("9999", 1).is_err());
-    assert!(!auth.is_armed(1));
-}
-
-#[test]
-fn a_later_deny_drops_an_approval() {
-    for transport in [Transport::Usb, Transport::Nfc] {
-        let mut auth = authenticator();
-        register(&mut auth, 1);
-        arm(&mut auth, &GetAssertionRequest::new(RP).to_bytes(), None, 0);
-
-        let _ = auth.begin(&[0x0B], transport, 1);
-        let id = auth.pending().expect("a prompt").id;
-        auth.resolve(id, Decision::Deny, 2).unwrap();
-        assert!(!auth.is_armed(2), "{transport:?}");
-    }
-}
-
 #[test]
 fn an_open_pin_window_gives_no_uv_without_presence() {
     let mut auth = authenticator();
@@ -651,4 +378,244 @@ fn an_open_pin_window_gives_no_uv_without_presence() {
         ..GetAssertionRequest::new(RP)
     };
     assert_eq!(done(&mut auth, &request.to_bytes(), Transport::Usb, 3), NOT_APPROVED);
+}
+
+// NFC mode
+
+fn in_mode(auth: &mut Auth, now_ms: u64) {
+    if !auth.pin().is_set() {
+        auth.set_pin(PIN).unwrap();
+    }
+    auth.start_nfc_mode(PIN, now_ms).unwrap();
+}
+
+fn done_notice(operation: NfcOperation, outcome: NfcOutcome, account: Option<&str>) -> NfcNotice {
+    NfcNotice::Done {
+        operation,
+        outcome,
+        rp_id: RP.to_owned(),
+        account: account.map(str::to_owned),
+    }
+}
+
+#[test]
+fn nfc_mode_registers_with_the_pin_verified_and_no_prompt() {
+    let mut auth = authenticator();
+    in_mode(&mut auth, 0);
+    let request = registration(1);
+    let response = nfc(&mut auth, &request.to_bytes(), 1);
+    let attestation = verify_attestation(&response, &request);
+    assert_eq!(attestation.flags & FLAG_UV, FLAG_UV, "the PIN was verified");
+    assert_eq!(auth.pending(), None);
+    assert_eq!(auth.list_credentials().len(), 1);
+    assert!(!auth.is_nfc_mode(1), "one operation");
+    assert_eq!(
+        auth.take_nfc_notice(),
+        Some(done_notice(NfcOperation::Register, NfcOutcome::Succeeded, Some("user1")))
+    );
+    assert_eq!(auth.take_nfc_notice(), None, "once");
+}
+
+#[test]
+fn nfc_mode_signs_in_with_the_pin_verified() {
+    let mut auth = authenticator();
+    let (id, key) = register(&mut auth, 1);
+    in_mode(&mut auth, 10);
+    let request = GetAssertionRequest::new(RP);
+    let response = nfc(&mut auth, &request.to_bytes(), 11);
+    let assertion = verify_assertion(&response, &request, &key);
+    assert_eq!(assertion.credential_id, id);
+    assert_eq!(assertion.flags, FLAG_UP | FLAG_UV);
+    assert_eq!(assertion.user_name.as_deref(), Some("user1"), "verified: named");
+    assert!(!auth.is_nfc_mode(11));
+    assert_eq!(
+        auth.take_nfc_notice(),
+        Some(done_notice(NfcOperation::SignIn, NfcOutcome::Succeeded, Some("user1")))
+    );
+}
+
+#[test]
+fn several_accounts_over_nfc_sign_in_as_the_most_recently_used() {
+    let mut auth = authenticator();
+    auth.set_vault_passkeys(vec![vault_passkey(7, "vaulted", 0)]);
+    let (first, first_key) = register(&mut auth, 1);
+    register(&mut auth, 2);
+    // Use the first, so that it leads.
+    let request = GetAssertionRequest::new(RP);
+    let prompt = pending(&mut auth, &request.to_bytes(), 5);
+    auth.resolve(prompt.id, approve(Some(1)), 6).unwrap();
+
+    in_mode(&mut auth, 10);
+    let response = nfc(&mut auth, &request.to_bytes(), 11);
+    let assertion = verify_assertion(&response, &request, &first_key);
+    assert_eq!(assertion.credential_id, first);
+    assert!(!assertion.user_selected, "picked by recency, not by the user");
+    assert_eq!(
+        auth.take_nfc_notice(),
+        Some(done_notice(NfcOperation::SignIn, NfcOutcome::Succeeded, Some("user1")))
+    );
+}
+
+#[test]
+fn an_allow_list_decides_the_account_over_nfc() {
+    let mut auth = authenticator();
+    let (first, first_key) = register(&mut auth, 1);
+    register(&mut auth, 2);
+    in_mode(&mut auth, 10);
+    let request = GetAssertionRequest {
+        allow: vec![first.clone()],
+        ..GetAssertionRequest::new(RP)
+    };
+    let response = nfc(&mut auth, &request.to_bytes(), 11);
+    assert_eq!(verify_assertion(&response, &request, &first_key).credential_id, first);
+}
+
+#[test]
+fn outside_nfc_mode_a_request_needing_the_user_is_refused_and_noted() {
+    let mut auth = authenticator();
+    register(&mut auth, 1);
+    auth.set_pin(PIN).unwrap();
+    for message in [GetAssertionRequest::new(RP).to_bytes(), registration(2).to_bytes()] {
+        assert_eq!(nfc(&mut auth, &message, 1), NOT_APPROVED);
+        assert_eq!(auth.pending(), None);
+        assert_eq!(
+            auth.take_nfc_notice(),
+            Some(NfcNotice::NeedsNfcMode { rp_id: RP.to_owned() })
+        );
+    }
+    assert_eq!(auth.list_credentials().len(), 1);
+}
+
+#[test]
+fn nfc_mode_expires_ends_on_request_and_on_sleep() {
+    let mut auth = authenticator();
+    in_mode(&mut auth, 100);
+    assert!(auth.is_nfc_mode(100 + NFC_MODE_TIMEOUT_MS - 1));
+    assert_eq!(auth.nfc_mode_remaining_ms(100), NFC_MODE_TIMEOUT_MS);
+    assert!(!auth.is_nfc_mode(100 + NFC_MODE_TIMEOUT_MS));
+    assert_eq!(nfc(&mut auth, &registration(1).to_bytes(), 100 + NFC_MODE_TIMEOUT_MS), NOT_APPROVED);
+
+    in_mode(&mut auth, 0);
+    auth.end_nfc_mode();
+    assert!(!auth.is_nfc_mode(1));
+
+    in_mode(&mut auth, 0);
+    auth.lock_pin();
+    assert!(!auth.is_nfc_mode(1), "the screen went to sleep");
+
+    in_mode(&mut auth, 0);
+    auth.set_nfc_enabled(false).unwrap();
+    assert!(!auth.is_nfc_mode(1));
+    assert!(matches!(auth.start_nfc_mode(PIN, 2), Err(NfcModeError::NfcOff)));
+
+    auth.set_nfc_enabled(true).unwrap();
+    in_mode(&mut auth, 0);
+    auth.factory_reset().unwrap();
+    assert!(!auth.is_nfc_mode(1));
+}
+
+#[test]
+fn starting_nfc_mode_needs_the_right_pin_and_opens_no_unlock_window() {
+    let mut auth = authenticator();
+    assert!(matches!(
+        auth.start_nfc_mode(PIN, 0),
+        Err(NfcModeError::Pin(PinError::NotSet))
+    ));
+    auth.set_pin(PIN).unwrap();
+    assert!(matches!(
+        auth.start_nfc_mode("9999", 0),
+        Err(NfcModeError::Pin(PinError::Wrong { retries_left: 7 }))
+    ));
+    assert!(!auth.is_nfc_mode(1));
+
+    auth.start_nfc_mode(PIN, 2).unwrap();
+    assert!(auth.is_nfc_mode(3));
+    assert!(!auth.pin().is_unlocked(3), "USB is not unlocked by it");
+    // An unlock window that was already open stays open.
+    auth.verify_pin(PIN, 4).unwrap();
+    auth.start_nfc_mode(PIN, 5).unwrap();
+    assert!(auth.pin().is_unlocked(6));
+}
+
+#[test]
+fn the_mode_is_used_up_by_a_failure_too() {
+    let mut auth = authenticator();
+    // Already registered here: the relying party knows this credential.
+    let (id, _) = register(&mut auth, 1);
+    in_mode(&mut auth, 10);
+    let excluded = MakeCredentialRequest {
+        exclude: vec![id],
+        ..registration(1)
+    };
+    assert_eq!(nfc(&mut auth, &excluded.to_bytes(), 11), [0x19]);
+    assert!(!auth.is_nfc_mode(11));
+    assert_eq!(
+        auth.take_nfc_notice(),
+        Some(done_notice(NfcOperation::Register, NfcOutcome::AlreadyRegistered, Some("user1")))
+    );
+
+    let mut auth = authenticator();
+    for user in 0..crate::store::CAPACITY {
+        register(&mut auth, u8::try_from(user).unwrap() + 100);
+    }
+    in_mode(&mut auth, 10);
+    assert_eq!(nfc(&mut auth, &registration(1).to_bytes(), 11), [0x28]);
+    assert_eq!(
+        auth.take_nfc_notice(),
+        Some(done_notice(NfcOperation::Register, NfcOutcome::StorageFull, Some("user1")))
+    );
+}
+
+#[test]
+fn replacing_a_passkey_over_nfc_is_reported_as_such() {
+    let mut auth = authenticator();
+    register(&mut auth, 1);
+    in_mode(&mut auth, 10);
+    let _ = nfc(&mut auth, &registration(1).to_bytes(), 11);
+    assert_eq!(auth.list_credentials().len(), 1);
+    assert_eq!(
+        auth.take_nfc_notice(),
+        Some(done_notice(NfcOperation::ReplacePasskey, NfcOutcome::Succeeded, Some("user1")))
+    );
+}
+
+#[test]
+fn a_registration_over_nfc_never_signs() {
+    // `user.id` is chosen by the host; here it is a vault passkey's ID.
+    let mut auth = authenticator();
+    auth.set_vault_passkeys(vec![vault_passkey(7, "victim", 0)]);
+    in_mode(&mut auth, 0);
+    let request = MakeCredentialRequest {
+        rk: Some(true),
+        ..MakeCredentialRequest::new(RP, &[7; 16])
+    };
+    let response = nfc(&mut auth, &request.to_bytes(), 1);
+    let _ = verify_attestation(&response, &request);
+    assert!(!auth.is_nfc_mode(1));
+}
+
+#[test]
+fn a_usb_prompt_keeps_nfc_busy_and_the_mode_alive() {
+    let mut auth = authenticator();
+    register(&mut auth, 1);
+    in_mode(&mut auth, 10);
+    pending(&mut auth, &GetAssertionRequest::new(RP).to_bytes(), 11);
+    assert_eq!(nfc(&mut auth, &GetAssertionRequest::new(RP).to_bytes(), 12), [0x06]);
+    assert!(auth.is_nfc_mode(12));
+}
+
+#[test]
+fn up_false_preflight_is_unprompted_and_leaves_the_mode() {
+    let mut auth = authenticator();
+    let (id, _) = register(&mut auth, 1);
+    in_mode(&mut auth, 10);
+    let request = GetAssertionRequest {
+        allow: vec![id],
+        up: Some(false),
+        ..GetAssertionRequest::new(RP)
+    };
+    let response = nfc(&mut auth, &request.to_bytes(), 11);
+    assert_eq!(response[0], 0x00);
+    assert!(auth.is_nfc_mode(11));
+    assert_eq!(auth.take_nfc_notice(), None);
 }

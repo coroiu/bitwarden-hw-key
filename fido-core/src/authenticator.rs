@@ -9,10 +9,8 @@
 //! The response of a resolved prompt is both returned by `resolve` and held
 //! for the transport that began it: see [`Authenticator::take_response`].
 //!
-//! NFC under [`NfcConsent::TwoTap`] differs: [`Authenticator::begin`] answers
-//! "not approved" at once and leaves a prompt marked [`Prompt::arm_only`],
-//! which the UI finds through [`Authenticator::pending`]. No transport waits
-//! for it, so requests that need no user are still answered meanwhile.
+//! NFC never prompts: see [`nfc_mode`]. A request over NFC that needs the user
+//! is carried out at once if NFC mode is on, and refused if it is not.
 //!
 //! Every `now_ms` is the same monotonic millisecond count that
 //! [`crate::pin`] uses. Every response is a status byte, followed by the CBOR
@@ -35,10 +33,13 @@ use crate::store::{DeviceCredentialStore, FidoStore, StoreError};
 
 mod consent;
 mod local;
+mod nfc_mode;
 
-use consent::{Arm, Request};
-pub use consent::{NfcConsent, ARM_TIMEOUT_MS};
+use consent::Request;
 pub use local::DeleteError;
+pub use nfc_mode::{
+    NfcModeError, NfcNotice, NfcOperation, NfcOutcome, NFC_MODE_TIMEOUT_MS,
+};
 
 /// How long the key operations of the last makeCredential or getAssertion
 /// took, for the transport to log.
@@ -124,8 +125,6 @@ pub struct Prompt {
     /// The accounts of a sign-in, the default (most recently used) first.
     /// Empty for other kinds.
     pub accounts: Vec<Account>,
-    /// No host is waiting: approving arms the next NFC tap.
-    pub arm_only: bool,
 }
 
 /// The user's (or the transport's) answer to a prompt.
@@ -148,7 +147,6 @@ pub enum Decision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// The response to send now.
-    /// Under NFC two-tap this may also have left a prompt behind.
     Done(Vec<u8>),
     /// The response follows from [`Authenticator::resolve`] or
     /// [`Authenticator::tick`].
@@ -183,6 +181,15 @@ struct Pending {
     request: Request,
 }
 
+/// What a response claims about the user.
+#[derive(Clone, Copy)]
+struct Claims {
+    /// The UV flag: the PIN was verified for this operation.
+    verified: bool,
+    /// The user picked the account on the device.
+    picked: bool,
+}
+
 /// A request that needs the user, before it has a prompt.
 struct Ask {
     kind: PromptKind,
@@ -200,8 +207,12 @@ pub struct Authenticator<S, R> {
     rng: R,
     pending: Option<Pending>,
     next_prompt_id: u32,
-    nfc_consent: NfcConsent,
-    arm: Option<Arm>,
+    /// Until when NFC mode lasts, if it is on.
+    nfc_mode_until: Option<u64>,
+    nfc_notice: Option<NfcNotice>,
+    /// The latest notice, kept after [`Authenticator::take_nfc_notice`] for
+    /// whoever only wants to look (the emulator's state endpoint).
+    last_nfc_notice: Option<NfcNotice>,
     /// The response of the last resolved prompt, until its transport takes it.
     response: Option<(u32, Vec<u8>)>,
     nfc_enabled: bool,
@@ -231,8 +242,9 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
             rng,
             pending: None,
             next_prompt_id: 1,
-            nfc_consent: NfcConsent::default(),
-            arm: None,
+            nfc_mode_until: None,
+            nfc_notice: None,
+            last_nfc_notice: None,
             response: None,
         }
     }
@@ -267,23 +279,17 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         self.pin.set(storage, pin, &mut self.rng)
     }
 
-    /// See [`DevicePin::verify`]. A failure drops any NFC approval waiting
-    /// for its tap.
+    /// See [`DevicePin::verify`].
     ///
     /// # Errors
     ///
     /// As [`DevicePin::verify`].
     pub fn verify_pin(&mut self, pin: &str, now_ms: u64) -> Result<(), PinError<S::Error>> {
         let storage = self.credentials.device_mut().storage_mut();
-        let result = self.pin.verify(storage, pin, now_ms);
-        if result.is_err() {
-            self.arm = None;
-        }
-        result
+        self.pin.verify(storage, pin, now_ms)
     }
 
-    /// See [`DevicePin::change`]. A failure drops any NFC approval waiting
-    /// for its tap.
+    /// See [`DevicePin::change`].
     ///
     /// # Errors
     ///
@@ -295,13 +301,8 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         now_ms: u64,
     ) -> Result<(), PinError<S::Error>> {
         let storage = self.credentials.device_mut().storage_mut();
-        let result = self
-            .pin
-            .change(storage, current, new, now_ms, &mut self.rng);
-        if result.is_err() {
-            self.arm = None;
-        }
-        result
+        self.pin
+            .change(storage, current, new, now_ms, &mut self.rng)
     }
 
     /// The user's NFC setting; on unless switched off. The NFC transport
@@ -311,8 +312,7 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         self.nfc_enabled
     }
 
-    /// Persists the NFC setting. Switching off drops an approval waiting for
-    /// its tap.
+    /// Persists the NFC setting. Switching off ends NFC mode.
     ///
     /// # Errors
     ///
@@ -324,7 +324,7 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
             .map_err(StoreError::Storage)?;
         self.nfc_enabled = enabled;
         if !enabled {
-            self.arm = None;
+            self.nfc_mode_until = None;
         }
         Ok(())
     }
@@ -355,35 +355,10 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         self.timing.take()
     }
 
-    /// Ends the PIN unlock window, for example on sleep. An NFC approval
-    /// waiting for its tap is dropped too.
+    /// Ends the PIN unlock window, for example on sleep, and NFC mode with it.
     pub fn lock_pin(&mut self) {
         self.pin.lock();
-        self.arm = None;
-    }
-
-    /// Changes how NFC collects consent. Drops any approval waiting for a tap.
-    pub fn set_nfc_consent(&mut self, consent: NfcConsent) {
-        self.nfc_consent = consent;
-        self.arm = None;
-    }
-
-    /// Whether an approval is waiting for the second NFC tap.
-    #[must_use]
-    pub fn is_armed(&self, now_ms: u64) -> bool {
-        self.arm.as_ref().is_some_and(|arm| arm.is_live(now_ms))
-    }
-
-    /// How long the approval still waits for the second NFC tap; 0 without
-    /// one.
-    #[must_use]
-    pub fn arm_remaining_ms(&self, now_ms: u64) -> u64 {
-        self.arm.as_ref().map_or(0, |arm| arm.remaining_ms(now_ms))
-    }
-
-    /// Withdraws an approval waiting for its tap.
-    pub fn disarm(&mut self) {
-        self.arm = None;
+        self.nfc_mode_until = None;
     }
 
     /// Hands the response of a resolved prompt to the transport that began it,
@@ -407,27 +382,14 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
             .unwrap_or_else(|status| Outcome::Done(status_response(status)))
     }
 
-    /// [`Authenticator::begin`] for an NFC reader that cannot poll: it cannot
-    /// be held, so [`NfcConsent::HeldTap`] gives way to the default two-tap.
-    pub(crate) fn begin_nfc_without_polling(&mut self, request: &[u8], now_ms: u64) -> Outcome {
-        let configured = self.nfc_consent;
-        if configured == NfcConsent::HeldTap {
-            self.nfc_consent = NfcConsent::default();
-        }
-        let outcome = self.begin(request, Transport::Nfc, now_ms);
-        self.nfc_consent = configured;
-        outcome
-    }
-
     fn dispatch(
         &mut self,
         request: &[u8],
         transport: Transport,
         now_ms: u64,
     ) -> Result<Outcome, Status> {
-        // With a host waiting, nothing else is served. An arm-only prompt has
-        // none, and the second tap starts with `getInfo`.
-        if self.pending().is_some_and(|prompt| !prompt.arm_only) {
+        // With a host waiting, nothing else is served.
+        if self.pending().is_some() {
             return Err(Status::ChannelBusy);
         }
         if request.len() > usize::from(MAX_MSG_SIZE) {
@@ -467,8 +429,7 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
 
     /// A zero-length `pinUvAuthParam`: the host wants a touch, then to hear
     /// whether there is a PIN. Nothing is created or signed. Over NFC the tap
-    /// is the touch; a two-tap prompt here would answer the request the host
-    /// sends next with "busy".
+    /// is the touch, and it does not use up NFC mode.
     fn probe(&mut self, transport: Transport, now_ms: u64) -> Result<Outcome, Status> {
         match transport {
             Transport::Usb => self.select_authenticator(Request::Probe, transport, now_ms),
@@ -622,40 +583,14 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         self.ask(ask, transport, now_ms)
     }
 
-    /// Prompts for a request that needs the user, or completes it at once if
-    /// an earlier NFC tap was approved for it.
+    /// Prompts for a request that needs the user. Over NFC nothing prompts:
+    /// see [`nfc_mode`].
     fn ask(&mut self, ask: Ask, transport: Transport, now_ms: u64) -> Result<Outcome, Status> {
-        let not_approved = match (transport, self.nfc_consent) {
-            (
-                Transport::Nfc,
-                NfcConsent::TwoTap {
-                    not_approved_status,
-                },
-            ) => Some(not_approved_status),
-            _ => None,
-        };
-        if not_approved.is_some() {
-            let covered = self
-                .arm
-                .as_ref()
-                .is_some_and(|arm| arm.covers(ask.kind, &ask.request, now_ms));
-            let covering = if covered { self.arm.take() } else { None };
-            if let Some(arm) = covering {
-                return Ok(Outcome::Done(self.complete(
-                    ask.kind,
-                    ask.request,
-                    &arm.account,
-                )));
-            }
+        if transport == Transport::Nfc {
+            return self.ask_nfc(ask, now_ms);
         }
-        if let Some(pending) = &self.pending {
-            // Only an arm-only prompt gets here; see `dispatch`.
-            return match not_approved {
-                Some(status) if pending.request.repeats(&ask.request) => {
-                    Ok(Outcome::Done(status_response(status)))
-                }
-                _ => Err(Status::ChannelBusy),
-            };
+        if self.pending.is_some() {
+            return Err(Status::ChannelBusy);
         }
 
         let verifies = !matches!(
@@ -672,21 +607,16 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
             needs_pin: verifies && ask.request.uv() && !self.pin.is_unlocked(now_ms),
             deadline_ms: now_ms.saturating_add(PROMPT_TIMEOUT_MS),
             accounts: ask.accounts,
-            arm_only: not_approved.is_some(),
         };
         self.next_prompt_id = self.next_prompt_id.wrapping_add(1);
         self.pending = Some(Pending {
             prompt: prompt.clone(),
             request: ask.request,
         });
-        Ok(match not_approved {
-            Some(status) => Outcome::Done(status_response(status)),
-            None => Outcome::Pending(prompt),
-        })
+        Ok(Outcome::Pending(prompt))
     }
 
-    /// Applies a decision and returns the response for the host. For an
-    /// [`Prompt::arm_only`] prompt there is none: the result is empty.
+    /// Applies a decision and returns the response for the host.
     ///
     /// An approval at or after the deadline counts as a timeout.
     ///
@@ -730,24 +660,12 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         };
 
         let Pending { prompt, request } = self.pending.take().ok_or(ResolveError::NoSuchPrompt)?;
-        // A refusal also withdraws what was approved before.
-        if decision == Decision::Deny {
-            self.arm = None;
-        }
-        if prompt.arm_only {
-            if let Ok((account, user_verified)) = approved {
-                self.arm = Some(Arm::new(
-                    prompt.kind,
-                    &request,
-                    account,
-                    user_verified,
-                    now_ms,
-                ));
-            }
-            return Ok(Vec::new());
-        }
         let response = match approved {
-            Ok((account, _)) => self.complete(prompt.kind, request, &account),
+            Ok((account, _)) => {
+                let verified = request.uv();
+                let picked = prompt.kind == PromptKind::SignInPick;
+                self.complete(prompt.kind, request, &account, Claims { verified, picked })
+            }
             Err(status) => status_response(status),
         };
         self.response = Some((prompt.id, response.clone()));
@@ -762,20 +680,26 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
             return None;
         }
         let id = prompt.id;
-        self.resolve(id, Decision::Timeout, now_ms)
-            .ok()
-            .filter(|response| !response.is_empty())
+        self.resolve(id, Decision::Timeout, now_ms).ok()
     }
 
     /// Carries out an approved request. `account` is the picked credential ID
     /// of a sign-in; any verification `request` asked for has happened.
-    fn complete(&mut self, kind: PromptKind, request: Request, account: &[u8]) -> Vec<u8> {
+    fn complete(
+        &mut self,
+        kind: PromptKind,
+        request: Request,
+        account: &[u8],
+        claims: Claims,
+    ) -> Vec<u8> {
         let response = match (kind, request) {
             (PromptKind::ExcludedMatch, _) => Err(Status::CredentialExcluded),
             (PromptKind::StorageFull, _) => Err(Status::KeyStoreFull),
-            (_, Request::MakeCredential(request)) => self.create_credential(request),
+            (_, Request::MakeCredential(request)) => {
+                self.create_credential(request, claims.verified)
+            }
             (_, Request::GetAssertion { request, .. }) => {
-                self.sign_assertion(&request, account, kind == PromptKind::SignInPick)
+                self.sign_assertion(&request, account, claims)
             }
             (_, Request::Selection) => Ok(status_response(Status::Ok)),
             (_, Request::Probe) => Err(self.probe_status()),
@@ -787,7 +711,7 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         &mut self,
         request: &GetAssertion,
         credential_id: &[u8],
-        user_selected: bool,
+        claims: Claims,
     ) -> Result<Vec<u8>, Status> {
         let hash = rp_id_hash(&request.rp_id);
         // A sync or a delete may have removed it while the user decided.
@@ -808,9 +732,9 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
             .map_err(|_| Status::Other)?;
         let signing = Signing {
             user_present: true,
-            user_verified: request.uv,
+            user_verified: claims.verified,
             counter,
-            user_selected,
+            user_selected: claims.picked,
         };
         let started = Instant::now();
         let response = request.response(&record, &key, signing);
@@ -824,13 +748,17 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
 
     /// Generates, persists and attests a new credential. `request.uv` has been
     /// satisfied by the caller.
-    fn create_credential(&mut self, request: MakeCredential) -> Result<Vec<u8>, Status> {
+    fn create_credential(
+        &mut self,
+        request: MakeCredential,
+        verified: bool,
+    ) -> Result<Vec<u8>, Status> {
         let started = Instant::now();
         let key = rng::signing_key(&mut self.rng);
         let key_us = elapsed_us(started);
         let credential_id = rng::credential_id(&mut self.rng).into_bytes().to_vec();
         let started = Instant::now();
-        let response = request.response(&credential_id, &key, request.uv)?;
+        let response = request.response(&credential_id, &key, verified)?;
         self.timing = Some(Timing {
             operation: "MakeCredential",
             key_us,

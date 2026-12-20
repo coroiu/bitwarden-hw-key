@@ -60,7 +60,6 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         if !self.pin.is_unlocked(now_ms) {
             return Err(DeleteError::PinRequired);
         }
-        self.arm = None;
         self.credentials
             .device_mut()
             .delete(credential_id)
@@ -77,12 +76,10 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
     /// A storage failure. The PIN is removed last, so credentials are never
     /// left without it.
     pub fn factory_reset(&mut self) -> Result<(), StoreError<S::Error>> {
-        self.arm = None;
+        self.nfc_mode_until = None;
         if let Some(pending) = self.pending.take() {
-            if !pending.prompt.arm_only {
-                let denied = status_response(Status::OperationDenied);
-                self.response = Some((pending.prompt.id, denied));
-            }
+            let denied = status_response(Status::OperationDenied);
+            self.response = Some((pending.prompt.id, denied));
         }
         self.credentials.device_mut().wipe()?;
         self.pin.reset(self.credentials.device_mut().storage_mut())

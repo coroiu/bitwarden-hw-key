@@ -50,8 +50,13 @@ SKIPPED = {
     "fido2client-builtin-uv": "a device PIN can only be set on the device",
     "settings-security": "needs button input and a device PIN",
     "usb-pending-blocks-nfc": "NFC",
-    "nfc-two-tap": "NFC",
-    "nfc-two-tap-uv": "NFC",
+    "nfc-mode": "NFC",
+    "nfc-mode-uv-required": "NFC",
+    "nfc-mode-replaces-and-reports": "NFC",
+    "nfc-mode-probes-do-not-consume": "NFC",
+    "nfc-mode-ends": "NFC",
+    "nfc-extra-button": "NFC",
+    "nfc-mode-needs-a-pin": "NFC",
     "vault-passkey-nfc": "NFC",
 }
 

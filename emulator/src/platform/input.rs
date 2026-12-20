@@ -68,15 +68,19 @@ fn edge_triggered_intents(currently_down: &HashMap<Key, bool>, previous: &mut Ha
 /// continuous deltas).
 const SCROLL_DEADZONE: f32 = 0.1;
 
+/// The key standing in for the T-Embed's extra (side) button.
+const EXTRA_KEY: Key = Key::N;
+
 pub struct WindowedInput {
     window: Rc<RefCell<Window>>,
     key_states: HashMap<Key, bool>,
+    extra_down: bool,
 }
 
 impl WindowedInput {
     #[must_use]
     pub fn new(window: Rc<RefCell<Window>>) -> Self {
-        Self { window, key_states: HashMap::new() }
+        Self { window, key_states: HashMap::new(), extra_down: false }
     }
 }
 
@@ -113,6 +117,11 @@ impl InputSource for WindowedInput {
     fn button_held(&self) -> bool {
         self.window.borrow().is_key_down(Key::Enter)
     }
+
+    fn take_extra_key(&mut self) -> bool {
+        let down = self.window.borrow().is_key_down(EXTRA_KEY);
+        std::mem::replace(&mut self.extra_down, down) != down && down
+    }
 }
 
 /// `InputSource` fed by `POST /api/input` (W5): drains whatever
@@ -129,6 +138,8 @@ pub struct HttpInput {
     queue: Arc<Mutex<VecDeque<NavIntent>>>,
     /// Set by `POST /api/button`.
     button: Arc<AtomicBool>,
+    /// Set by `POST /api/nfc/key`, until taken.
+    extra_key: Arc<AtomicBool>,
 }
 
 impl HttpInput {
@@ -138,7 +149,14 @@ impl HttpInput {
     /// `poll()` call, including intents injected after construction.
     #[must_use]
     pub fn new(queue: Arc<Mutex<VecDeque<NavIntent>>>) -> Self {
-        Self { queue, button: Arc::default() }
+        Self { queue, button: Arc::default(), extra_key: Arc::default() }
+    }
+
+    /// Takes the presses `SyncServer::get_extra_key_ref` hands out.
+    #[must_use]
+    pub fn with_extra_key(mut self, extra_key: Arc<AtomicBool>) -> Self {
+        self.extra_key = extra_key;
+        self
     }
 
     /// Follows the button level `SyncServer::get_button_ref` hands out.
@@ -156,6 +174,10 @@ impl InputSource for HttpInput {
 
     fn button_held(&self) -> bool {
         self.button.load(Ordering::Relaxed)
+    }
+
+    fn take_extra_key(&mut self) -> bool {
+        self.extra_key.swap(false, Ordering::Relaxed)
     }
 }
 

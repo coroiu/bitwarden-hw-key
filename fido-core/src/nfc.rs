@@ -12,10 +12,9 @@
 //! long response leaves in frames announced by `61xx` and fetched with
 //! `GET RESPONSE`.
 //!
-//! Consent follows [`crate::authenticator::NfcConsent`]. Under `TwoTap` every
-//! request is answered at once. Under `HeldTap` a request that needs the user
-//! is answered `9100`, and the reader polls with `NFCCTAP_GETRESPONSE`. A
-//! reader that did not say it can poll gets the two-tap behavior instead.
+//! Every request is answered at once; consent is NFC mode, see
+//! [`crate::authenticator::NFC_MODE_TIMEOUT_MS`]. `NFCCTAP_GETRESPONSE` is not
+//! supported: no reader needs it, as none polls.
 
 use rand_core::CryptoRngCore;
 
@@ -47,18 +46,9 @@ const CLA_CHAIN: u8 = 0x10;
 const INS_SELECT: u8 = 0xA4;
 const INS_GET_RESPONSE: u8 = 0xC0;
 const INS_CTAP_MSG: u8 = 0x10;
-const INS_CTAP_GET_RESPONSE: u8 = 0x11;
 
 const P1_SELECT_BY_NAME: u8 = 0x04;
-/// On `NFCCTAP_MSG`: the reader polls with `NFCCTAP_GETRESPONSE`.
-const P1_CAN_POLL: u8 = 0x80;
-/// On `NFCCTAP_GETRESPONSE`: the reader withdraws the request.
-const P1_CANCEL: u8 = 0x11;
-
-const STATUS_UPNEEDED: u8 = 2;
-
 const SW_OK: u16 = 0x9000;
-const SW_KEEPALIVE: u16 = 0x9100;
 const SW_MORE: u16 = 0x6100;
 const SW_WRONG_LENGTH: u16 = 0x6700;
 const SW_CHAINING_UNSUPPORTED: u16 = 0x6884;
@@ -166,8 +156,6 @@ pub struct Nfc {
     selected: bool,
     chain: Option<Chain>,
     remainder: Option<Remainder>,
-    /// The prompt a held tap is polling for.
-    waiting: Option<u32>,
 }
 
 impl Default for Nfc {
@@ -177,7 +165,6 @@ impl Default for Nfc {
             selected: false,
             chain: None,
             remainder: None,
-            waiting: None,
         }
     }
 }
@@ -209,7 +196,7 @@ impl Nfc {
         command: &[u8],
         now_ms: u64,
     ) -> Vec<u8> {
-        // The response of a timed out prompt is collected by the next poll.
+        // A USB prompt nobody answered must not keep the authenticator busy.
         let _ = auth.tick(now_ms);
 
         let Some(command) = Command::parse(command) else {
@@ -230,7 +217,7 @@ impl Nfc {
             (cla, command.ins),
             (CLA_ISO, INS_SELECT)
                 | (_, INS_GET_RESPONSE)
-                | (CLA_CTAP, INS_CTAP_MSG | INS_CTAP_GET_RESPONSE)
+                | (CLA_CTAP, INS_CTAP_MSG)
         );
         if !known {
             return status_word(SW_UNKNOWN_INS);
@@ -239,47 +226,23 @@ impl Nfc {
             return status_word(SW_CHAINING_UNSUPPORTED);
         }
         match command.ins {
-            INS_SELECT => self.select(auth, &command, now_ms),
+            INS_SELECT => self.select(&command),
             _ if !self.selected => status_word(SW_CONDITIONS_NOT_SATISFIED),
             INS_GET_RESPONSE => self.get_response(remainder, command.frame_limit(self.max_frame)),
-            INS_CTAP_MSG => self.message(auth, &command, chain, chained, now_ms),
-            _ => self.poll(auth, &command, now_ms),
+            _ => self.message(auth, &command, chain, chained, now_ms),
         }
     }
 
-    /// The tag left the reader's field. An approval already given for the next
-    /// tap stays; a request the reader was holding for is withdrawn, so that
-    /// nothing is created or signed with nobody left to receive it.
-    pub fn field_off<S: FidoStore, R: CryptoRngCore>(
-        &mut self,
-        auth: &mut Authenticator<S, R>,
-        now_ms: u64,
-    ) {
-        self.abandon(auth, now_ms);
+    /// The tag left the reader's field: whatever was half transferred is
+    /// dropped. NFC mode is not affected, as it is the user's and times out on
+    /// its own.
+    pub fn field_off(&mut self) {
         self.selected = false;
         self.chain = None;
         self.remainder = None;
     }
 
-    /// Cancels the held request, if any.
-    fn abandon<S: FidoStore, R: CryptoRngCore>(
-        &mut self,
-        auth: &mut Authenticator<S, R>,
-        now_ms: u64,
-    ) {
-        if let Some(prompt_id) = self.waiting.take() {
-            // It can only fail if the prompt is already gone.
-            let _ = auth.resolve(prompt_id, Decision::Cancel, now_ms);
-            let _ = auth.take_response(prompt_id);
-        }
-    }
-
-    fn select<S: FidoStore, R: CryptoRngCore>(
-        &mut self,
-        auth: &mut Authenticator<S, R>,
-        command: &Command,
-        now_ms: u64,
-    ) -> Vec<u8> {
+    fn select(&mut self, command: &Command) -> Vec<u8> {
         if command.p1 != P1_SELECT_BY_NAME {
             return status_word(SW_WRONG_P1P2);
         }
@@ -287,7 +250,6 @@ impl Nfc {
         if command.data != AID {
             return status_word(SW_FILE_NOT_FOUND);
         }
-        self.abandon(auth, now_ms);
         self.selected = true;
         frame(VERSION, SW_OK)
     }
@@ -317,47 +279,16 @@ impl Nfc {
             return status_word(SW_OK);
         }
 
-        // A new request means the reader gave up on the held one.
-        self.abandon(auth, now_ms);
-        let outcome = if command.p1 & P1_CAN_POLL == 0 {
-            auth.begin_nfc_without_polling(&data, now_ms)
-        } else {
-            auth.begin(&data, Transport::Nfc, now_ms)
-        };
-        match outcome {
-            Outcome::Done(response) => self.respond(response, command.frame_limit(self.max_frame)),
+        let response = match auth.begin(&data, Transport::Nfc, now_ms) {
+            Outcome::Done(response) => response,
+            // Over NFC nothing prompts, so this does not happen; never leave
+            // a prompt behind if it ever does.
             Outcome::Pending(prompt) => {
-                self.waiting = Some(prompt.id);
-                frame(&[STATUS_UPNEEDED], SW_KEEPALIVE)
+                let _ = auth.resolve(prompt.id, Decision::Cancel, now_ms);
+                let _ = auth.take_response(prompt.id);
+                vec![Status::Other.code()]
             }
-        }
-    }
-
-    /// `NFCCTAP_GETRESPONSE`.
-    fn poll<S: FidoStore, R: CryptoRngCore>(
-        &mut self,
-        auth: &mut Authenticator<S, R>,
-        command: &Command,
-        now_ms: u64,
-    ) -> Vec<u8> {
-        let Some(prompt_id) = self.waiting else {
-            return status_word(SW_CONDITIONS_NOT_SATISFIED);
         };
-        if command.p1 == P1_CANCEL {
-            // It can only fail if the prompt is already gone, whose response
-            // is collected below.
-            let _ = auth.resolve(prompt_id, Decision::Cancel, now_ms);
-        }
-        let response = match auth.take_response(prompt_id) {
-            Some(response) => response,
-            None if auth.pending().is_some_and(|p| p.id == prompt_id) => {
-                return frame(&[STATUS_UPNEEDED], SW_KEEPALIVE);
-            }
-            // Another transport's prompt replaced the response before it was
-            // taken. The reader must still get an answer.
-            None => vec![Status::Other.code()],
-        };
-        self.waiting = None;
         self.respond(response, command.frame_limit(self.max_frame))
     }
 

@@ -108,7 +108,7 @@ fn home_screen(
         // rather than crash the render loop over a menu-row mismatch.
         _ => Action::None,
     });
-    Screen::new("Home", vec![Box::new(menu)]).with_hint("Rotate to move - Press to select")
+    Screen::new("Home", vec![Box::new(menu)]).with_hint("Press: select - Extra button: NFC mode")
 }
 
 /// Builds the Settings screen (bead `ai-bitwarden-hw-key-gty.15`, Uma's
@@ -559,9 +559,16 @@ impl App {
         self.navigator.take_pin_requests()
     }
 
-    /// Whether the user withdrew an NFC approval since the last call.
-    pub fn take_disarm(&mut self) -> bool {
-        self.navigator.take_disarm()
+    /// Whether the user left NFC mode since the last call.
+    pub fn take_end_nfc_mode(&mut self) -> bool {
+        self.navigator.take_end_nfc_mode()
+    }
+
+    /// Whether the Home menu is what the user sees: nothing above it, no
+    /// interrupt.
+    #[must_use]
+    pub fn at_home(&self) -> bool {
+        self.navigator.at_root()
     }
 
     /// The display is going to sleep: nothing secret may still be showing, or

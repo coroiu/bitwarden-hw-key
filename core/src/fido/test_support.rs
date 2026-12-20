@@ -25,7 +25,12 @@ pub(crate) struct FakeState {
     pub vault_pushes: Vec<Vec<String>>,
     pub destructive_calls: u32,
     pub pin_locks: u32,
-    pub disarms: u32,
+    /// Every `end_nfc_mode` call.
+    pub nfc_ends: u32,
+    /// The PIN of every `start_nfc_mode` call.
+    pub nfc_starts: Vec<String>,
+    /// What `take_nfc_notice` hands out next.
+    pub notice: Option<NfcNotice>,
     pub rng: Option<PinRng>,
     pub status: FidoStatus,
     /// Every PIN operation, in order.
@@ -60,7 +65,6 @@ pub(crate) fn pending(id: u32, rp_id: &str) -> PendingPrompt {
             needs_pin: false,
             deadline_ms: 30_000,
             accounts: Vec::new(),
-            arm_only: false,
         },
         remaining: Duration::from_secs(30),
         status: FidoStatus::default(),
@@ -92,9 +96,14 @@ impl FidoLink for FakeFido {
     fn apply_pin(&mut self, request: &PinRequest) -> Result<(), FidoError> {
         let mut state = self.0.borrow_mut();
         state.pin_requests.push(request.clone());
-        let outcome = state.refusals.pop_front().map_or(Ok(()), Err);
+        let outcome = if matches!(request, PinRequest::StartNfcMode(_)) {
+            Ok(())
+        } else {
+            state.refusals.pop_front().map_or(Ok(()), Err)
+        };
         drop(state);
         match request {
+            PinRequest::StartNfcMode(pin) => self.start_nfc_mode(pin),
             PinRequest::Delete { credential_id, pin } if outcome.is_ok() => {
                 self.delete_credential(credential_id, pin)
             }
@@ -135,10 +144,24 @@ impl FidoLink for FakeFido {
     fn lock_pin(&mut self) {
         self.0.borrow_mut().pin_locks += 1;
     }
-    fn cancel_arm(&mut self) {
+    fn start_nfc_mode(&mut self, pin: &str) -> Result<(), FidoError> {
         let mut state = self.0.borrow_mut();
-        state.disarms += 1;
-        state.status.nfc_armed = false;
+        state.nfc_starts.push(pin.to_owned());
+        if let Some(refusal) = state.refusals.pop_front() {
+            return Err(refusal);
+        }
+        state.status.nfc_mode = true;
+        state.status.nfc_mode_remaining = Duration::from_millis(NFC_MODE_TIMEOUT_MS);
+        Ok(())
+    }
+    fn end_nfc_mode(&mut self) {
+        let mut state = self.0.borrow_mut();
+        state.nfc_ends += 1;
+        state.status.nfc_mode = false;
+        state.status.nfc_mode_remaining = Duration::ZERO;
+    }
+    fn take_nfc_notice(&mut self) -> Option<NfcNotice> {
+        self.0.borrow_mut().notice.take()
     }
     fn factory_reset(&mut self) -> Result<(), FidoError> {
         self.0.borrow_mut().destructive_calls += 1;
@@ -205,6 +228,8 @@ pub(crate) struct Input(
     pub Rc<RefCell<Vec<NavIntent>>>,
     /// The select button's level.
     pub Rc<std::cell::Cell<bool>>,
+    /// The extra button, until it is taken.
+    pub Rc<std::cell::Cell<bool>>,
 );
 
 impl InputSource for Input {
@@ -213,6 +238,9 @@ impl InputSource for Input {
     }
     fn button_held(&self) -> bool {
         self.1.get()
+    }
+    fn take_extra_key(&mut self) -> bool {
+        self.2.take()
     }
 }
 

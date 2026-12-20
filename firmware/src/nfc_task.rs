@@ -16,9 +16,8 @@ use bhk_core::fido::now_ms;
 use esp_idf_hal::cpu::Core;
 use esp_idf_hal::delay::FreeRtos;
 use esp_idf_hal::task::thread::ThreadSpawnConfiguration;
-use fido_core::authenticator::{Authenticator, NfcConsent};
+use fido_core::authenticator::Authenticator;
 use fido_core::nfc::Nfc;
-use fido_core::status::Status;
 use fido_core::store::FidoStore;
 use iso_dep::describe::Describer;
 use iso_dep::{Event, Target, ATS};
@@ -28,16 +27,11 @@ use rand_core::CryptoRngCore;
 use crate::board::board_config::NfcPeripherals;
 use crate::board::nfc_pn532::{Error, Pn532};
 
-/// The first tap of a request that needs the user is refused; approving on
-/// the device arms the next one. M3-42 (S2c) confirms the choice on Android.
-const CONSENT: NfcConsent = NfcConsent::TwoTap {
-    not_approved_status: Status::OperationDenied,
-};
 /// A reader keeps talking (presence checks at least) while the card is there.
 const SESSION_IDLE: Duration = Duration::from_secs(5);
 const BACKOFF_MIN_MS: u32 = 250;
 const BACKOFF_MAX_MS: u32 = 8_000;
-/// Keys are generated and used on this thread, under the NFC two-tap policy.
+/// Keys are generated and used on this thread, in NFC mode.
 /// Internal RAM, as it writes credentials to flash.
 const STACK_BYTES: usize = 24 * 1024;
 
@@ -56,7 +50,6 @@ where
             return;
         }
     };
-    lock(&authenticator).set_nfc_consent(CONSENT);
     log_heap("before the NFC thread");
     // Above everything else on the core NimBLE does not use: RATS wants its
     // answer within about 5 ms.
@@ -203,7 +196,7 @@ impl<S: FidoStore, R: CryptoRngCore> Task<S, R> {
         log::info!("nfc: activated, ATS sent {ats_us} us after the RATS was read");
 
         let result = self.exchange(&mut target);
-        self.nfc.field_off(&mut lock(&self.authenticator), now_ms());
+        self.nfc.field_off();
         let end = match result {
             Ok(end) => end,
             // The field went away without a release.

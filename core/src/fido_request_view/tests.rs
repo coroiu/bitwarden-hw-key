@@ -8,7 +8,7 @@ use uuid::Uuid;
 use super::*;
 use crate::app::App;
 use crate::fido::test_support::*;
-use crate::fido::{now_ms, FidoLink, FidoStatus, Transport};
+use crate::fido::{now_ms, FidoLink, Transport};
 use crate::input::NavIntent::{self, Activate, Back, Next, NextN, Prev};
 use crate::pin_entry::tests::{rng, typing};
 use crate::run::{run, serve_security_key};
@@ -527,18 +527,23 @@ fn cancel_in_the_same_batch_beats_an_approval() {
     assert!(fido.0.borrow().answers.is_empty());
 }
 
+fn nfc_ready(pin_set: bool) -> (FakeFido, App, TestPlatform<FakeFido>) {
+    let fido = FakeFido::default();
+    {
+        let mut state = fido.0.borrow_mut();
+        state.status.nfc_enabled = true;
+        state.status.pin_set = pin_set;
+        state.rng = Some(rng(5));
+    }
+    let platform = TestPlatform::new(fido.clone());
+    (fido, App::new(320, 170, Vec::new()), platform)
+}
+
 #[test]
-fn an_nfc_approval_shows_tap_again_until_it_is_used_or_withdrawn() {
-    let armed = FidoStatus {
-        nfc_armed: true,
-        nfc_arm_remaining: Duration::from_secs(30),
-        ..FidoStatus::default()
-    };
-    for withdraw in [false, true] {
-        let mut pending = request(PromptKind::Register);
-        pending.prompt.arm_only = true;
-        let (fido, mut app, mut platform) = asking(pending);
-        let script = fido.clone();
+fn the_extra_button_on_home_asks_for_the_pin_then_runs_nfc_mode_until_it_is_stopped() {
+    for stop_with_extra in [true, false] {
+        let (fido, mut app, mut platform) = nfc_ready(true);
+        let extra = platform.input.2.clone();
         let shown = platform.display.clone();
         let mut frames = Vec::new();
         drive(
@@ -546,29 +551,154 @@ fn an_nfc_approval_shows_tap_again_until_it_is_used_or_withdrawn() {
             &mut app,
             &mut LiveSync::default(),
             Some(Duration::from_secs(10)),
-            8,
+            9,
             |i, clock| {
                 match i {
+                    1 => extra.set(true),
                     2 => {
                         clock.advance(INPUT_DELAY);
-                        return vec![Activate];
+                        return typing(5, "1234");
                     }
-                    // The link arms on approval.
-                    3 => script.0.borrow_mut().status = armed,
-                    // Past the idle timeout: an armed device stays awake.
+                    // Past the idle timeout: NFC mode keeps the display on.
                     4 => clock.advance(Duration::from_secs(11)),
                     5 => frames.push(shown.0.borrow().frame.clone()),
-                    6 if withdraw => return vec![Back],
-                    6 => script.0.borrow_mut().status.nfc_armed = false,
+                    6 => {
+                        clock.advance(INPUT_DELAY);
+                        if stop_with_extra {
+                            extra.set(true);
+                        } else {
+                            return vec![Back];
+                        }
+                    }
                     _ => {}
                 }
                 Vec::new()
             },
         );
-        assert_eq!(fido.0.borrow().disarms, u32::from(withdraw));
+        let state = fido.0.borrow();
+        assert_eq!(state.nfc_starts, vec!["1234".to_owned()]);
+        assert_eq!(state.nfc_ends, 1, "stopped by the user");
+        assert_eq!(shown.0.borrow().power, vec![], "never slept in NFC mode");
         assert_eq!(app.navigator_depth(), 1, "gone again");
-        assert_eq!(shown.0.borrow().power, vec![], "never slept while armed");
         assert_ne!(frames[0], shown.0.borrow().frame);
+    }
+}
+
+#[test]
+fn the_extra_button_on_home_without_a_pin_says_so_and_offers_nothing() {
+    for wait in [false, true] {
+        let (fido, mut app, mut platform) = nfc_ready(false);
+        let extra = platform.input.2.clone();
+        let shown = platform.display.clone();
+        let mut message = Vec::new();
+        drive(
+            &mut platform,
+            &mut app,
+            &mut LiveSync::default(),
+            None,
+            6,
+            |i, clock| {
+                match i {
+                    1 => extra.set(true),
+                    3 => message = shown.0.borrow().frame.clone(),
+                    4 if wait => clock.advance(Duration::from_secs(9)),
+                    4 => {
+                        clock.advance(INPUT_DELAY);
+                        return vec![Back];
+                    }
+                    _ => {}
+                }
+                Vec::new()
+            },
+        );
+        assert!(fido.0.borrow().nfc_starts.is_empty(), "nothing blind");
+        assert_eq!(app.navigator_depth(), 1, "wait: {wait}");
+        assert_ne!(message, shown.0.borrow().frame, "the message was up");
+    }
+}
+
+#[test]
+fn the_extra_button_is_back_anywhere_but_home() {
+    let (_, mut app, mut platform) = nfc_ready(true);
+    let extra = platform.input.2.clone();
+    let mut inside = 0;
+    drive(
+        &mut platform,
+        &mut app,
+        &mut LiveSync::default(),
+        None,
+        4,
+        |i, _| match i {
+            // Vault, one level down.
+            1 => vec![Activate],
+            3 => {
+                extra.set(true);
+                Vec::new()
+            }
+            _ => {
+                inside += 1;
+                Vec::new()
+            }
+        },
+    );
+    assert_eq!(app.navigator_depth(), 1);
+    assert!(inside > 0);
+}
+
+#[test]
+fn the_extra_button_denies_a_request_like_the_long_press() {
+    let (fido, mut app, mut platform) = asking(request(PromptKind::SignIn));
+    let extra = platform.input.2.clone();
+    drive(
+        &mut platform,
+        &mut app,
+        &mut LiveSync::default(),
+        None,
+        3,
+        |i, clock| {
+            if i == 2 {
+                clock.advance(INPUT_DELAY);
+                extra.set(true);
+            }
+            Vec::new()
+        },
+    );
+    let answers = fido.0.borrow().answers.clone();
+    assert_eq!(answers.into_iter().map(|a| a.1).collect::<Vec<_>>(), vec![PromptAnswer::Deny]);
+}
+
+#[test]
+fn a_tap_notice_shows_until_closed_or_eight_seconds_pass() {
+    for close in [true, false] {
+        let (fido, mut app, mut platform) = nfc_ready(true);
+        fido.0.borrow_mut().notice = Some(NfcNotice::NeedsNfcMode {
+            rp_id: "example.com".into(),
+        });
+        let mut during = 0;
+        drive(
+            &mut platform,
+            &mut app,
+            &mut LiveSync::default(),
+            None,
+            5,
+            |i, clock| match i {
+                3 if close => {
+                    clock.advance(INPUT_DELAY);
+                    vec![Back]
+                }
+                3 => {
+                    clock.advance(Duration::from_secs(9));
+                    Vec::new()
+                }
+                _ => {
+                    during = i;
+                    Vec::new()
+                }
+            },
+        );
+        assert_eq!(app.navigator_depth(), 1, "closed: {close}");
+        assert!(during > 0);
+        assert_eq!(fido.0.borrow().nfc_ends, u32::from(close));
     }
 }
 
@@ -631,8 +761,6 @@ fn screenshots() {
     vault.prompt.accounts[0].source = Source::Vault { item_id: None };
     let mut display_only = request(PromptKind::Register);
     display_only.prompt.user_name = None;
-    let mut armed = request(PromptKind::Register);
-    armed.prompt.arm_only = true;
     let mut low = request(PromptKind::SignIn);
     low.remaining = Duration::from_secs(5);
     let mut long_picker = picker(2);
@@ -656,7 +784,6 @@ fn screenshots() {
         ("picker", picker(3)),
         ("picker-long", long_picker),
         ("selection", request(PromptKind::Selection)),
-        ("nfc-arm", armed),
     ];
     for (name, pending) in &cases {
         dump_screen(&mut showing(pending), &format!("request-{name}"));
@@ -670,7 +797,34 @@ fn screenshots() {
     test_build.set_test_build(true);
     dump_screen(&mut test_build, "request-register-test-build");
 
-    let mut tap = App::new(320, 170, Vec::new());
-    tap.present_interrupt(tap_again_screen(Duration::from_secs(21)));
-    dump_screen(&mut tap, "request-tap-again");
+    let mut mode = App::new(320, 170, Vec::new());
+    mode.present_interrupt(nfc_mode_screen(Duration::from_secs(41)));
+    dump_screen(&mut mode, "nfc-mode");
+
+    let done = |operation, outcome, account: Option<&str>| {
+        NfcMessage::Tap(NfcNotice::Done {
+            operation,
+            outcome,
+            rp_id: LONG_SITE.to_owned(),
+            account: account.map(str::to_owned),
+        })
+    };
+    let messages = [
+        ("registered", done(NfcOperation::Register, NfcOutcome::Succeeded, Some("alex@example.com"))),
+        ("replaced", done(NfcOperation::ReplacePasskey, NfcOutcome::Succeeded, Some("alex@example.com"))),
+        ("signed-in", done(NfcOperation::SignIn, NfcOutcome::Succeeded, Some("a.very.long.user.name.that.goes.on.and.on@subsidiary.example.com"))),
+        ("already", done(NfcOperation::Register, NfcOutcome::AlreadyRegistered, Some("alex@example.com"))),
+        ("full", done(NfcOperation::Register, NfcOutcome::StorageFull, None)),
+        ("not-in-mode", NfcMessage::Tap(NfcNotice::NeedsNfcMode { rp_id: "example.com".into() })),
+        ("no-pin", NfcMessage::NoPin),
+        ("nfc-off", NfcMessage::NfcOff),
+    ];
+    for (name, message) in messages {
+        let mut app = App::new(320, 170, Vec::new());
+        app.present_interrupt(nfc_message_screen(message));
+        dump_screen(&mut app, &format!("nfc-{name}"));
+    }
+
+    let mut home = App::new(320, 170, Vec::new());
+    dump_screen(&mut home, "home-nfc-hint");
 }

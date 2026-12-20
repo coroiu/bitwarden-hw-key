@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use bhk_core::fido::{answer_pending, now_ms, FidoLink, PromptAnswer, Source};
+use bhk_core::fido::{answer_pending, now_ms, FidoLink, NfcNotice, PromptAnswer, Source};
 use fido_core::authenticator::Authenticator;
 use fido_core::ctaphid::{Ctaphid, Report, REPORT_LEN};
 use fido_core::nfc::Nfc;
@@ -198,6 +198,14 @@ fn reject(status: u16, message: impl Into<String>) -> Rejection {
     (status, message.into())
 }
 
+/// The body of `POST /api/nfc/mode`.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum ModeBody {
+    Start { pin: String },
+    End { end: bool },
+}
+
 /// The body of `POST /api/fido/decision`.
 #[derive(Deserialize)]
 #[serde(tag = "decision", rename_all = "lowercase", deny_unknown_fields)]
@@ -247,7 +255,7 @@ impl FidoEndpoints {
         };
         let mut port = self.port();
         if port.field && !on {
-            port.nfc.field_off(&mut lock(&self.fido), now_ms());
+            port.nfc.field_off();
         }
         port.field = on;
         Ok(json!({ "field": on }))
@@ -268,6 +276,32 @@ impl FidoEndpoints {
             return Err(reject(409, "NFC is switched off on the device"));
         }
         Ok(port.nfc.apdu(&mut authenticator, command, now_ms()))
+    }
+
+    /// `POST /api/nfc/mode`: `{"pin": "..."}` starts NFC mode through the same
+    /// [`FidoLink::start_nfc_mode`] the device's PIN screen uses, `{"end":
+    /// true}` ends it. The PIN entry itself is driven with `POST /api/nfc/key`
+    /// and `POST /api/input`.
+    ///
+    /// # Errors
+    ///
+    /// 403 without `--fido-test-approve`, 400 on a bad body, 409 if NFC mode
+    /// will not start (no PIN, wrong PIN, NFC off).
+    pub fn nfc_mode(&self, body: &[u8]) -> Result<Value, Rejection> {
+        if !self.test_approve {
+            return Err(reject(403, "start the emulator with --fido-test-approve"));
+        }
+        let body: ModeBody = serde_json::from_slice(body).map_err(|e| reject(400, e.to_string()))?;
+        let mut fido = Arc::clone(&self.fido);
+        match body {
+            ModeBody::Start { pin } => fido.start_nfc_mode(&pin).map_err(|e| reject(409, e.to_string()))?,
+            ModeBody::End { end } => {
+                if end {
+                    fido.end_nfc_mode();
+                }
+            }
+        }
+        Ok(json!({ "nfc_mode": fido.status().nfc_mode }))
     }
 
     /// `POST /api/fido/decision`: answers the pending prompt through the same
@@ -316,10 +350,10 @@ impl FidoEndpoints {
                 "user_name": prompt.user_name,
                 "accounts": accounts,
                 "needs_pin": prompt.needs_pin,
-                "arm_only": prompt.arm_only,
             })
         });
         let status = fido.status();
+        let last = lock(&self.fido).last_nfc_notice().map(notice_json);
         let credentials = fido.list_credentials();
         let device = credentials.iter().filter(|c| c.source == Source::Device).count();
         json!({
@@ -329,11 +363,27 @@ impl FidoEndpoints {
             "pin_set": status.pin_set,
             "pin_unlocked": status.pin_unlocked,
             "nfc_enabled": status.nfc_enabled,
-            "nfc_armed": status.nfc_armed,
+            "nfc_mode": status.nfc_mode,
+            "nfc_mode_remaining_ms": u64::try_from(status.nfc_mode_remaining.as_millis()).unwrap_or(u64::MAX),
+            "nfc_last": last,
             "nfc_field": field,
             "usb_mounted": status.usb_mounted,
             "test_approve": self.test_approve,
         })
+    }
+}
+
+/// What NFC last did, for the state endpoint.
+fn notice_json(notice: &NfcNotice) -> Value {
+    match notice {
+        NfcNotice::NeedsNfcMode { rp_id } => json!({ "kind": "needs_nfc_mode", "rp_id": rp_id }),
+        NfcNotice::Done { operation, outcome, rp_id, account } => json!({
+            "kind": "done",
+            "operation": format!("{operation:?}"),
+            "outcome": format!("{outcome:?}"),
+            "rp_id": rp_id,
+            "account": account,
+        }),
     }
 }
 
