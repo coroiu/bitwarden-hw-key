@@ -98,13 +98,13 @@ remote-verify = []
 # in firmware. See `src/nfc_task.rs`.
 nfc = ["dep:pn532-frame", "dep:iso-dep", "dep:fido-core", "dep:rand_core"]
 # Composite USB (CDC-ACM + FIDO HID) over USB-OTG, OFF by default: links the
-# `components/bhk_usb` C shim and declares it in `board::usb_otg_ffi`.
-# Without `usb-otg-spike` nothing starts it.
+# `components/bhk_usb` C shim, starts the device after board init and runs
+# device-link over its CDC interface. See `board::usb_composite` for safe mode.
 usb-otg = []
-# SPIKE (bead ai-bitwarden-hw-key-qqo.7): starts composite USB after board init
-# and runs device-link over its CDC interface. Falls back to USB-Serial-JTAG if
-# no host frame arrives. Never part of `default`.
-usb-otg-spike = ["usb-otg"]
+# For unattended hardware runs: also fall back to safe mode when the host sends
+# no device-link frame for 60 s after boot, or 10 min later on. Restarts a
+# healthy idle device, so never part of `default`.
+usb-otg-deadman = ["usb-otg"]
 
 # The C shim for composite USB. esp-idf-sys reads this only with
 # ESP_IDF_SYS_ROOT_CRATE=firmware (.cargo/config.toml), and it cannot make a

@@ -30,11 +30,11 @@
 //! more `EspLogger`, so no more raw text for *this crate's own*
 //! `log::info!`/`log::warn!`/`log::error!` calls.
 
-use crate::board::UsbSerialJtagLink;
+use crate::board::UsbLink;
 use device_link::{encode_frame, MessageType};
 use std::sync::{Arc, Mutex};
 
-/// Shared handle to the one [`UsbSerialJtagLink`] instance, so both this
+/// Shared handle to the one [`UsbLink`] instance, so both this
 /// logger and any other code that also needs to write to the same
 /// underlying driver (e.g. a harness's echo loop) serialize their writes
 /// through the same `Mutex` rather than each independently owning (and
@@ -49,7 +49,7 @@ use std::sync::{Arc, Mutex};
 /// build's logger install + serial-sync RX thread, which share this exact
 /// handle (there is only one `UsbSerialJtagLink` instance per process --
 /// see that module's "Exclusive ownership" doc comment).
-pub type SharedUsbLink = Arc<Mutex<UsbSerialJtagLink<'static>>>;
+pub type SharedUsbLink = Arc<Mutex<UsbLink<'static>>>;
 
 /// Installs [`FramedUsbLogger`] as the global `log` sink.
 ///

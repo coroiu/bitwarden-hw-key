@@ -7,6 +7,7 @@
 use std::convert::Infallible;
 use std::time::Instant;
 
+use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::{
     draw_target::DrawTargetExt,
     prelude::{Point, Primitive, Size},
@@ -143,6 +144,10 @@ fn draw_ble_glyph(link_state: HidLinkState, right_cursor: i32, title_mid_y: i32,
 const TEST_BANNER: &str = "TEST BUILD: remote approve";
 const TEST_BANNER_PADDING: u32 = 4;
 
+/// Drawn in the title bar while USB is in safe mode (see the firmware's
+/// `usb_composite`).
+const SAFE_USB_LABEL: &str = "SAFE USB";
+
 /// What a tick changed on screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Redraw {
@@ -164,20 +169,28 @@ pub(crate) fn union(a: Rectangle, b: Rectangle) -> Rectangle {
     }
 }
 
-/// Draws the test banner ending at `right`; returns the new right edge.
-fn draw_test_banner(right: i32, title: Rectangle, target: &mut FrameBuffer565) -> Result<i32, Infallible> {
+/// Draws a filled title-bar label ending at `right`; returns the new right
+/// edge.
+fn draw_title_label(
+    text: &str,
+    colors: (Rgb565, Rgb565),
+    right: i32,
+    title: Rectangle,
+    target: &mut FrameBuffer565,
+) -> Result<i32, Infallible> {
+    let (fill, ink) = colors;
     let font = font::hint();
-    let width = text_width(&font, TEST_BANNER) + 2 * TEST_BANNER_PADDING;
+    let width = text_width(&font, text) + 2 * TEST_BANNER_PADDING;
     let left = right - width as i32;
     Rectangle::new(Point::new(left, title.top_left.y + 1), Size::new(width, title.size.height.saturating_sub(2)))
-        .into_styled(PrimitiveStyle::with_fill(palette::STATUS_ERROR))
+        .into_styled(PrimitiveStyle::with_fill(fill))
         .draw(target)?;
     let _ = font.render_aligned(
-        TEST_BANNER,
+        text,
         Point::new(left + TEST_BANNER_PADDING as i32, title.top_left.y + title.size.height as i32 / 2),
         VerticalPosition::Center,
         HorizontalAlignment::Left,
-        FontColor::Transparent(palette::TEXT_PRIMARY),
+        FontColor::Transparent(ink),
         target,
     );
     Ok(left - TITLE_ELEMENT_GAP)
@@ -408,6 +421,7 @@ impl Screen {
         chrome: &ChromeLayout,
         target: &mut FrameBuffer565,
         test_build: bool,
+        safe_usb: bool,
     ) -> Result<(), Infallible> {
         chrome.title.into_styled(PrimitiveStyle::with_fill(palette::SURFACE)).draw(target)?;
 
@@ -490,7 +504,12 @@ impl Screen {
         // old un-clipped single-blob title draw this bead's description
         // calls out.
         if test_build {
-            right_cursor = draw_test_banner(right_cursor, chrome.title, target)?;
+            let colors = (palette::STATUS_ERROR, palette::TEXT_PRIMARY);
+            right_cursor = draw_title_label(TEST_BANNER, colors, right_cursor, chrome.title, target)?;
+        }
+        if safe_usb {
+            let colors = (palette::STATUS_WARNING, palette::BACKGROUND);
+            right_cursor = draw_title_label(SAFE_USB_LABEL, colors, right_cursor, chrome.title, target)?;
         }
 
         let title_clip_width = (right_cursor - title_text_x).max(0) as u32;
@@ -568,7 +587,7 @@ mod tests {
         screen.initialize_focus();
         let chrome = super::super::chrome::compute_chrome(Size::new(320, 170));
         let mut fb = FrameBuffer565::new(320, 170);
-        screen.render(&chrome, &mut fb, false).unwrap();
+        screen.render(&chrome, &mut fb, false, false).unwrap();
         // Title bar was filled with its background color.
         assert_eq!(fb.pixel(Point::new(0, 0)), palette::SURFACE);
     }
@@ -614,7 +633,7 @@ mod tests {
     fn any_pixel_near_the_right_title_edge(screen: &Screen, color: embedded_graphics::pixelcolor::Rgb565) -> bool {
         let chrome = super::super::chrome::compute_chrome(Size::new(320, 170));
         let mut fb = FrameBuffer565::new(320, 170);
-        screen.render(&chrome, &mut fb, false).unwrap();
+        screen.render(&chrome, &mut fb, false, false).unwrap();
         (300..320).any(|x| (0..super::super::chrome::TITLE_BAR_HEIGHT as i32).any(|y| fb.pixel(Point::new(x, y)) == color))
     }
 
@@ -643,6 +662,21 @@ mod tests {
             any_pixel_near_the_right_title_edge(&screen, palette::TEXT_SECONDARY),
             "a Disconnected link should paint the BLE glyph in TEXT_SECONDARY"
         );
+    }
+
+    #[test]
+    fn safe_usb_is_labelled_in_the_title_bar_only_when_set() {
+        let chrome = super::super::chrome::compute_chrome(Size::new(320, 170));
+        let labelled = |safe_usb| {
+            let mut fb = FrameBuffer565::new(320, 170);
+            list_screen(2).render(&chrome, &mut fb, false, safe_usb).unwrap();
+            (0..320).any(|x| {
+                (0..super::super::chrome::TITLE_BAR_HEIGHT as i32)
+                    .any(|y| fb.pixel(Point::new(x, y)) == palette::STATUS_WARNING)
+            })
+        };
+        assert!(labelled(true));
+        assert!(!labelled(false));
     }
 
     #[test]
