@@ -632,6 +632,9 @@ fn main() -> Result<(), EspError> {
         HardwareRng,
         bhk_core::fido::now_ms(),
     )));
+    // Serial commands can approve requests in this build: not for real keys.
+    #[cfg(feature = "remote-verify")]
+    fido.lock().unwrap_or_else(std::sync::PoisonError::into_inner).refuse_vault_passkeys();
     let mut storage = NvsStorage::new(nvs_partition)?;
     // Bead ai-bitwarden-hw-key-46o.3: see `open_vault_storage`'s doc comment.
     let vault_storage = open_vault_storage(&mut storage);

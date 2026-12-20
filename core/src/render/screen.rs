@@ -141,6 +141,7 @@ fn draw_ble_glyph(link_state: HidLinkState, right_cursor: i32, title_mid_y: i32,
 
 /// Drawn in the title bar of every screen of a build that lets the host
 /// approve security key requests.
+#[cfg(any(test, feature = "test-banner"))]
 const TEST_BANNER: &str = "TEST BUILD: remote approve";
 const TEST_BANNER_PADDING: u32 = 4;
 
@@ -503,6 +504,9 @@ impl Screen {
         // title can never bleed into the readout/status dot — retiring the
         // old un-clipped single-blob title draw this bead's description
         // calls out.
+        #[cfg(not(any(test, feature = "test-banner")))]
+        let _ = test_build;
+        #[cfg(any(test, feature = "test-banner"))]
         if test_build {
             let colors = (palette::STATUS_ERROR, palette::TEXT_PRIMARY);
             right_cursor = draw_title_label(TEST_BANNER, colors, right_cursor, chrome.title, target)?;

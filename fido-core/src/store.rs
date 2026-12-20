@@ -59,6 +59,8 @@ pub enum StoreError<E> {
     NotFound,
     /// The value could not be serialized.
     Encode,
+    /// The stored counters cannot be read, so none can safely be sent.
+    Unreadable,
     /// The underlying storage failed.
     Storage(E),
 }
@@ -69,6 +71,7 @@ impl<E: std::fmt::Debug> std::fmt::Display for StoreError<E> {
             Self::Full => f.write_str("credential store is full"),
             Self::NotFound => f.write_str("no such credential"),
             Self::Encode => f.write_str("could not serialize"),
+            Self::Unreadable => f.write_str("stored data is unreadable"),
             Self::Storage(e) => write!(f, "storage failed: {e:?}"),
         }
     }
@@ -304,16 +307,29 @@ impl<S: FidoStore> DeviceCredentialStore<S> {
         Ok(())
     }
 
+    /// Whether the last counter sent for a credential with a vault counter is
+    /// unknown. Sending a lower one looks like a cloned authenticator.
+    fn counter_lost(&self, vault_counter: Option<u32>) -> bool {
+        self.keep_uses && vault_counter.is_some_and(|vault| vault > 0)
+    }
+
     /// The signature counter to send with no user presence: the last one
-    /// sent, without recording anything.
-    pub(crate) fn current_counter(&self, credential_id: &[u8], vault_counter: Option<u32>) -> u32 {
-        vault_counter.map_or(0, |vault| {
+    /// sent, without recording anything. `None` if it is unknown.
+    pub(crate) fn current_counter(
+        &self,
+        credential_id: &[u8],
+        vault_counter: Option<u32>,
+    ) -> Option<u32> {
+        if self.counter_lost(vault_counter) {
+            return None;
+        }
+        Some(vault_counter.map_or(0, |vault| {
             let local = self
                 .uses
                 .get(&ByteBuf::from(credential_id))
                 .map_or(0, |u| u.counter);
             vault.max(local)
-        })
+        }))
     }
 
     /// Records an assertion and returns the signature counter to send.
@@ -326,6 +342,9 @@ impl<S: FidoStore> DeviceCredentialStore<S> {
         credential_id: &[u8],
         vault_counter: Option<u32>,
     ) -> Result<u32, StoreError<S::Error>> {
+        if self.counter_lost(vault_counter) {
+            return Err(StoreError::Unreadable);
+        }
         let key = ByteBuf::from(credential_id);
         let counter = vault_counter.map_or(0, |vault| {
             let local = self.uses.get(&key).map_or(0, |u| u.counter);

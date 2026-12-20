@@ -19,7 +19,8 @@ name = "desktop"
 path = "src/main.rs"
 
 [dependencies]
-bhk-core = { path = "../core" }
+# "test-banner": `--fido-test-approve` shows it.
+bhk-core = { path = "../core", features = ["test-banner"] }
 push-protocol = { path = "../push-protocol" }
 # The security key (`src/fido.rs`); `getrandom` provides `OsRng`.
 fido-core = { path = "../fido-core" }

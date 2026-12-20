@@ -637,3 +637,18 @@ fn a_later_deny_drops_an_approval() {
         assert!(!auth.is_armed(2), "{transport:?}");
     }
 }
+
+#[test]
+fn an_open_pin_window_gives_no_uv_without_presence() {
+    let mut auth = authenticator();
+    let (id, _) = register(&mut auth, 1);
+    auth.set_pin(PIN).unwrap();
+    auth.verify_pin(PIN, 2).unwrap();
+    let request = GetAssertionRequest {
+        allow: vec![id],
+        up: Some(false),
+        uv: Some(true),
+        ..GetAssertionRequest::new(RP)
+    };
+    assert_eq!(done(&mut auth, &request.to_bytes(), Transport::Usb, 3), NOT_APPROVED);
+}

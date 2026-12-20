@@ -209,6 +209,8 @@ pub struct Authenticator<S, R> {
     /// The host asked the user to be shown which device this is.
     wink: bool,
     timing: Option<Timing>,
+    /// See [`Authenticator::refuse_vault_passkeys`].
+    vault_refused: bool,
 }
 
 fn status_response(status: Status) -> Vec<u8> {
@@ -219,12 +221,14 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
     /// Loads whatever `storage` holds, with no vault passkeys.
     pub fn new(storage: S, rng: R, now_ms: u64) -> Self {
         let pin = DevicePin::load(&storage, now_ms);
-        let nfc_enabled = storage.get(NFC_KEY).map_or(true, |v| v != [0]);
+        // Anything but a stored "on" is off, an unreadable value included.
+        let nfc_enabled = storage.get(NFC_KEY).map_or(true, |v| v == [1]);
         Self {
             nfc_enabled,
             usb_mounted: false,
             wink: false,
             timing: None,
+            vault_refused: false,
             credentials: CredentialSet::new(DeviceCredentialStore::open(storage)),
             pin,
             rng,
@@ -243,7 +247,17 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
 
     /// Replaces the vault passkeys. Never touches device passkeys.
     pub fn set_vault_passkeys(&mut self, records: Vec<CredentialRecord>) {
+        if self.vault_refused {
+            return;
+        }
         self.credentials.set_vault_passkeys(records);
+    }
+
+    /// Keeps vault passkeys out for good, for a build in which the host can
+    /// approve requests.
+    pub fn refuse_vault_passkeys(&mut self) {
+        self.vault_refused = true;
+        self.credentials.set_vault_passkeys(Vec::new());
     }
 
     #[must_use]
@@ -569,14 +583,15 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         let first = *matches.first().ok_or(Status::NoCredentials)?;
 
         if !request.up {
-            let user_verified = request.uv;
-            if user_verified && !self.pin.is_unlocked(now_ms) {
+            // An open PIN window says someone entered the PIN earlier, not
+            // that they are here now.
+            if request.uv {
                 return Err(Status::OperationDenied);
             }
             let signing = Signing {
                 user_present: false,
-                user_verified,
-                counter: self.credentials.current_counter(first),
+                user_verified: false,
+                counter: self.credentials.current_counter(first).ok_or(Status::Other)?,
                 user_selected: false,
             };
             let started = Instant::now();

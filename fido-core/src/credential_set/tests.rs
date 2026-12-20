@@ -381,7 +381,14 @@ fn an_overlay_that_cannot_be_read_is_left_alone() {
     inner.map.insert("use".to_owned(), b"counters".to_vec());
     let mut store = DeviceCredentialStore::open(Failing(inner, vec!["use"]));
 
-    assert_eq!(store.record_use(&[1; 16], Some(3)).unwrap(), 4);
+    // A counter that may be behind is never sent; without one, 0 is right.
+    assert_eq!(
+        store.record_use(&[1; 16], Some(3)),
+        Err(StoreError::Unreadable)
+    );
+    assert_eq!(store.current_counter(&[1; 16], Some(3)), None);
+    assert_eq!(store.record_use(&[1; 16], Some(0)).unwrap(), 0);
+    assert_eq!(store.record_use(&[1; 16], None).unwrap(), 0);
     store.insert(record(1, "example.com", 1)).unwrap();
     store.delete(&[1; 16]).unwrap();
 

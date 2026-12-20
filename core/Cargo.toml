@@ -53,3 +53,6 @@ image = { version = "0.25.6", default-features = false, features = ["png"] }
 # points. Not meant to be a permanent feature -- revisit once the
 # refresh-rate investigation concludes.
 frame-timing = []
+# The "TEST BUILD" banner, for builds that let the host approve requests. A
+# feature so that other builds do not even carry the text.
+test-banner = []

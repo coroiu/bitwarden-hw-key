@@ -109,7 +109,7 @@ impl<S: FidoStore> CredentialSet<S> {
 
     /// The signature counter of `record` as of its last recorded assertion.
     #[must_use]
-    pub fn current_counter(&self, record: &CredentialRecord) -> u32 {
+    pub fn current_counter(&self, record: &CredentialRecord) -> Option<u32> {
         self.device
             .current_counter(&record.credential_id, vault_counter(record))
     }
