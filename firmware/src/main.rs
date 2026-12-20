@@ -490,6 +490,10 @@ fn main() -> Result<(), EspError> {
     );
     boot_guard::clear_crash_count_when_stable();
 
+    // Link proof only: composite USB is not started yet.
+    #[cfg(feature = "usb-otg")]
+    board::usb_otg_ffi::keep_linked();
+
     let display = St7789Surface::new(
         peripherals.lcd_spi,
         peripherals.lcd_sclk,

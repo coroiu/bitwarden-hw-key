@@ -18,6 +18,10 @@ build-std = ["std", "panic_abort"]
 MCU="esp32s3"
 # Note: this variable is not used by the pio builder (`cargo build --features pio`)
 ESP_IDF_VERSION = "v5.3.3"
+# The workspace is virtual, so esp-idf-sys needs to be told which crate's
+# `package.metadata.esp-idf-sys` to read (extra_components); without this it
+# only warns and silently builds no extra component.
+ESP_IDF_SYS_ROOT_CRATE = "firmware"
 LDPROXY_LINKER="xtensa-esp32s3-elf-gcc"
 
 # Custom partition table wiring (bead ai-bitwarden-hw-key-gty.8, M2 "Type it"

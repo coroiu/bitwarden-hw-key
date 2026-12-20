@@ -227,3 +227,9 @@ CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=n
 # hardware test hit (BLE's own allocations were part of what starved
 # internal RAM once advertising started).
 CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
+
+# Guard against any eFuse write (bead ai-bitwarden-hw-key-qqo.6): eFuses are
+# loaded into RAM at boot and every "burn" only changes that copy. eFuses are
+# never burned on this project. If this breaks boot or BLE on hardware, drop it
+# and record why.
+CONFIG_EFUSE_VIRTUAL=y
