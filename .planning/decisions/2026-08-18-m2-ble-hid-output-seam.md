@@ -1,6 +1,6 @@
 # M2 BLE HID Output Seam and NimBLE Integration
 
-**Status**: Accepted
+**Status**: Accepted (amended 2026-12-20: typing is no longer BLE-only, see [2026-12-20-usb-hid-keyboard.md](./2026-12-20-usb-hid-keyboard.md))
 **Date**: 2026-08-18
 **Milestone**: M2 (Type it)
 
