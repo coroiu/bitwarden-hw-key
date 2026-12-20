@@ -5,8 +5,10 @@
 //! [`Nfc::field_off`]. Nothing here blocks or does I/O. As with
 //! [`crate::ctaphid`], the [`Authenticator`] is borrowed per call.
 //!
-//! Only short APDUs are spoken (the PN532 carries at most 261 bytes in and
-//! 258 out). A long request arrives by command chaining (`CLA` bit `0x10`); a
+//! Both APDU encodings are spoken, as CTAP requires: Android selects with an
+//! extended length APDU first and falls back to U2F if that is refused. A
+//! command in extended length is answered whole, up to its `Le`. With short
+//! APDUs, a long request arrives by command chaining (`CLA` bit `0x10`) and a
 //! long response leaves in frames announced by `61xx` and fetched with
 //! `GET RESPONSE`.
 //!
@@ -25,11 +27,14 @@ use crate::store::FidoStore;
 /// The FIDO application identifier.
 pub const AID: [u8; 8] = [0xA0, 0x00, 0x00, 0x06, 0x47, 0x2F, 0x00, 0x01];
 
-/// Response data per frame unless [`Nfc::set_max_frame`] says otherwise.
+/// Response data per short frame unless [`Nfc::set_max_frame`] says otherwise.
 pub const DEFAULT_MAX_FRAME: usize = 240;
 
 /// The most data a short response APDU carries.
 const SHORT_MAX: usize = 256;
+
+/// The most data an extended response APDU carries.
+const EXTENDED_MAX: usize = 65_536;
 
 /// Answered to a successful `SELECT`.
 const VERSION: &[u8] = b"FIDO_2_0";
@@ -63,7 +68,7 @@ const SW_WRONG_P1P2: u16 = 0x6A86;
 const SW_UNKNOWN_INS: u16 = 0x6D00;
 const SW_UNKNOWN_CLA: u16 = 0x6E00;
 
-/// A parsed short command APDU.
+/// A parsed command APDU.
 struct Command<'a> {
     cla: u8,
     ins: u8,
@@ -72,6 +77,8 @@ struct Command<'a> {
     data: &'a [u8],
     /// The most response data the reader takes, if it said.
     le: Option<usize>,
+    /// The lengths were in extended form.
+    extended: bool,
 }
 
 impl<'a> Command<'a> {
@@ -80,11 +87,11 @@ impl<'a> Command<'a> {
             return None;
         };
         let expected = |le: u8| if le == 0 { SHORT_MAX } else { usize::from(le) };
+        let extended = matches!(body, [0, _, _, ..]);
         let (data, le) = match body {
             [] => (body, None),
             [le] => (&body[..0], Some(expected(*le))),
-            // A zero `Lc` here would start an extended APDU.
-            [0, ..] => return None,
+            [0, rest @ ..] => Self::extended_body(rest)?,
             [lc, rest @ ..] => {
                 let lc = usize::from(*lc);
                 match rest.len().checked_sub(lc)? {
@@ -101,7 +108,42 @@ impl<'a> Command<'a> {
             p2: *p2,
             data,
             le,
+            extended,
         })
+    }
+
+    /// The data and `Le` of an extended APDU, from after the leading zero.
+    fn extended_body(body: &[u8]) -> Option<(&[u8], Option<usize>)> {
+        let expected = |high: u8, low: u8| match u16::from_be_bytes([high, low]) {
+            0 => EXTENDED_MAX,
+            le => usize::from(le),
+        };
+        match body {
+            &[high, low] => Some((&body[..0], Some(expected(high, low)))),
+            [high, low, rest @ ..] => {
+                let lc = usize::from(u16::from_be_bytes([*high, *low]));
+                if lc == 0 {
+                    return None;
+                }
+                let data = rest.get(..lc)?;
+                match rest[lc..] {
+                    [] => Some((data, None)),
+                    [high, low] => Some((data, Some(expected(high, low)))),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The most response data one frame may carry, `short_frame` bounding the
+    /// short ones.
+    fn frame_limit(&self, short_frame: usize) -> usize {
+        if self.extended {
+            self.le.unwrap_or(EXTENDED_MAX)
+        } else {
+            self.le.unwrap_or(SHORT_MAX).min(short_frame)
+        }
     }
 }
 
@@ -154,7 +196,7 @@ impl Nfc {
         Self::default()
     }
 
-    /// Limits the response data per frame, clamped to what a short APDU can
+    /// Limits the response data per short frame, clamped to what a short APDU can
     /// carry (1 to 256 bytes).
     pub fn set_max_frame(&mut self, bytes: usize) {
         self.max_frame = bytes.clamp(1, SHORT_MAX);
@@ -199,7 +241,7 @@ impl Nfc {
         match command.ins {
             INS_SELECT => self.select(auth, &command, now_ms),
             _ if !self.selected => status_word(SW_CONDITIONS_NOT_SATISFIED),
-            INS_GET_RESPONSE => self.get_response(remainder, command.le),
+            INS_GET_RESPONSE => self.get_response(remainder, command.frame_limit(self.max_frame)),
             INS_CTAP_MSG => self.message(auth, &command, chain, chained, now_ms),
             _ => self.poll(auth, &command, now_ms),
         }
@@ -283,7 +325,7 @@ impl Nfc {
             auth.begin(&data, Transport::Nfc, now_ms)
         };
         match outcome {
-            Outcome::Done(response) => self.respond(response, command.le),
+            Outcome::Done(response) => self.respond(response, command.frame_limit(self.max_frame)),
             Outcome::Pending(prompt) => {
                 self.waiting = Some(prompt.id);
                 frame(&[STATUS_UPNEEDED], SW_KEEPALIVE)
@@ -316,23 +358,22 @@ impl Nfc {
             None => vec![Status::Other.code()],
         };
         self.waiting = None;
-        self.respond(response, command.le)
+        self.respond(response, command.frame_limit(self.max_frame))
     }
 
-    fn get_response(&mut self, remainder: Option<Remainder>, le: Option<usize>) -> Vec<u8> {
+    fn get_response(&mut self, remainder: Option<Remainder>, limit: usize) -> Vec<u8> {
         match remainder {
-            Some(remainder) => self.next_frame(remainder, le),
+            Some(remainder) => self.next_frame(remainder, limit),
             None => status_word(SW_CONDITIONS_NOT_SATISFIED),
         }
     }
 
-    fn respond(&mut self, data: Vec<u8>, le: Option<usize>) -> Vec<u8> {
-        self.next_frame(Remainder { data, sent: 0 }, le)
+    fn respond(&mut self, data: Vec<u8>, limit: usize) -> Vec<u8> {
+        self.next_frame(Remainder { data, sent: 0 }, limit)
     }
 
     /// The next frame of a response, keeping what does not fit.
-    fn next_frame(&mut self, mut remainder: Remainder, le: Option<usize>) -> Vec<u8> {
-        let limit = le.unwrap_or(SHORT_MAX).min(self.max_frame);
+    fn next_frame(&mut self, mut remainder: Remainder, limit: usize) -> Vec<u8> {
         let start = remainder.sent;
         let end = remainder.data.len().min(start + limit);
         let left = remainder.data.len() - end;

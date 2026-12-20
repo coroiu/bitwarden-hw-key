@@ -33,8 +33,13 @@ impl Describer {
                 INS_CTAP_MSG => {
                     ctap = true;
                     line.push_str(" NFCCTAP_MSG");
-                    // body is Lc then data.
-                    if let (false, Some(command)) = (self.chaining, body.get(1)) {
+                    // body is Lc then data; an extended Lc is 00 and two
+                    // bytes.
+                    let data = match body {
+                        [0, _, _, data @ ..] | [_, data @ ..] => data,
+                        [] => body,
+                    };
+                    if let (false, Some(command)) = (self.chaining, data.first()) {
                         let _ = write!(line, " ctap=0x{command:02x}");
                     }
                 }
@@ -73,6 +78,13 @@ mod tests {
             line,
             "C-APDU 80 10 00 00 len=7 NFCCTAP_MSG ctap=0x04 -> R-APDU len=4 status=0x00 sw=9000"
         );
+    }
+
+    #[test]
+    fn names_an_extended_get_info() {
+        let line =
+            Describer::default().exchange(&[0x80, 0x10, 0, 0, 0, 0, 1, 0x04, 0, 0], &[0x90, 0]);
+        assert!(line.contains("len=10 NFCCTAP_MSG ctap=0x04 "), "{line}");
     }
 
     #[test]
