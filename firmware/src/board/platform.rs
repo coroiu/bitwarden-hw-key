@@ -28,7 +28,13 @@ use super::fido_store::BoardFidoStore;
 use super::hw_rng::HardwareRng;
 use super::nvs_storage::NvsStorage;
 use super::power::BoardPowerControl;
-use super::vault_blob_storage::VaultBlobStorage;
+
+/// The stored vault's backend.
+#[cfg(not(feature = "fido-test-approve"))]
+pub type BoardVaultStorage = super::vault_blob_storage::VaultBlobStorage;
+/// A build the host can approve requests in never touches the stored vault.
+#[cfg(feature = "fido-test-approve")]
+pub type BoardVaultStorage = bhk_core::vault_persistence::NoPersistence;
 
 /// The one authenticator, shared by the UI and the FIDO transports.
 pub type BoardFido = fido_core::Shared<BoardFidoStore, HardwareRng>;
@@ -42,7 +48,7 @@ pub struct BoardPlatform<D: DisplaySurface, I: InputSource> {
     /// a genuinely separate field from `storage` above, backed by its own
     /// dedicated raw partition rather than aliasing the shared NVS one —
     /// see [`VaultBlobStorage`]'s doc comment.
-    vault_storage: VaultBlobStorage,
+    vault_storage: BoardVaultStorage,
     /// The `KeyboardOutput` capability. Concrete (not a third generic
     /// parameter like `D`/`I`), mirroring `clock`/`storage` above.
     /// [`BleHidKeyboard`] is the real BLE HID actuator (bead
@@ -66,7 +72,7 @@ impl<D: DisplaySurface, I: InputSource> BoardPlatform<D, I> {
     /// `?`) as unrecoverable boot failures rather than something this
     /// board adapter can degrade gracefully around.
     #[must_use]
-    pub fn new(display: D, input: I, storage: NvsStorage, vault_storage: VaultBlobStorage, power: BoardPowerControl, fido: BoardFido, ble: bool) -> Self {
+    pub fn new(display: D, input: I, storage: NvsStorage, vault_storage: BoardVaultStorage, power: BoardPowerControl, fido: BoardFido, ble: bool) -> Self {
         let keyboard = if ble {
             BleHidKeyboard::new().expect("failed to initialize the BLE HID keyboard actuator")
         } else {
@@ -86,9 +92,9 @@ impl<D: DisplaySurface, I: InputSource> Platform for BoardPlatform<D, I> {
     type Fido = BoardFido;
     /// Bead `ai-bitwarden-hw-key-46o.3`: a real raw-partition-backed
     /// store, no longer aliasing `Storage`/`NvsStorage` (see
-    /// `vault_storage`'s doc comment below and [`VaultBlobStorage`]'s own
-    /// module doc for the full design).
-    type VaultStorage = VaultBlobStorage;
+    /// `vault_storage`'s doc comment below and `vault_blob_storage`'s module
+    /// doc for the full design). See [`BoardVaultStorage`] for test builds.
+    type VaultStorage = BoardVaultStorage;
 
     fn display(&mut self) -> &mut Self::Display {
         &mut self.display
@@ -106,7 +112,7 @@ impl<D: DisplaySurface, I: InputSource> Platform for BoardPlatform<D, I> {
         &mut self.storage
     }
 
-    /// Returns the dedicated `VaultBlobStorage` field — genuinely
+    /// Returns the dedicated [`BoardVaultStorage`] field — genuinely
     /// separate from `storage()`'s `NvsStorage` since bead
     /// `ai-bitwarden-hw-key-46o.3` (see that type's doc comment for why
     /// the vault blob moved off the shared NVS partition).

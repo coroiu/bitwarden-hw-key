@@ -211,6 +211,13 @@ pub enum FidoTestDecision {
     Deny,
 }
 
+/// Starts the outcome in the `Log` line a device writes for each
+/// [`MessageType::FidoTestDecision`]; there is no reply message.
+pub const FIDO_TEST_LOG_PREFIX: &str = "fido-test: ";
+
+/// The outcome after [`FIDO_TEST_LOG_PREFIX`] when the decision was applied.
+pub const FIDO_TEST_APPLIED: &str = "applied";
+
 /// Device -> Host, CBOR payload of [`MessageType::SyncNack`]: sync failed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncNack {

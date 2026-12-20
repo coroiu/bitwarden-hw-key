@@ -312,6 +312,19 @@ impl FidoLink for NoFido {
     fn set_vault_passkeys(&mut self, _items: &[VaultItem]) {}
 }
 
+/// Answers whatever prompt is pending right now, through the same
+/// [`FidoLink::resolve`] the device's screens use. For test builds that let a
+/// host stand in for the press.
+///
+/// # Errors
+///
+/// [`FidoError::NoSuchPrompt`] if nothing is pending, otherwise as
+/// [`FidoLink::resolve`].
+pub fn answer_pending<F: FidoLink>(link: &mut F, answer: PromptAnswer) -> Result<(), FidoError> {
+    let pending = link.pending_prompt().ok_or(FidoError::NoSuchPrompt)?;
+    link.resolve(pending.prompt.id, answer)
+}
+
 /// The authenticator records of every passkey in `items`. The same passkey in
 /// a second item (a cloned login) is left out: the first is the one that would
 /// be used anyway.

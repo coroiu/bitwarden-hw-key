@@ -618,3 +618,25 @@ fn a_cloned_login_offers_its_passkey_once() {
         fido_core::credential::Source::Vault { item_id: Some(id) } if *id == original.id.to_string()
     ));
 }
+
+#[test]
+fn a_host_answer_goes_through_the_same_consent_path_as_a_press() {
+    let mut link = real(MemStore::default());
+    assert_eq!(answer_pending(&mut link, approve(None)), Err(FidoError::NoSuchPrompt));
+
+    link.set_pin("2468").unwrap();
+    link.lock_pin();
+    begin(&link, "example.com", true);
+    assert_eq!(answer_pending(&mut link, approve(None)), Err(FidoError::PinRequired));
+    assert!(matches!(answer_pending(&mut link, approve(Some("1111"))), Err(FidoError::Pin(_))));
+    assert!(link.pending_prompt().is_some(), "a refused answer leaves the prompt up");
+    assert!(link.list_credentials().is_empty());
+
+    assert_eq!(answer_pending(&mut link, approve(Some("2468"))), Ok(()));
+    assert!(link.pending_prompt().is_none());
+    assert_eq!(link.list_credentials().len(), 1);
+
+    begin(&link, "other.example", false);
+    assert_eq!(answer_pending(&mut link, PromptAnswer::Deny), Ok(()));
+    assert_eq!(link.list_credentials().len(), 1);
+}

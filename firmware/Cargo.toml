@@ -93,6 +93,12 @@ usb-link-echo = []
 # `usb-link-echo` is not a meaningful configuration (mirrors those two
 # features' own "not meaningful together" notes elsewhere in this file).
 remote-verify = ["bhk-core/test-banner"]
+# TEST ONLY (M3-33), OFF by default, never part of `default`: the host answers
+# FIDO prompts over device-link (`devctl fido-decision`), and every screen
+# shows the test banner. Because no press is needed, such a build never reads
+# or writes the stored vault (a pushed one lives in RAM only) and keeps device
+# passkeys in the `fido-test` NVS namespace.
+fido-test-approve = ["bhk-core/test-banner"]
 # NFC FIDO (M3-40), OFF by default until M3-43: the PN532 as an ISO14443-4A
 # card on its own thread, answering CTAP2 through `fido-core`. ISO-DEP is done
 # in firmware. See `src/nfc_task.rs`.

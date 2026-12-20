@@ -78,7 +78,7 @@ use bhk_core::{run, App, IdlePowerSetting};
 // the one-shot stale-NVS-key cleanup call below (`storage.remove(...)`) --
 // `NvsStorage` implements the trait but doesn't inherently expose its
 // methods without it in scope.
-#[cfg(not(feature = "usb-link-echo"))]
+#[cfg(not(any(feature = "usb-link-echo", feature = "fido-test-approve")))]
 use bhk_core::platform::Storage;
 // For `vault_storage()`, to load the vault once the platform owns it.
 #[cfg(not(any(feature = "usb-link-echo", feature = "demo-seed")))]
@@ -89,9 +89,11 @@ use esp_idf_svc::sys::EspError;
 
 #[cfg(not(feature = "usb-link-echo"))]
 use crate::board::{
-    BoardPeripherals, BoardPlatform, BoardPowerControl, NvsStorage, RotaryEncoderInput, St7789Surface, VaultBlobStorage, DISPLAY_HEIGHT,
+    BoardPeripherals, BoardPlatform, BoardPowerControl, NvsStorage, RotaryEncoderInput, St7789Surface, DISPLAY_HEIGHT,
     DISPLAY_WIDTH,
 };
+#[cfg(not(feature = "usb-link-echo"))]
+use crate::board::BoardVaultStorage;
 
 // The serial link (WS3b, bead ai-bitwarden-hw-key-2ox.3) is part of every
 // build but the `usb-link-echo` harness, `demo-seed` included: without its
@@ -287,13 +289,13 @@ fn to_wire_passkey(passkey: &bhk_core::VaultPasskey) -> device_link::Passkey {
 /// `partitions.csv` missing bead ai-bitwarden-hw-key-46o.2's entry), not
 /// something to silently degrade around, mirroring how `main` already
 /// treats other failed hardware/config init as a boot failure.
-#[cfg(not(feature = "usb-link-echo"))]
-fn open_vault_storage(storage: &mut NvsStorage) -> VaultBlobStorage {
+#[cfg(not(any(feature = "usb-link-echo", feature = "fido-test-approve")))]
+fn open_vault_storage(storage: &mut NvsStorage) -> BoardVaultStorage {
     if let Err(e) = storage.remove(bhk_core::vault_persistence::VAULT_STORAGE_KEY) {
         log::warn!("failed to remove stale NVS '{}' key: {e:?}", bhk_core::vault_persistence::VAULT_STORAGE_KEY);
     }
 
-    let mut vault_storage = VaultBlobStorage::new().expect(
+    let mut vault_storage = BoardVaultStorage::new().expect(
         "failed to open the 'vault' partition -- see VaultBlobStorage::new's docs (bead ai-bitwarden-hw-key-46o.3): likely built/flashed against a partitions.csv missing the 46o.2 'vault' entry",
     );
 
@@ -304,6 +306,14 @@ fn open_vault_storage(storage: &mut NvsStorage) -> VaultBlobStorage {
     }
 
     vault_storage
+}
+
+/// The `fido-test-approve` stand-in: the stored vault is left as it is,
+/// neither opened, scrubbed, loaded nor written.
+#[cfg(all(feature = "fido-test-approve", not(feature = "usb-link-echo")))]
+fn open_vault_storage(_storage: &mut NvsStorage) -> BoardVaultStorage {
+    log::warn!("fido-test-approve: the stored vault is not used; a synced vault stays in RAM");
+    bhk_core::vault_persistence::NoPersistence
 }
 
 /// Set when nothing can be saved this boot: a sync then goes unanswered rather
@@ -392,7 +402,8 @@ fn write_reply_with_retry(link: &framed_log::SharedUsbLink, frame: &[u8]) {
 /// - `FramebufferRequest` -> ignored: capture is deferred (bead
 ///   ai-bitwarden-hw-key-zmu) after reboot-looping real hardware, and a
 ///   request for it must never be able to crash the device
-/// - `FidoTestDecision` -> ignored (never logged: it carries the PIN)
+/// - `FidoTestDecision` -> `board::fido_test` (`fido-test-approve` only),
+///   otherwise ignored; never logged, it carries the PIN
 /// - anything else -> `receiver.handle_frame` (the sync protocol)
 ///
 /// `receiver.tick` drives the sync timeout on every pass, read or no read.
@@ -408,6 +419,7 @@ fn serial_sync_rx_loop(
     mut receiver: SerialSyncReceiver,
     link: framed_log::SharedUsbLink,
     #[cfg(feature = "remote-verify")] injected: Arc<Mutex<VecDeque<NavIntent>>>,
+    #[cfg(feature = "fido-test-approve")] fido: Option<board::platform::BoardFido>,
 ) -> ! {
     // 2048, not 512 (ai-bitwarden-hw-key-1u9): matches
     // `board::usb_serial_link::RX_BUFFER_SIZE`'s reasoning -- one read can
@@ -467,8 +479,11 @@ fn serial_sync_rx_loop(
                     MessageType::FramebufferRequest => {
                         log::info!("serial-sync RX: framebuffer capture is deferred (ai-bitwarden-hw-key-zmu), ignoring");
                     }
+                    #[cfg(feature = "fido-test-approve")]
+                    MessageType::FidoTestDecision => board::fido_test::decision_handler(&frame.payload, fido.as_ref()),
+                    #[cfg(not(feature = "fido-test-approve"))]
                     MessageType::FidoTestDecision => {
-                        log::info!("serial-sync RX: FidoTestDecision ignored in this build");
+                        log::info!("{}ignored in this build", device_link::FIDO_TEST_LOG_PREFIX);
                     }
                     _ => {
                         if let Some(reply) = receiver.handle_frame(&frame, Instant::now()) {
@@ -495,6 +510,7 @@ fn spawn_serial_sync_rx(
     receiver: SerialSyncReceiver,
     link: framed_log::SharedUsbLink,
     #[cfg(feature = "remote-verify")] injected: Arc<Mutex<VecDeque<NavIntent>>>,
+    #[cfg(feature = "fido-test-approve")] fido: Option<board::platform::BoardFido>,
 ) -> bool {
     // Generous stack (bead ai-bitwarden-hw-key-1k8): CBOR decode is deep.
     let spawned = std::thread::Builder::new().name("serial-sync-rx".into()).stack_size(48 * 1024).spawn(move || {
@@ -503,6 +519,8 @@ fn spawn_serial_sync_rx(
             link,
             #[cfg(feature = "remote-verify")]
             injected,
+            #[cfg(feature = "fido-test-approve")]
+            fido,
         )
     });
     if let Err(e) = &spawned {
@@ -635,6 +653,8 @@ fn main() -> Result<(), EspError> {
                     link,
                     #[cfg(feature = "remote-verify")]
                     Arc::default(),
+                    #[cfg(feature = "fido-test-approve")]
+                    None,
                 );
             }
             board::nvs_recovery::run(display, input, error)
@@ -665,7 +685,9 @@ fn main() -> Result<(), EspError> {
         bhk_core::fido::now_ms(),
     )));
     // Serial commands can approve requests in this build: not for real keys.
-    #[cfg(feature = "remote-verify")]
+    // Under `fido-test-approve` the stored vault is never loaded, so whatever
+    // vault passkeys exist were pushed by the host and may be used.
+    #[cfg(all(feature = "remote-verify", not(feature = "fido-test-approve")))]
     fido.lock().unwrap_or_else(std::sync::PoisonError::into_inner).refuse_vault_passkeys();
     let mut storage = NvsStorage::new(nvs_partition)?;
     // Bead ai-bitwarden-hw-key-46o.3: see `open_vault_storage`'s doc comment.
@@ -699,6 +721,8 @@ fn main() -> Result<(), EspError> {
     #[cfg(not(feature = "demo-seed"))]
     let mut vault_seed = vault.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 
+    #[cfg(feature = "fido-test-approve")]
+    let test_fido = Some(Arc::clone(&fido));
     // `Some` only if something is reading the link.
     #[cfg_attr(not(feature = "usb-otg"), allow(unused_variables))]
     let served_link = shared_usb_link.filter(|link| {
@@ -707,6 +731,8 @@ fn main() -> Result<(), EspError> {
             Arc::clone(link),
             #[cfg(feature = "remote-verify")]
             injected,
+            #[cfg(feature = "fido-test-approve")]
+            test_fido,
         )
     });
     mem_report::stage("serial RX thread");
@@ -794,8 +820,9 @@ fn main() -> Result<(), EspError> {
     // comment) -- this is the one-time boot seed; `run` reads/persists it
     // live from here on (see that module's doc comment).
     app.set_idle_power(idle_power);
-    // Serial commands can press buttons in this build: say so on every screen.
-    #[cfg(feature = "remote-verify")]
+    // Serial commands can press buttons or answer FIDO prompts in this build:
+    // say so on every screen.
+    #[cfg(any(feature = "remote-verify", feature = "fido-test-approve"))]
     app.set_test_build(true);
 
     // The PHY switch is the last init step: everything above (NFC included)

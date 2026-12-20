@@ -5,10 +5,16 @@ use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
 use device_link::usb::{COMPOSITE_PID, ESPRESSIF_VID, USJ_PID};
-use device_link::{encode_frame, from_cbor, to_cbor, Decoder, DeviceDescriptor, Frame, MessageType, RebootTarget};
+use device_link::{
+    encode_frame, from_cbor, to_cbor, Decoder, DeviceDescriptor, FidoTestDecision, Frame, MessageType, RebootTarget,
+    FIDO_TEST_APPLIED, FIDO_TEST_LOG_PREFIX,
+};
 use serialport::{SerialPort, SerialPortType};
 
 use crate::rom;
+
+/// How long a FIDO decision waits: approving signs before the device answers.
+const DECISION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a `Ping` or `Reboot` waits for its reply.
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -77,13 +83,47 @@ pub fn open(port: &str) -> Result<Box<dyn SerialPort>, String> {
 
 /// Writes one frame, then reads until a frame of type `reply` arrives.
 fn exchange(port: &str, request: MessageType, payload: &[u8], reply: MessageType) -> Result<Frame, String> {
+    exchange_until(port, request, payload, REPLY_TIMEOUT, |frame| (frame.msg_type == reply).then_some(frame))
+        .and_then(|found| found.ok_or_else(|| format!("no {reply:?} from {port} within {REPLY_TIMEOUT:?}")))
+}
+
+/// Sends a FIDO test decision and reads the device's log for its outcome.
+pub fn fido_decision(port: &str, decision: &FidoTestDecision) -> Result<(), String> {
+    let payload = to_cbor(decision).map_err(|e| e.to_string())?;
+    let outcome = exchange_until(port, MessageType::FidoTestDecision, &payload, DECISION_TIMEOUT, |frame| {
+        (frame.msg_type == MessageType::Log)
+            .then(|| decision_outcome(&String::from_utf8_lossy(&frame.payload)))
+            .flatten()
+    })?;
+    outcome.unwrap_or_else(|| Err(format!("{port} did not report an outcome within {DECISION_TIMEOUT:?}")))
+}
+
+/// `None` for a log line that is not about a decision.
+fn decision_outcome(line: &str) -> Option<Result<(), String>> {
+    let (_, outcome) = line.split_once(FIDO_TEST_LOG_PREFIX)?;
+    Some(if outcome == FIDO_TEST_APPLIED {
+        Ok(())
+    } else {
+        Err(outcome.to_string())
+    })
+}
+
+/// Writes one frame, then reads until `found` accepts a frame; `None` if none
+/// did within `timeout`.
+fn exchange_until<T>(
+    port: &str,
+    request: MessageType,
+    payload: &[u8],
+    timeout: Duration,
+    mut found: impl FnMut(Frame) -> Option<T>,
+) -> Result<Option<T>, String> {
     let mut serial = open(port)?;
     let bytes = encode_frame(request, 0, payload).map_err(|e| format!("cannot frame {request:?}: {e:?}"))?;
     serial
         .write_all(&bytes)
         .map_err(|e| format!("cannot write to {port}: {e}"))?;
 
-    let deadline = Instant::now() + REPLY_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let mut decoder = Decoder::new();
     let mut buf = [0u8; 1024];
     while Instant::now() < deadline {
@@ -93,14 +133,13 @@ fn exchange(port: &str, request: MessageType, payload: &[u8], reply: MessageType
             Err(e) => return Err(format!("cannot read from {port}: {e}")),
         }
         while let Some(result) = decoder.poll() {
-            match result {
-                Ok(frame) if frame.msg_type == reply => return Ok(frame),
-                // Log frames, boot text and other noise.
-                _ => {}
+            // Other frames, boot text and other noise are skipped.
+            if let Some(value) = result.ok().and_then(&mut found) {
+                return Ok(Some(value));
             }
         }
     }
-    Err(format!("no {reply:?} from {port} within {REPLY_TIMEOUT:?}"))
+    Ok(None)
 }
 
 impl Devices for SerialDevices {
@@ -145,6 +184,20 @@ impl Devices for SerialDevices {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decision_outcomes_are_read_from_log_lines() {
+        assert_eq!(decision_outcome("INFO a::b: fido-test: applied"), Some(Ok(())));
+        assert_eq!(
+            decision_outcome("WARN a::b: fido-test: refused: no such prompt is pending"),
+            Some(Err("refused: no such prompt is pending".to_string()))
+        );
+        assert_eq!(
+            decision_outcome("INFO a::b: fido-test: ignored in this build"),
+            Some(Err("ignored in this build".to_string()))
+        );
+        assert_eq!(decision_outcome("INFO a::b: something else"), None);
+    }
 
     #[test]
     fn only_espressif_call_out_ports_are_device_ports() {

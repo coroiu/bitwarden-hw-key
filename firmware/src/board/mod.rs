@@ -40,6 +40,9 @@ pub mod boot_guard;
 pub mod clock;
 // The security key's NVS store, and its USB transport.
 pub mod fido_store;
+// Host-side answers to FIDO prompts, test builds only.
+#[cfg(all(feature = "fido-test-approve", not(feature = "usb-link-echo")))]
+pub mod fido_test;
 #[cfg(all(feature = "usb-otg", not(feature = "usb-link-echo")))]
 pub mod fido_usb;
 pub mod framed_log;
@@ -76,6 +79,7 @@ pub mod usb_serial_link;
 // The dedicated large-capacity `VaultStorage` capability (epic
 // ai-bitwarden-hw-key-46o, bead 46o.3) -- see the module's own doc
 // comment for why the vault blob moved off the shared NVS partition.
+#[cfg(not(feature = "fido-test-approve"))]
 pub mod vault_blob_storage;
 
 // Only re-exported at this level if `main.rs` names it directly. This is a
@@ -97,4 +101,4 @@ pub use st7789_surface::St7789Surface;
 // default (non-harness) `main`'s real serial-sync RX thread wiring.
 pub use usb_link::UsbLink;
 pub use usb_serial_link::UsbSerialJtagLink;
-pub use vault_blob_storage::VaultBlobStorage;
+pub use platform::BoardVaultStorage;
