@@ -4,6 +4,7 @@
 //!
 //! - `c00` .. `c49`: one [`CredentialRecord`] per slot;
 //! - `meta`: the next sequence number;
+//! - `pin`: the device PIN record (see [`crate::pin`]);
 //! - `use`: per credential ID, when it was last used and its local signature
 //!   counter. This also covers vault-sourced credentials, which are otherwise
 //!   never written.
@@ -94,12 +95,12 @@ fn slot_key(index: usize) -> String {
     format!("c{index:02}")
 }
 
-fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
     let envelope: Versioned<T> = ciborium::from_reader(bytes).ok()?;
     (envelope.version == VERSION).then_some(envelope.data)
 }
 
-fn save<S: FidoStore, T: Serialize>(
+pub(crate) fn save<S: FidoStore, T: Serialize>(
     storage: &mut S,
     key: &str,
     data: T,
