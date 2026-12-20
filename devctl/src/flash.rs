@@ -57,6 +57,10 @@ pub fn select_port(ports: &[Port], requested: Option<&str>) -> Result<Port, Stri
     }
 }
 
+fn cleared(was: u32) -> String {
+    format!("force-download bit is clear (RTC_CNTL_OPTION1_REG was {was:#010x})")
+}
+
 /// Flashes `options.elf` and returns what the new build reports.
 pub fn flash(
     devices: &mut impl Devices,
@@ -68,19 +72,32 @@ pub fn flash(
 
     // espflash cannot reset the composite device: only the app can leave it.
     let composite = !port.is_usj();
+    let mut rebooted = false;
     if options.reboot || composite {
-        let (next, rebooted) = enter_download_mode(devices, port, options, log)?;
-        port = next;
-        if rebooted {
-            // The ROM never clears the force-download bit, so without this the
-            // reset after flashing lands in download mode again. espflash
-            // must still reset the chip itself (`--before usb-reset`):
-            // flashing the already listening loader with `no-reset` left the
-            // board in download mode even with the bit clear.
-            let was = devices.clear_download_bit(&port.name)?;
-            log(&format!("cleared force-download bit (RTC_CNTL_OPTION1_REG was {was:#010x})"));
-        } else if composite {
-            return Err("the composite device can only be flashed after it reboots into download mode".to_string());
+        (port, rebooted) = enter_download_mode(devices, port, options, log)?;
+    }
+
+    // The ROM never clears the force-download bit, so while it is set the
+    // reset after flashing lands in download mode again. espflash must still
+    // reset the chip itself (`--before usb-reset`): flashing the already
+    // listening loader with `no-reset` left the board in download mode even
+    // with the bit clear.
+    if rebooted {
+        let was = devices
+            .clear_download_bit(&port.name)?
+            .ok_or("the device is in download mode, but its ROM loader does not answer")?;
+        log(&cleared(was));
+    } else if composite {
+        return Err(
+            "the composite device did not reboot into download mode; hold the encoder button while tapping RESET, \
+             then flash again"
+                .to_string(),
+        );
+    } else if devices.ping(&port.name).is_none() {
+        // Possibly stuck in download mode by an earlier `Reboot download`.
+        match devices.clear_download_bit(&port.name)? {
+            Some(was) => log(&cleared(was)),
+            None => log("no app and no ROM loader answering; leaving the reset to espflash"),
         }
     }
 
@@ -123,7 +140,7 @@ pub fn flash(
 
 /// If the app on `port` answers, reboots it into download mode and returns the
 /// port it then appears as, and `true`. A silent port, or firmware too old to
-/// acknowledge, is left for `espflash` to reset.
+/// acknowledge, stays on `port` and gets `false`.
 fn enter_download_mode(
     devices: &mut impl Devices,
     port: Port,
@@ -131,7 +148,7 @@ fn enter_download_mode(
     log: &mut impl FnMut(&str),
 ) -> Result<(Port, bool), String> {
     let Some(app) = devices.ping(&port.name) else {
-        log("no app answering (download mode already?); leaving the reset to espflash");
+        log("no app answering (download mode already?); not rebooting");
         return Ok((port, false));
     };
     log(&format!(
@@ -139,7 +156,7 @@ fn enter_download_mode(
         app.build_id
     ));
     if let Err(e) = devices.reboot(&port.name, RebootTarget::Download) {
-        log(&format!("{e}; leaving the reset to espflash"));
+        log(&format!("{e}; not rebooting"));
         return Ok((port, false));
     }
 

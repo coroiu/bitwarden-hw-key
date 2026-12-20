@@ -44,6 +44,8 @@
 //! per-adapter unverified assumptions.
 
 mod board;
+#[cfg(all(feature = "nfc", not(feature = "usb-link-echo")))]
+mod nfc_task;
 
 // `SyncSource`: needed whenever `usb-link-echo` is off (the default
 // `main`'s call to `SerialSyncSource::sync()` -- the trait must be in
@@ -534,7 +536,6 @@ fn main() -> Result<(), EspError> {
     board::usb_otg_ffi::stop_to_jtag();
 
     let peripherals = BoardPeripherals::take()?;
-
     // Before the first `log::` call: see `install_framed_log`.
     let shared_usb_link = install_framed_log(peripherals.usb_serial, peripherals.usb_d_minus, peripherals.usb_d_plus);
 
@@ -730,6 +731,15 @@ fn main() -> Result<(), EspError> {
     // live from here on (see that module's doc comment).
     app.set_idle_power(idle_power);
 
+    // After the RX thread and BLE, so they get their internal RAM first:
+    // spawned before them, the RX thread's 48 KiB stack no longer fits.
+    // The display has raised GPIO15 (peripheral power) by now.
+    #[cfg(feature = "nfc")]
+    nfc_task::spawn(peripherals.nfc, nfc_task::standalone_authenticator());
+
+    // The PHY switch is the last init step: everything above (NFC included)
+    // allocates as it does in a build without composite USB, and can still be
+    // reached over USB-Serial-JTAG if it fails.
     #[cfg(feature = "usb-otg-spike")]
     {
         use crate::board::usb_otg_spike;

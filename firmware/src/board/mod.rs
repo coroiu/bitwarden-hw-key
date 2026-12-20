@@ -39,6 +39,8 @@ pub mod board_config;
 pub mod boot_guard;
 pub mod clock;
 pub mod framed_log;
+#[cfg(feature = "nfc")]
+pub mod nfc_pn532;
 pub mod nvs_storage;
 pub mod platform;
 // The `PowerControl` capability's real ESP32-S3 actuator (epic

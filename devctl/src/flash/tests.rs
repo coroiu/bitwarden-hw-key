@@ -33,6 +33,8 @@ struct Board {
     /// Ports whose force-download bit was cleared, in order.
     cleared: Vec<String>,
     clear_fails: bool,
+    /// Whether a ROM loader answers on a silent port.
+    loader_answers: bool,
     clock: Duration,
 }
 
@@ -48,6 +50,7 @@ impl Board {
             espflash_fails: false,
             cleared: Vec::new(),
             clear_fails: false,
+            loader_answers: true,
             clock: Duration::ZERO,
         }))
     }
@@ -101,15 +104,18 @@ impl Devices for FakeDevices {
         Ok(())
     }
 
-    fn clear_download_bit(&mut self, port: &str) -> Result<u32, String> {
+    fn clear_download_bit(&mut self, port: &str) -> Result<Option<u32>, String> {
         let mut board = self.0.borrow_mut();
         assert_eq!(board.mode, Mode::Download);
         assert!(board.espflash_runs.is_empty(), "cleared before flashing");
         if board.clear_fails {
             return Err("no reply from the ROM loader".to_string());
         }
+        if !board.loader_answers {
+            return Ok(None);
+        }
         board.cleared.push(port.to_string());
-        Ok(1)
+        Ok(Some(1))
     }
 
     fn now(&mut self) -> Duration {
@@ -330,4 +336,30 @@ fn several_devices_need_an_explicit_port() {
     assert!(select_port(&ports, None).unwrap_err().contains("a, b"));
     assert_eq!(select_port(&ports, Some("b")).unwrap().name, "b");
     assert!(select_port(&ports, Some("c")).is_err());
+}
+
+#[test]
+fn a_board_left_in_download_mode_has_the_bit_cleared_before_flashing() {
+    for reboot in [false, true] {
+        let board = Board::new(Mode::Download);
+        let options = FlashOptions {
+            reboot,
+            before: "usb-reset".to_string(),
+            ..options()
+        };
+        run(&board, &options).unwrap();
+        let board = board.borrow();
+        assert!(board.reboots.is_empty());
+        assert_eq!(board.cleared, ["usj0"]);
+        assert_eq!(board.espflash_runs.len(), 1);
+    }
+}
+
+#[test]
+fn a_silent_port_without_a_rom_loader_is_still_flashed() {
+    let board = Board::new(Mode::Download);
+    board.borrow_mut().loader_answers = false;
+    run(&board, &options()).unwrap();
+    assert!(board.borrow().cleared.is_empty());
+    assert_eq!(board.borrow().espflash_runs.len(), 1);
 }

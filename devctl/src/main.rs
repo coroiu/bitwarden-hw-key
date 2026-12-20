@@ -34,8 +34,8 @@ enum Cmd {
     Ping,
     /// Print the device's log messages until interrupted.
     Monitor,
-    /// Restart the device. `download` sets a bit that espflash never clears;
-    /// use `clear-download-bit` (or `flash`, which does it) to get back.
+    /// Restart the device. `download` sets a bit that espflash never clears:
+    /// `flash` clears it, or see `clear-download-bit`.
     Reboot { target: Target },
     /// Wait for the app with the given build id to answer.
     WaitApp {
@@ -45,7 +45,9 @@ enum Cmd {
         #[arg(long, default_value_t = 30)]
         timeout: u64,
     },
-    /// Clear the force-download bit of a chip that is in download mode.
+    /// Clear the force-download bit of a chip that is in download mode. The
+    /// chip stays in download mode: restart it with `espflash board-info
+    /// --before usb-reset --after watchdog-reset`, or use `flash` instead.
     ClearDownloadBit,
     /// Flash an ELF and check that it comes up. Run from the workspace root.
     Flash(FlashArgs),
@@ -54,7 +56,8 @@ enum Cmd {
 #[derive(Args)]
 struct FlashArgs {
     elf: PathBuf,
-    /// `espflash flash --before`.
+    /// `espflash flash --before`. After a Download reboot the chip only
+    /// boots the new app if espflash resets it itself (usb-reset).
     #[arg(long, default_value = "usb-reset")]
     before: String,
     /// `espflash flash --after`.
@@ -234,7 +237,9 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Cmd::ClearDownloadBit => {
             let found = selected(&mut devices)?;
-            let was = devices.clear_download_bit(&found.name)?;
+            let was = devices
+                .clear_download_bit(&found.name)?
+                .ok_or_else(|| format!("no ROM loader answers on {}: is the chip in download mode?", found.name))?;
             println!("RTC_CNTL_OPTION1_REG was {was:#010x}, force-download bit now clear");
         }
         Cmd::Flash(args) => {

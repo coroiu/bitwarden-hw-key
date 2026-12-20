@@ -1265,9 +1265,13 @@ dependencies = [
  "esp-idf-hal",
  "esp-idf-svc",
  "esp32-nimble",
+ "fido-core",
  "hid-keymap",
+ "iso-dep",
  "log",
  "mipidsi",
+ "pn532-frame",
+ "rand_core",
  "serial-sync",
  "uuid",
  "vault-blob-framing",
@@ -1765,6 +1769,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
+name = "iso-dep"
+version = "0.1.0"
+
+[[package]]
 name = "itertools"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2140,6 +2148,10 @@ name = "plain"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
+
+[[package]]
+name = "pn532-frame"
+version = "0.1.0"
 
 [[package]]
 name = "png"

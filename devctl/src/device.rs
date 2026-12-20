@@ -40,8 +40,8 @@ pub trait Devices {
     /// Sends `Reboot` and waits for the `RebootAck`.
     fn reboot(&mut self, port: &str, target: RebootTarget) -> Result<(), String>;
     /// Clears the force-download bit of a chip in download mode and returns
-    /// the register's previous value.
-    fn clear_download_bit(&mut self, port: &str) -> Result<u32, String>;
+    /// the register's previous value; `None` if no ROM loader answers.
+    fn clear_download_bit(&mut self, port: &str) -> Result<Option<u32>, String>;
     /// Time since an arbitrary fixed point.
     fn now(&mut self) -> Duration;
     fn sleep(&mut self, duration: Duration);
@@ -128,7 +128,7 @@ impl Devices for SerialDevices {
         exchange(port, MessageType::Reboot, &payload, MessageType::RebootAck).map(drop)
     }
 
-    fn clear_download_bit(&mut self, port: &str) -> Result<u32, String> {
+    fn clear_download_bit(&mut self, port: &str) -> Result<Option<u32>, String> {
         let mut serial = open(port)?;
         rom::clear_download_bit(&mut serial)
     }

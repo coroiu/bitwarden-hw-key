@@ -19,28 +19,24 @@ const SLIP_ESC_ESC: u8 = 0xDD;
 const REPLY_TIMEOUT: Duration = Duration::from_millis(500);
 const SYNC_ATTEMPTS: u32 = 10;
 
-/// Clears the register and returns what it held before.
-pub fn clear_download_bit(port: &mut (impl Read + Write)) -> Result<u32, String> {
-    sync(port)?;
+/// Clears the register and returns what it held before, or `None` if no
+/// loader answers the sync.
+pub fn clear_download_bit(port: &mut (impl Read + Write)) -> Result<Option<u32>, String> {
+    if !sync(port) {
+        return Ok(None);
+    }
     let was = read_reg(port, OPTION1_REG)?;
     write_reg(port, OPTION1_REG, 0)?;
     match read_reg(port, OPTION1_REG)? & 1 {
-        0 => Ok(was),
+        0 => Ok(Some(was)),
         _ => Err("the force-download bit is still set".to_string()),
     }
 }
 
-fn sync(port: &mut (impl Read + Write)) -> Result<(), String> {
+fn sync(port: &mut (impl Read + Write)) -> bool {
     let mut data = vec![0x07, 0x07, 0x12, 0x20];
     data.extend([0x55; 32]);
-    let mut last = String::new();
-    for _ in 0..SYNC_ATTEMPTS {
-        match command(port, SYNC, &data) {
-            Ok(_) => return Ok(()),
-            Err(e) => last = e,
-        }
-    }
-    Err(format!("the ROM loader does not answer: {last}"))
+    (0..SYNC_ATTEMPTS).any(|_| command(port, SYNC, &data).is_ok())
 }
 
 fn read_reg(port: &mut (impl Read + Write), address: u32) -> Result<u32, String> {
@@ -169,8 +165,33 @@ mod tests {
     #[test]
     fn the_bit_is_cleared_and_the_old_value_returned() {
         let mut rom = rom(false);
-        assert_eq!(clear_download_bit(&mut rom), Ok(1));
+        assert_eq!(clear_download_bit(&mut rom), Ok(Some(1)));
         assert_eq!(rom.register, 0);
+    }
+
+    /// A port nothing answers on.
+    struct Silent;
+
+    impl Write for Silent {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Read for Silent {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(100));
+            Err(std::io::ErrorKind::TimedOut.into())
+        }
+    }
+
+    #[test]
+    fn no_loader_is_not_an_error() {
+        assert_eq!(clear_download_bit(&mut Silent), Ok(None));
     }
 
     #[test]

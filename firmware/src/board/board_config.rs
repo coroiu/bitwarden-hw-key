@@ -174,6 +174,10 @@ pub struct BoardPeripherals {
     pub encoder_pin_a: Gpio4,
     pub encoder_pin_b: Gpio5,
     pub encoder_button: Gpio0,
+    /// PN532 NFC controller on I2C0 (`BOARD_PN532_*` in `utilities.h`). The
+    /// bus is shared with the BQ27220 and BQ25896.
+    #[cfg(feature = "nfc")]
+    pub nfc: NfcPeripherals,
     /// The ESP32-S3's dedicated USB-Serial-JTAG peripheral, for
     /// `board::usb_serial_link::UsbSerialJtagLink` (bead
     /// `ai-bitwarden-hw-key-2ox.2`, WS2). Not a T-Embed-specific pin
@@ -200,6 +204,16 @@ pub struct BoardPeripherals {
     pub usb_d_plus: Gpio20,
 }
 
+/// I2C0 (SDA 8, SCL 18) plus the PN532's reset (45) and IRQ (17) lines.
+#[cfg(feature = "nfc")]
+pub struct NfcPeripherals {
+    pub i2c: esp_idf_hal::i2c::I2C0,
+    pub sda: esp_idf_hal::gpio::Gpio8,
+    pub scl: esp_idf_hal::gpio::Gpio18,
+    pub reset: esp_idf_hal::gpio::Gpio45,
+    pub irq: esp_idf_hal::gpio::Gpio17,
+}
+
 impl BoardPeripherals {
     /// Consumes the singleton [`Peripherals::take`] handle and splits out
     /// exactly the pins this board adapter uses, by the pin map documented
@@ -223,6 +237,14 @@ impl BoardPeripherals {
             encoder_pin_a: p.pins.gpio4,
             encoder_pin_b: p.pins.gpio5,
             encoder_button: p.pins.gpio0,
+            #[cfg(feature = "nfc")]
+            nfc: NfcPeripherals {
+                i2c: p.i2c0,
+                sda: p.pins.gpio8,
+                scl: p.pins.gpio18,
+                reset: p.pins.gpio45,
+                irq: p.pins.gpio17,
+            },
             usb_serial: p.usb_serial,
             usb_d_minus: p.pins.gpio19,
             usb_d_plus: p.pins.gpio20,
