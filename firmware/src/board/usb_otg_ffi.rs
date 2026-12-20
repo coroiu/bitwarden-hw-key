@@ -10,6 +10,9 @@ extern "C" {
     fn bhk_usb_mounted() -> bool;
     fn bhk_usb_suspended() -> bool;
     fn bhk_usb_bus_reset_count() -> u32;
+    fn bhk_usb_task_ping();
+    fn bhk_usb_task_beats() -> u32;
+    fn bhk_usb_safe_mode_touched() -> bool;
     fn bhk_usb_cdc_read(buf: *mut u8, len: usize) -> usize;
     fn bhk_usb_cdc_write(buf: *const u8, len: usize, timeout_ms: u32) -> usize;
     fn bhk_usb_hid_recv(buf64: *mut u8, timeout_ms: u32) -> bool;
@@ -41,6 +44,22 @@ pub fn suspended() -> bool {
 pub fn bus_reset_count() -> u32 {
     // SAFETY: no preconditions.
     unsafe { bhk_usb_bus_reset_count() }
+}
+
+/// One caller thread only; see `bhk_usb.h`.
+pub fn task_ping() {
+    // SAFETY: the caller is the only thread that pings.
+    unsafe { bhk_usb_task_ping() };
+}
+
+pub fn task_beats() -> u32 {
+    // SAFETY: no preconditions; reads a counter.
+    unsafe { bhk_usb_task_beats() }
+}
+
+pub fn safe_mode_touched() -> bool {
+    // SAFETY: no preconditions; reads a flag.
+    unsafe { bhk_usb_safe_mode_touched() }
 }
 
 pub fn cdc_read(buf: &mut [u8]) -> usize {

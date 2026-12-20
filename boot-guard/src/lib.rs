@@ -16,7 +16,7 @@ mod usb_watchdog;
 
 pub use usb_watchdog::{
     Fault, LinkStatus, UsbWatchdog, ENUMERATION_TIMEOUT, FIRST_FRAME_TIMEOUT, IDLE_TIMEOUT,
-    RX_STALL_TIMEOUT,
+    RX_STALL_TIMEOUT, TASK_STALL_TIMEOUT,
 };
 
 /// Consecutive crash resets after which USB stays on USB-Serial-JTAG.

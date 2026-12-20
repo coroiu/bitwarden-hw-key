@@ -4,7 +4,7 @@
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
-use device_link::usb::{COMPOSITE_PID, ESPRESSIF_VID, USJ_PID};
+use device_link::usb::{COMPOSITE_PID, ESPRESSIF_VID, SAFE_MODE_TOUCH_BAUD, USJ_PID};
 use device_link::{
     encode_frame, from_cbor, to_cbor, Decoder, DeviceDescriptor, FidoTestDecision, Frame, MessageType, RebootTarget,
     FIDO_TEST_APPLIED, FIDO_TEST_LOG_PREFIX,
@@ -20,6 +20,7 @@ const DECISION_TIMEOUT: Duration = Duration::from_secs(5);
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 /// USB serial ignores the rate; the API requires one.
 const BAUD: u32 = 115_200;
+const _: () = assert!(BAUD != SAFE_MODE_TOUCH_BAUD);
 
 /// A serial port belonging to an Espressif USB device.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "device/dcd.h"
+#include "device/usbd_pvt.h"
 #include "esp_mac.h"
 #include "esp_private/usb_phy.h"
 #include "freertos/FreeRTOS.h"
@@ -25,6 +26,9 @@
 #define TUD_TASK_CORE 1
 #define TUD_TASK_POLL_MS 10
 #define HID_QUEUE_DEPTH 8
+#define TASK_PING_PERIOD_MS 1000
+// Duplicate of SAFE_MODE_TOUCH_BAUD in device-link/src/usb.rs.
+#define BHK_USB_SAFE_MODE_BAUD 1200
 
 _Static_assert(CFG_TUD_HID_EP_BUFSIZE == BHK_USB_HID_REPORT_SIZE, "HID buffer must hold one report");
 
@@ -94,6 +98,10 @@ static QueueHandle_t s_hid_tx;
 static volatile bool s_stop;
 static volatile bool s_running;
 static volatile uint32_t s_bus_resets;
+static volatile uint32_t s_task_beats;
+static volatile bool s_ping_pending;
+static volatile bool s_safe_mode_touched;
+static TickType_t s_pinged_at;
 
 // Hands the next queued input report to TinyUSB, if the endpoint is free.
 // Called from the sender and from the TinyUSB task; the lock keeps reports in
@@ -189,6 +197,13 @@ void tud_resume_cb(void) {
     hid_tx_kick();
 }
 
+void tud_cdc_line_coding_cb(uint8_t itf, cdc_line_coding_t const *coding) {
+    (void)itf;
+    if (coding->bit_rate == BHK_USB_SAFE_MODE_BAUD) {
+        s_safe_mode_touched = true;
+    }
+}
+
 // Runs in interrupt context for bus events.
 void tud_event_hook_cb(uint8_t rhport, uint32_t eventid, bool in_isr) {
     (void)rhport;
@@ -199,6 +214,15 @@ void tud_event_hook_cb(uint8_t rhport, uint32_t eventid, bool in_isr) {
 }
 
 // --- API -------------------------------------------------------------------
+
+// Runs in the TinyUSB task, from its event queue. A counter in the task's loop
+// would not do: tud_task_ext only returns once the queue has been idle for its
+// timeout, so steady traffic would look like a hang.
+static void answer_ping(void *arg) {
+    (void)arg;
+    s_task_beats++;
+    s_ping_pending = false;
+}
 
 static void tud_task_loop(void *arg) {
     (void)arg;
@@ -261,6 +285,10 @@ bool bhk_usb_start(void) {
 
     s_stop = false;
     s_bus_resets = 0;
+    s_task_beats = 0;
+    s_ping_pending = false;
+    s_safe_mode_touched = false;
+    s_pinged_at = xTaskGetTickCount() - pdMS_TO_TICKS(TASK_PING_PERIOD_MS);
     const tusb_rhport_init_t init = {.role = TUSB_ROLE_DEVICE, .speed = TUSB_SPEED_FULL};
     if (!tusb_init(0, &init)) {
         delete_phy();
@@ -303,6 +331,24 @@ bool bhk_usb_suspended(void) {
 
 uint32_t bhk_usb_bus_reset_count(void) {
     return s_bus_resets;
+}
+
+void bhk_usb_task_ping(void) {
+    const TickType_t now = xTaskGetTickCount();
+    if (!s_running || s_ping_pending || now - s_pinged_at < pdMS_TO_TICKS(TASK_PING_PERIOD_MS)) {
+        return;
+    }
+    s_pinged_at = now;
+    s_ping_pending = true;
+    usbd_defer_func(answer_ping, NULL, false);
+}
+
+uint32_t bhk_usb_task_beats(void) {
+    return s_task_beats;
+}
+
+bool bhk_usb_safe_mode_touched(void) {
+    return s_safe_mode_touched;
 }
 
 size_t bhk_usb_cdc_read(uint8_t *buf, size_t len) {

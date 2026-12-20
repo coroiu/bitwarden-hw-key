@@ -35,7 +35,7 @@ use std::fmt;
 use std::sync::Once;
 use std::time::{Duration, Instant};
 
-use device_link::usb::{COMPOSITE_PID, ESPRESSIF_VID, USJ_PID};
+use device_link::usb::{COMPOSITE_PID, ESPRESSIF_VID, SAFE_MODE_TOUCH_BAUD, USJ_PID};
 use device_link::{
     encode_chunks, encode_frame, DeviceDescriptor as LinkDeviceDescriptor,
     MessageType, SyncBegin, SyncEnd, SyncNack,
@@ -286,6 +286,7 @@ const COMPOSITE_CDC_INTERFACES: [u8; 2] = [0, 1];
 /// number purely so connection logs/tooling don't show something stranger
 /// like `0`.
 const USB_SERIAL_BAUD_RATE: u32 = 115_200;
+const _: () = assert!(USB_SERIAL_BAUD_RATE != SAFE_MODE_TOUCH_BAUD);
 
 /// Wire chunk size for `SyncChunk` frames. Comfortably under
 /// `device_link::MAX_PAYLOAD_LEN` (8 KiB) to leave framing headroom, and

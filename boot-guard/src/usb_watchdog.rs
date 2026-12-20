@@ -8,6 +8,9 @@ use std::time::Duration;
 pub const ENUMERATION_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longest the thread serving the serial link may go without a pass.
 pub const RX_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest the USB stack's task may go without answering the serving thread.
+/// Longer than [`RX_STALL_TIMEOUT`]: the question is asked by that thread.
+pub const TASK_STALL_TIMEOUT: Duration = Duration::from_secs(45);
 /// Host deadman: time for the first device-link frame.
 pub const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(60);
 /// Host deadman: longest silence after that.
@@ -25,6 +28,11 @@ pub struct LinkStatus {
     pub rx_beats: u32,
     /// Device-link frames received.
     pub host_frames: u32,
+    /// Answers from the USB stack's task.
+    pub task_beats: u32,
+    /// The host set the CDC port to the safe-mode baud rate
+    /// (`device_link::usb::SAFE_MODE_TOUCH_BAUD`).
+    pub safe_mode_touched: bool,
 }
 
 /// Why the link is given up.
@@ -32,7 +40,10 @@ pub struct LinkStatus {
 pub enum Fault {
     NotEnumerated,
     RxStalled,
+    TaskStalled,
     HostSilent,
+    /// Not a fault of the link: the host asked for safe mode.
+    HostTouch,
 }
 
 /// Feed [`UsbWatchdog::check`] about once a second from the moment the
@@ -44,6 +55,7 @@ pub struct UsbWatchdog {
     first_reset: Option<Duration>,
     last: LinkStatus,
     beat_at: Duration,
+    task_beat_at: Duration,
     frame_at: Duration,
     heard_host: bool,
 }
@@ -59,6 +71,7 @@ impl UsbWatchdog {
             first_reset: None,
             last: LinkStatus::default(),
             beat_at: Duration::ZERO,
+            task_beat_at: Duration::ZERO,
             frame_at: Duration::ZERO,
             heard_host: false,
         }
@@ -68,6 +81,9 @@ impl UsbWatchdog {
     pub fn check(&mut self, elapsed: Duration, status: LinkStatus) -> Option<Fault> {
         if status.rx_beats != self.last.rx_beats {
             self.beat_at = elapsed;
+        }
+        if status.task_beats != self.last.task_beats {
+            self.task_beat_at = elapsed;
         }
         if status.host_frames != self.last.host_frames {
             self.frame_at = elapsed;
@@ -80,8 +96,14 @@ impl UsbWatchdog {
             self.first_reset = Some(elapsed);
         }
 
+        if status.safe_mode_touched {
+            return Some(Fault::HostTouch);
+        }
         if elapsed.saturating_sub(self.beat_at) >= RX_STALL_TIMEOUT {
             return Some(Fault::RxStalled);
+        }
+        if elapsed.saturating_sub(self.task_beat_at) >= TASK_STALL_TIMEOUT {
+            return Some(Fault::TaskStalled);
         }
         if !self.enumerated
             && self
@@ -120,8 +142,10 @@ mod tests {
     }
 
     fn alive(second: u64) -> LinkStatus {
+        let beats = u32::try_from(second).expect("small");
         LinkStatus {
-            rx_beats: u32::try_from(second).expect("small"),
+            rx_beats: beats,
+            task_beats: beats,
             ..LinkStatus::default()
         }
     }
@@ -185,6 +209,59 @@ mod tests {
                 LinkStatus::default()
             }),
             Some((30, Fault::RxStalled))
+        );
+    }
+
+    #[test]
+    fn a_stuck_usb_task_is_a_fault_even_when_mounted_and_served() {
+        let status = |s: u64| LinkStatus {
+            bus_resets: 1,
+            mounted: true,
+            task_beats: u32::try_from(s.min(100)).expect("small"),
+            ..alive(s)
+        };
+        assert_eq!(
+            run(&mut UsbWatchdog::new(false), 1, 1000, status),
+            Some((145, Fault::TaskStalled))
+        );
+    }
+
+    #[test]
+    fn a_usb_task_that_never_answers_is_a_fault() {
+        let status = |s| LinkStatus {
+            task_beats: 0,
+            ..alive(s)
+        };
+        assert_eq!(
+            run(&mut UsbWatchdog::new(false), 1, 1000, status),
+            Some((45, Fault::TaskStalled))
+        );
+    }
+
+    #[test]
+    fn an_idle_mounted_device_is_left_alone_for_a_day() {
+        let status = |s| LinkStatus {
+            bus_resets: 1,
+            mounted: true,
+            ..alive(s)
+        };
+        assert_eq!(
+            run(&mut UsbWatchdog::new(false), 1, 86_400, status),
+            None
+        );
+    }
+
+    #[test]
+    fn the_safe_mode_touch_acts_at_once() {
+        let status = |s| LinkStatus {
+            bus_resets: 1,
+            mounted: true,
+            safe_mode_touched: s >= 500,
+            ..alive(s)
+        };
+        assert_eq!(
+            run(&mut UsbWatchdog::new(false), 1, 1000, status),
+            Some((500, Fault::HostTouch))
         );
     }
 

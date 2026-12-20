@@ -72,11 +72,13 @@ In safe mode USB stays on USB-Serial-JTAG (`303a:1001`), BLE typing keeps workin
 - after 3 crashes in a row,
 - if the host resets the USB bus but never configures the device within 15 s,
 - if the thread serving the serial link stops for 30 s,
+- if the USB stack's task stops answering for 45 s,
+- when the CDC port is set to 1200 baud (`stty -f /dev/cu.usbmodem<N> 1200`), which works even if `devctl` gets no reply,
 - on `devctl reboot safe`.
 
 `devctl reboot normal` or the RESET button leaves it.
 
-Last resort, when `devctl` gets no reply: hold the encoder button (BOOT), tap RESET, release, then `devctl flash`. If the app does not start afterwards, tap RESET with the button released. The battery keeps the board powered, so unplugging USB does not restart it.
+Last resort, when neither `devctl` nor the 1200-baud touch gets through: hold the encoder button (BOOT), tap RESET, release, then `devctl flash`. If the app does not start afterwards, tap RESET with the button released. The battery keeps the board powered, so unplugging USB does not restart it.
 
 #### Building without composite USB
 
