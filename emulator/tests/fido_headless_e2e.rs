@@ -72,10 +72,14 @@ impl Emulator {
     }
 
     fn request(&self, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
+        self.request_with("Host: 127.0.0.1\r\n", method, path, body)
+    }
+
+    fn request_with(&self, headers: &str, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
         let mut stream = TcpStream::connect(self.http).expect("connect to the emulator");
         stream.set_read_timeout(Some(TIMEOUT)).unwrap();
         let mut request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+            "{method} {path} HTTP/1.1\r\n{headers}Connection: close\r\nContent-Length: {}\r\n\r\n",
             body.len()
         )
         .into_bytes();
@@ -267,4 +271,91 @@ fn without_the_flag_decisions_are_refused_and_a_disconnect_withdraws_the_prompt(
     drop(stream);
     emulator.screenshot_where(|png| png == home);
     assert_eq!(emulator.state()["pending"], Value::Null);
+}
+
+#[test]
+fn web_pages_cannot_reach_the_security_key_or_change_the_vault() {
+    let emulator = Emulator::start(&["--fido-test-approve"]);
+    let status = |headers: &str, method: &str, path: &str, body: &[u8]| {
+        emulator.request_with(headers, method, path, body).0
+    };
+    let routes: [(&str, &str, &[u8]); 4] = [
+        ("POST", "/api/nfc/field", b"on"),
+        ("POST", "/api/nfc/apdu", &[0x00, 0xA4, 0x04, 0x00]),
+        ("POST", "/api/fido/decision", br#"{"decision":"approve"}"#),
+        ("GET", "/api/fido/state", b""),
+    ];
+    for (method, path, body) in routes {
+        for headers in [
+            "Host: 127.0.0.1\r\nOrigin: http://evil.test\r\n",
+            "Host: 127.0.0.1\r\nOrigin: http://localhost:4200\r\n",
+            "Host: evil.test:8080\r\n",
+            "",
+        ] {
+            assert_eq!(status(headers, method, path, body), 403, "{method} {path} {headers:?}");
+        }
+    }
+    assert_eq!(emulator.state()["nfc_field"], false, "a refused request has no effect");
+    assert_eq!(status("Host: localhost:8080\r\n", "GET", "/api/fido/state", b""), 200);
+
+    let mut sync = Vec::new();
+    ciborium::into_writer(&SyncRequest { credentials: vec![vault_credential()] }, &mut sync).unwrap();
+    let writes: [(&str, &[u8]); 3] = [("/api/sync", &sync), ("/api/clear", b""), ("/api/input", br#""Next""#)];
+    for (path, body) in writes {
+        let evil = "Host: 127.0.0.1\r\nOrigin: http://evil.test\r\n";
+        assert_eq!(status(evil, "POST", path, body), 403, "{path}");
+        let local = "Host: 127.0.0.1\r\nOrigin: http://localhost:4200\r\n";
+        assert_eq!(status(local, "POST", path, body), 200, "{path}");
+    }
+}
+
+#[test]
+fn an_http_request_to_the_ctaphid_port_is_dropped_unread() {
+    let emulator = Emulator::start(&[]);
+    let mut stream = TcpStream::connect(emulator.ctaphid).expect("connect CTAPHID");
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+
+    // A header block of one report, then a body that is a whole valid session.
+    let mut request = b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".to_vec();
+    request.resize(64, b' ');
+    request.extend(hid_packets(BROADCAST_CID, CMD_INIT, &[7; 8]).concat());
+    request.extend(hid_packets(1, CMD_CBOR, &MakeCredentialRequest::new("evil.test", &[1]).to_bytes()).concat());
+    stream.write_all(&request).expect("send");
+
+    // Closed with nothing sent back (a reset, if input was left unread).
+    let mut reply = Vec::new();
+    let _ = stream.read_to_end(&mut reply);
+    assert!(reply.is_empty(), "{reply:?}");
+    assert_eq!(emulator.state()["pending"], Value::Null);
+    assert_eq!(emulator.state()["usb_mounted"], false);
+}
+
+#[test]
+fn non_loopback_listen_addresses_are_refused() {
+    for flag in ["--http-addr", "--ctaphid-addr"] {
+        let dir = std::env::temp_dir().join(format!("bhk-fido-e2e-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create a temp dir");
+        let other = if flag == "--http-addr" { "--ctaphid-addr" } else { "--http-addr" };
+        let mut child = Command::new(env!("CARGO_BIN_EXE_desktop"))
+            .args(["--headless", flag, "0.0.0.0:0", other, "127.0.0.1:0"])
+            .current_dir(&dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start the desktop binary");
+        let start = Instant::now();
+        let exit = loop {
+            if let Some(exit) = child.try_wait().expect("wait") {
+                break Some(exit);
+            }
+            if start.elapsed() > TIMEOUT {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(exit.is_some_and(|e| !e.success()), "{flag} 0.0.0.0 must be refused");
+    }
 }

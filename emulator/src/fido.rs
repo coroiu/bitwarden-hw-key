@@ -18,13 +18,14 @@ use std::time::Duration;
 
 use bhk_core::fido::{now_ms, FidoLink, PromptAnswer, Source};
 use fido_core::authenticator::Authenticator;
-use fido_core::ctaphid::{Ctaphid, REPORT_LEN};
+use fido_core::ctaphid::{Ctaphid, Report, REPORT_LEN};
 use fido_core::nfc::Nfc;
 use fido_core::store::FidoStore;
 use rand_core::OsRng;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::loopback;
 use crate::platform::{FileStorage, FileStorageError};
 
 /// How often the `CTAPHID` thread advances timeouts and keepalives.
@@ -93,14 +94,14 @@ fn lock(fido: &EmulatorFido) -> MutexGuard<'_, Authenticator<FidoStorage, OsRng>
     fido.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Serves `CTAPHID` on `addr` from a background thread and returns the bound
+/// Serves `CTAPHID` on the loopback address `addr` from a background thread and returns the bound
 /// address.
 ///
 /// # Errors
 ///
-/// If the address cannot be bound.
+/// If the address is not loopback or cannot be bound.
 pub fn spawn_ctaphid(addr: impl ToSocketAddrs, fido: EmulatorFido) -> io::Result<SocketAddr> {
-    let listener = TcpListener::bind(addr)?;
+    let listener = TcpListener::bind(&loopback::resolve(addr)?[..])?;
     let local = listener.local_addr()?;
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -117,20 +118,52 @@ pub fn spawn_ctaphid(addr: impl ToSocketAddrs, fido: EmulatorFido) -> io::Result
     Ok(local)
 }
 
-/// One client, from connect to disconnect.
+/// One client, from connect to disconnect. It is dropped unless it opens like
+/// a `CTAPHID` host, so that e.g. an HTTP request sent here by a web page is
+/// never read as reports.
 fn serve_hid(mut stream: TcpStream, fido: &EmulatorFido) -> io::Result<()> {
     stream.set_read_timeout(Some(HID_TICK))?;
     // A client that stops reading must not hold up the next one for ever.
     stream.set_write_timeout(Some(Duration::from_secs(1)))?;
     stream.set_nodelay(true)?;
 
+    let Some(first) = read_opening(&mut stream)? else {
+        return Ok(());
+    };
+
     let mut hid = Ctaphid::new();
-    lock(fido).set_usb_mounted(true);
+    {
+        let mut authenticator = lock(fido);
+        authenticator.set_usb_mounted(true);
+        hid.feed(&mut authenticator, &first, now_ms());
+    }
     let result = exchange_reports(&mut stream, &mut hid, fido);
     let mut authenticator = lock(fido);
     hid.disconnect(&mut authenticator, now_ms());
     authenticator.set_usb_mounted(false);
     result
+}
+
+/// The first report, if it is an `INIT` on the broadcast channel. `None` for
+/// anything else, or a client that leaves before sending one.
+fn read_opening(stream: &mut TcpStream) -> io::Result<Option<Report>> {
+    /// The broadcast channel, then `CTAPHID_INIT` with the packet-type bit.
+    const OPENING: [u8; 5] = [0xFF, 0xFF, 0xFF, 0xFF, 0x86];
+    let mut report = [0; REPORT_LEN];
+    let mut filled = 0;
+    while filled < REPORT_LEN {
+        match stream.read(&mut report[filled..]) {
+            Ok(0) => return Ok(None),
+            Ok(read) => filled += read,
+            Err(e) if is_retry(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(report.starts_with(&OPENING).then_some(report))
+}
+
+fn is_retry(error: &io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted)
 }
 
 fn exchange_reports(stream: &mut TcpStream, hid: &mut Ctaphid, fido: &EmulatorFido) -> io::Result<()> {
@@ -140,7 +173,7 @@ fn exchange_reports(stream: &mut TcpStream, hid: &mut Ctaphid, fido: &EmulatorFi
         match stream.read(&mut report[filled..]) {
             Ok(0) => return Ok(()),
             Ok(read) => filled += read,
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
+            Err(e) if is_retry(&e) => {}
             Err(e) => return Err(e),
         }
         {

@@ -35,7 +35,8 @@
 //! `{"decision":"deny"}`). The last one needs `--fido-test-approve`, which
 //! also shows the test build banner. Passkeys persist in `./data/fido.json`.
 //! `--http-addr` and `--ctaphid-addr` override the listen addresses (port 0
-//! picks a free one; the bound addresses are printed).
+//! picks a free one; the bound addresses are printed); only loopback ones are
+//! accepted. Web pages cannot use the security key endpoints.
 //!
 //! The HTTP push server (`POST /api/sync`, `/api/status`, `/api/clear`,
 //! `/api/input`, `GET /api/screenshot`, `GET /api/typed`, `/api/shutdown`)

@@ -1,5 +1,6 @@
 use crate::desktop::DesktopStorage;
 use crate::fido::{FidoEndpoints, Rejection};
+use crate::loopback;
 use crate::platform::{CapturingKeyboard, HeadlessSurface};
 use bhk_core::input::NavIntent;
 use push_protocol::{Credential, SyncRequest, SyncResponse};
@@ -10,6 +11,30 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
+
+/// The security key endpoints, see `crate::fido::FidoEndpoints`.
+const FIDO_ROUTES: [&str; 4] = ["/api/nfc/field", "/api/nfc/apdu", "/api/fido/decision", "/api/fido/state"];
+
+/// Refuses what a web page could send. Missing CORS headers would not do: a
+/// "simple" cross-origin POST takes effect even though its response is hidden.
+///
+/// The security key endpoints serve no browser at all: any `Origin` is
+/// refused, and so is a `Host` other than this machine (DNS rebinding). The
+/// endpoints that change the vault or drive the UI also accept pages served
+/// from this machine (the Web Vault dev server).
+fn is_forbidden(request: &tiny_http::Request) -> bool {
+    let values = |name: &'static str| {
+        request.headers().iter().filter(move |h| h.field.equiv(name)).map(|h| h.value.as_str())
+    };
+    if FIDO_ROUTES.contains(&request.url()) {
+        let mut hosts = values("Host").peekable();
+        return values("Origin").next().is_some()
+            || hosts.peek().is_none()
+            || !hosts.all(loopback::is_loopback_host);
+    }
+    matches!(request.url(), "/api/sync" | "/api/clear" | "/api/input")
+        && !values("Origin").all(loopback::is_loopback_origin)
+}
 
 pub struct SyncServer {
     server: Server,
@@ -38,7 +63,7 @@ pub struct SyncServer {
 
 impl SyncServer {
     pub fn new(addr: &str, storage: Arc<Mutex<DesktopStorage>>) -> Result<Self, Box<dyn Error>> {
-        let server = Server::http(addr).map_err(|e| format!("Failed to start server: {}", e))?;
+        let server = Server::http(&loopback::resolve(addr)?[..]).map_err(|e| format!("Failed to start server: {}", e))?;
 
         // Load existing credentials from storage
         let loaded_creds = storage
@@ -148,6 +173,12 @@ impl SyncServer {
     pub fn handle_request(&self) -> Result<(), Box<dyn Error>> {
         let request = self.server.recv()?;
 
+        if is_forbidden(&request) {
+            return request
+                .respond(Response::from_string("Forbidden").with_status_code(StatusCode(403)))
+                .map_err(Into::into);
+        }
+
         match (request.method(), request.url()) {
             (&Method::Post, "/api/sync") => self.handle_sync(request),
             (&Method::Get, "/api/status") => self.handle_status(request),
@@ -156,18 +187,15 @@ impl SyncServer {
             (&Method::Get, "/api/screenshot") => self.handle_screenshot(request),
             (&Method::Get, "/api/typed") => self.handle_typed(request),
             (&Method::Post, "/api/shutdown") => self.handle_shutdown(request),
-            (_, "/api/nfc/field" | "/api/nfc/apdu" | "/api/fido/decision" | "/api/fido/state") => {
-                self.handle_fido(request)
-            }
+            (_, url) if FIDO_ROUTES.contains(&url) => self.handle_fido(request),
             _ => request
                 .respond(Response::from_string("Not Found").with_status_code(StatusCode(404)))
                 .map_err(|e| e.into()),
         }
     }
 
-    /// The security key endpoints (bead `ai-bitwarden-hw-key-qqo.22`), see
-    /// `crate::fido::FidoEndpoints`. No CORS headers on purpose: a web page
-    /// must not be able to drive the key.
+    /// The security key endpoints (bead `ai-bitwarden-hw-key-qqo.22`).
+    /// `is_forbidden` has already turned web pages away.
     fn handle_fido(&self, mut request: tiny_http::Request) -> Result<(), Box<dyn Error>> {
         /// Far above any short APDU or decision.
         const MAX_BODY: u64 = 1024;
