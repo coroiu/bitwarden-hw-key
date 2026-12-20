@@ -1,7 +1,9 @@
 //! Pure `{magic, version, len, crc32}` blob framing for
 //! `firmware::board::vault_blob_storage::VaultBlobStorage` (bead
-//! `ai-bitwarden-hw-key-46o.3`). No `esp` dependency, no I/O -- this crate
-//! only turns a payload `&[u8]` into the bytes that belong at the front of
+//! `ai-bitwarden-hw-key-46o.3`). No `esp` dependency, no I/O of its own
+//! (flash is reached only through the [`Flash`] trait) -- this crate
+//! decides what to erase so no earlier blob survives
+//! ([`erase_for_rewrite`]), turns a payload `&[u8]` into the bytes that belong at the front of
 //! the `vault` partition, and validates what a caller read back off real
 //! (possibly corrupt, possibly partially-written) flash. See the crate's
 //! `Cargo.toml` doc comment for why this split exists (host-testability).
@@ -157,12 +159,83 @@ pub fn encode_blob(payload: &[u8]) -> Vec<u8> {
 /// mismatch here is treated identically to a bad magic/version).
 #[must_use]
 pub fn validate_payload(header: &BlobHeader, payload: &[u8]) -> bool {
-    u32::try_from(payload.len()).map(|len| len == header.len).unwrap_or(false) && crc32(payload) == header.crc32
+    u32::try_from(payload.len()).is_ok_and(|len| len == header.len) && crc32(payload) == header.crc32
+}
+
+/// The raw flash region a blob lives in, as far as [`erase_for_rewrite`]
+/// needs to see it. Offsets are relative to the start of the region.
+pub trait Flash {
+    /// Error reported by the underlying driver.
+    type Error;
+
+    /// Total size of the region in bytes, a multiple of [`Flash::erase_size`].
+    fn capacity(&self) -> usize;
+
+    /// Size in bytes of the smallest erasable block.
+    fn erase_size(&self) -> usize;
+
+    /// Fills `buf` from `offset`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the driver's error if the read fails.
+    fn read(&mut self, offset: usize, buf: &mut [u8]) -> Result<(), Self::Error>;
+
+    /// Erases `len` bytes at `offset` (both multiples of the erase size),
+    /// leaving them reading as `0xFF`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the driver's error if the erase fails.
+    fn erase(&mut self, offset: usize, len: usize) -> Result<(), Self::Error>;
+}
+
+/// Prepares `flash` for a blob of `write_len` bytes at offset 0 (`0` to
+/// just remove the current blob), so that once those bytes are written no
+/// byte of any earlier blob remains anywhere in the region.
+///
+/// The blocks the new blob will occupy are always erased. Every block after
+/// them is read and erased only if it is not already blank, which avoids
+/// wearing and waiting on the whole region.
+///
+/// The old blob's extent is deliberately **not** taken from its header: the
+/// header may be gone or wrong (an interrupted write or erase, or firmware
+/// that erased only the first block on removal) while later blocks still
+/// hold plaintext.
+///
+/// # Errors
+///
+/// Returns the first error reported by `flash`; the region may then still
+/// hold old data.
+pub fn erase_for_rewrite<F: Flash>(flash: &mut F, write_len: usize) -> Result<(), F::Error> {
+    let capacity = flash.capacity();
+    let block = flash.erase_size().max(1);
+    let write_end = write_len.div_ceil(block).saturating_mul(block).min(capacity);
+
+    let mut buf = vec![0u8; block];
+    // Start of the run of blocks awaiting erase; adjacent blocks are erased
+    // in one call.
+    let mut run_start = (write_end > 0).then_some(0);
+    let mut offset = write_end;
+    while offset < capacity {
+        let len = block.min(capacity - offset);
+        flash.read(offset, &mut buf[..len])?;
+        if buf[..len].iter().any(|&b| b != 0xFF) {
+            run_start.get_or_insert(offset);
+        } else if let Some(start) = run_start.take() {
+            flash.erase(start, offset - start)?;
+        }
+        offset += len;
+    }
+    if let Some(start) = run_start {
+        flash.erase(start, capacity - start)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{crc32, encode_blob, validate_payload, BlobHeader, HEADER_LEN, MAGIC, VERSION};
+    use super::{crc32, encode_blob, erase_for_rewrite, validate_payload, BlobHeader, Flash, HEADER_LEN, MAGIC, VERSION};
 
     #[test]
     fn crc32_matches_known_vector() {
@@ -262,5 +335,136 @@ mod tests {
         // property MAGIC's doc comment claims.
         assert_ne!(MAGIC, 0xFFFF_FFFF);
         assert_ne!(MAGIC.to_le_bytes(), [0xFFu8; 4]);
+    }
+
+    const BLOCK: usize = 64;
+    const BLOCKS: usize = 8;
+
+    /// NOR-flash stand-in: erase sets bytes to `0xFF`, writes can only clear
+    /// bits.
+    struct FakeFlash {
+        bytes: Vec<u8>,
+        erases: Vec<(usize, usize)>,
+    }
+
+    impl FakeFlash {
+        fn blank() -> Self {
+            Self { bytes: vec![0xFF; BLOCK * BLOCKS], erases: Vec::new() }
+        }
+
+        /// Erase-then-write, as the firmware adapter does.
+        fn set(&mut self, payload: &[u8]) {
+            let framed = encode_blob(payload);
+            erase_for_rewrite(self, framed.len()).unwrap();
+            for (cell, byte) in self.bytes.iter_mut().zip(&framed) {
+                *cell &= byte;
+            }
+        }
+
+        fn remove(&mut self) {
+            erase_for_rewrite(self, 0).unwrap();
+        }
+
+        /// Everything past the blob for `payload` is blank, and the blob
+        /// itself is intact.
+        fn holds_only(&self, payload: &[u8]) -> bool {
+            let framed = encode_blob(payload);
+            self.bytes[..framed.len()] == framed[..] && self.bytes[framed.len()..].iter().all(|&b| b == 0xFF)
+        }
+
+        fn is_blank(&self) -> bool {
+            self.bytes.iter().all(|&b| b == 0xFF)
+        }
+    }
+
+    impl Flash for FakeFlash {
+        type Error = std::convert::Infallible;
+
+        fn capacity(&self) -> usize {
+            self.bytes.len()
+        }
+
+        fn erase_size(&self) -> usize {
+            BLOCK
+        }
+
+        fn read(&mut self, offset: usize, buf: &mut [u8]) -> Result<(), Self::Error> {
+            buf.copy_from_slice(&self.bytes[offset..offset + buf.len()]);
+            Ok(())
+        }
+
+        fn erase(&mut self, offset: usize, len: usize) -> Result<(), Self::Error> {
+            assert_eq!((offset % BLOCK, len % BLOCK), (0, 0), "erase must be block aligned");
+            assert!(len > 0);
+            self.bytes[offset..offset + len].fill(0xFF);
+            self.erases.push((offset, len));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn remove_leaves_nothing_of_a_multi_block_blob() {
+        let mut flash = FakeFlash::blank();
+        flash.set(&[0x5A; BLOCK * 3]);
+        flash.remove();
+        assert!(flash.is_blank());
+    }
+
+    #[test]
+    fn smaller_rewrite_leaves_no_earlier_bytes() {
+        let mut flash = FakeFlash::blank();
+        flash.set(&[0x5A; BLOCK * 5]);
+        flash.set(&[0xA5; 10]);
+        assert!(flash.holds_only(&[0xA5; 10]));
+    }
+
+    #[test]
+    fn remove_cleans_a_tail_whose_header_is_already_gone() {
+        // What removal by older firmware left behind: only block 0 erased.
+        let mut flash = FakeFlash::blank();
+        flash.set(&[0x5A; BLOCK * 4]);
+        flash.erase(0, BLOCK).unwrap();
+        flash.remove();
+        assert!(flash.is_blank());
+    }
+
+    #[test]
+    fn leftovers_beyond_a_blank_gap_are_erased() {
+        let mut flash = FakeFlash::blank();
+        flash.bytes[BLOCK * 2 + 7] = 0;
+        flash.bytes[BLOCK * BLOCKS - 1] = 0;
+        flash.remove();
+        assert!(flash.is_blank());
+        assert_eq!(flash.erases, vec![(BLOCK * 2, BLOCK), (BLOCK * (BLOCKS - 1), BLOCK)]);
+    }
+
+    #[test]
+    fn blank_blocks_are_not_erased() {
+        let mut flash = FakeFlash::blank();
+        flash.remove();
+        assert!(flash.erases.is_empty());
+
+        flash.set(&[1; 10]);
+        assert_eq!(flash.erases, vec![(0, BLOCK)]);
+    }
+
+    #[test]
+    fn adjacent_blocks_are_erased_in_one_call() {
+        let mut flash = FakeFlash::blank();
+        flash.set(&[0x5A; BLOCK * 3]);
+        flash.erases.clear();
+        flash.set(&[0xA5; 10]);
+        assert_eq!(flash.erases, vec![(0, BLOCK * 4)]);
+    }
+
+    #[test]
+    fn a_blob_filling_the_region_can_be_replaced_and_removed() {
+        let mut flash = FakeFlash::blank();
+        let full = vec![0x5A; BLOCK * BLOCKS - HEADER_LEN];
+        flash.set(&full);
+        flash.set(&full);
+        assert!(flash.holds_only(&full));
+        flash.remove();
+        assert!(flash.is_blank());
     }
 }
