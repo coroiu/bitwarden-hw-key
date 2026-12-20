@@ -219,7 +219,22 @@ pub mod icon {
     /// `ai-bitwarden-hw-key-ti1` v2). Probed alongside [`BLUETOOTH`]; see
     /// its doc comment.
     pub const COG: char = '\u{81}';
+    /// A broken-link glyph for the not-connected screen (bead
+    /// `ai-bitwarden-hw-key-z6u.6`). Derived with the same formula as the
+    /// others (`link-broken.svg` is the 134th file -> index 133 -> `0x40 +
+    /// 133 = 0xC5`) and probed at 4x (see the `link_broken_probe` test).
+    pub const LINK_BROKEN: char = '\u{C5}';
 }
+
+/// 1-bit USB trident glyph (Uma's spec, bead `ai-bitwarden-hw-key-z6u.3`):
+/// open_iconic has no USB icon, so the title bar's USB typing-target mark
+/// is drawn from this hand bitmap. `#` is ink.
+pub const USB_GLYPH_ROWS: [&str; 8] =
+    ["...#...", "..###..", "#..#.##", "#..#.##", ".#.#.#.", "..###..", "...#...", "..###.."];
+/// Width in pixels of [`USB_GLYPH_ROWS`].
+pub const USB_GLYPH_WIDTH: i32 = 7;
+/// Height in pixels of [`USB_GLYPH_ROWS`].
+pub const USB_GLYPH_HEIGHT: i32 = 8;
 
 /// Corner radius, in pixels, [`draw_chip`] draws its background with.
 pub const CHIP_CORNER_RADIUS: u32 = 4;

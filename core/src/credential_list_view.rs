@@ -66,6 +66,8 @@ use embedded_graphics::{
 use uuid::Uuid;
 
 use crate::input::NavIntent;
+use crate::platform::KeyboardIndicator;
+#[cfg(test)]
 use crate::platform::HidLinkState;
 use crate::render::list::{draw_row, reconcile_top_index, RowChip};
 use crate::render::theme::{icon, palette};
@@ -154,12 +156,12 @@ pub struct CredentialListView {
     /// `ai-bitwarden-hw-key-gty.7`) — read only for `chrome_contribution`'s
     /// `ble` glyph; this widget has nothing to gate on it itself (that's
     /// `CredentialDetailView`'s "Type X" rows).
-    link_state: Rc<Cell<HidLinkState>>,
+    link_state: Rc<Cell<KeyboardIndicator>>,
 }
 
 impl CredentialListView {
     #[must_use]
-    pub fn new(store: Rc<RefCell<VaultStore>>, link_state: Rc<Cell<HidLinkState>>) -> Self {
+    pub fn new(store: Rc<RefCell<VaultStore>>, link_state: Rc<Cell<KeyboardIndicator>>) -> Self {
         Self {
             store,
             selected_id: Cell::new(None),
@@ -478,7 +480,7 @@ impl Widget for CredentialListView {
             readout: self.readout(),
             hint: Some(hint.to_string()),
             status: Some(self.chrome_status()),
-            ble: Some(self.link_state.get()),
+            keyboard: Some(self.link_state.get()),
         })
     }
 }
@@ -514,8 +516,8 @@ mod tests {
     /// nothing here depends on the exact default; the one test that does
     /// care (`chrome_contribution_reports_the_live_link_state_as_a_ble_glyph`)
     /// builds and sets its own.
-    fn stub_link_state() -> Rc<Cell<HidLinkState>> {
-        Rc::new(Cell::new(HidLinkState::Connected))
+    fn stub_link_state() -> Rc<Cell<KeyboardIndicator>> {
+        Rc::new(Cell::new(HidLinkState::Connected.into()))
     }
 
     const AREA: Rectangle = Rectangle::new(Point::new(0, 0), Size::new(320, 150));
@@ -899,19 +901,19 @@ mod tests {
     #[test]
     fn chrome_contribution_reports_the_live_link_state_as_a_ble_glyph() {
         // Bead `ai-bitwarden-hw-key-gty.7`: `ble` must reflect whatever the
-        // shared `Rc<Cell<HidLinkState>>` currently holds, read fresh on
+        // shared `Rc<Cell<KeyboardIndicator>>` currently holds, read fresh on
         // every call -- not a value snapshotted at construction time (the
         // same "live, not cached" discipline `chrome_status`/`readout`
         // already follow for `SyncStatus`/item count).
-        let link_state = Rc::new(Cell::new(HidLinkState::Disconnected));
+        let link_state = Rc::new(Cell::new(HidLinkState::Disconnected.into()));
         let view = CredentialListView::new(store_with(vec![item("GitHub")]), Rc::clone(&link_state));
 
-        assert_eq!(view.chrome_contribution().unwrap().ble, Some(HidLinkState::Disconnected));
+        assert_eq!(view.chrome_contribution().unwrap().keyboard, Some(HidLinkState::Disconnected.into()));
 
-        link_state.set(HidLinkState::Connected);
+        link_state.set(HidLinkState::Connected.into());
         assert_eq!(
-            view.chrome_contribution().unwrap().ble,
-            Some(HidLinkState::Connected),
+            view.chrome_contribution().unwrap().keyboard,
+            Some(HidLinkState::Connected.into()),
             "chrome_contribution must read the cell live, not a snapshot from construction"
         );
     }

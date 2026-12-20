@@ -19,11 +19,11 @@ use u8g2_fonts::FontRenderer;
 
 use crate::fido::{FidoError, FidoStatus, PendingPrompt};
 use crate::input::NavIntent;
-use crate::platform::HidLinkState;
+use crate::platform::{HidLinkState, KeyboardIndicator, OutputTransport};
 
 use super::chrome::ChromeLayout;
 use super::framebuffer::FrameBuffer565;
-use super::theme::{font, icon, palette};
+use super::theme::{font, icon, palette, USB_GLYPH_HEIGHT, USB_GLYPH_ROWS, USB_GLYPH_WIDTH};
 use super::widget::{Action, ChromeContribution, ChromeStatus, FocusEvent, Widget};
 
 /// Margin (px) from the title bar's left/right edges to its shield mark /
@@ -137,6 +137,24 @@ fn draw_ble_glyph(link_state: HidLinkState, right_cursor: i32, title_mid_y: i32,
     );
 
     right_cursor - ble_width - TITLE_ELEMENT_GAP
+}
+
+/// Draws the 7x8 USB glyph (always `BRAND_BRIGHT`: there is no VBUS
+/// sensing, so a "dimmed USB" would claim something we cannot know) in the
+/// same slot as [`draw_ble_glyph`] and returns the next cursor.
+fn draw_usb_glyph(right_cursor: i32, title_mid_y: i32, target: &mut FrameBuffer565) -> i32 {
+    let left = right_cursor - USB_GLYPH_WIDTH;
+    let top = title_mid_y - USB_GLYPH_HEIGHT / 2;
+    for (dy, row) in USB_GLYPH_ROWS.iter().enumerate() {
+        for (dx, ch) in row.bytes().enumerate() {
+            if ch == b'#' {
+                let _ = Rectangle::new(Point::new(left + dx as i32, top + dy as i32), Size::new(1, 1))
+                    .into_styled(PrimitiveStyle::with_fill(palette::BRAND_BRIGHT))
+                    .draw(target);
+            }
+        }
+    }
+    left - TITLE_ELEMENT_GAP
 }
 
 /// Drawn in the title bar of every screen of a build that lets the host
@@ -447,7 +465,7 @@ impl Screen {
         let title_text = contribution.as_ref().and_then(|c| c.title.as_deref()).unwrap_or(self.title.as_str());
         let readout_text = contribution.as_ref().and_then(|c| c.readout.as_deref());
         let status = contribution.as_ref().and_then(|c| c.status);
-        let ble = contribution.as_ref().and_then(|c| c.ble);
+        let keyboard = contribution.as_ref().and_then(|c| c.keyboard);
         let hint_text = contribution.as_ref().and_then(|c| c.hint.as_deref()).unwrap_or(self.hint.as_str());
 
         // Vertically centered in the title bar via `VerticalPosition::Center`
@@ -483,8 +501,13 @@ impl Screen {
         // keyboard-output capability at all has nothing meaningful to
         // report here, distinct from `Disconnected` ("capability exists,
         // not paired yet").
-        if let Some(link_state) = ble.filter(|state| *state != HidLinkState::Unavailable) {
-            right_cursor = draw_ble_glyph(link_state, right_cursor, title_mid_y, target);
+        // One glyph at a time (design z6u): USB when USB is the chosen
+        // target, else the BLE glyph in its state colour.
+        if let Some(KeyboardIndicator { state, transport }) = keyboard.filter(|k| k.state != HidLinkState::Unavailable) {
+            right_cursor = match transport {
+                OutputTransport::Usb if state == HidLinkState::Connected => draw_usb_glyph(right_cursor, title_mid_y, target),
+                _ => draw_ble_glyph(state, right_cursor, title_mid_y, target),
+            };
         }
 
         let readout_font = font::title();
@@ -604,7 +627,7 @@ mod tests {
     /// glyph rendering could plausibly have painted (no status dot, no
     /// readout, a one-character title to keep the shield/title text away
     /// from the right edge this glyph draws into).
-    struct BleOnlyWidget(std::cell::Cell<Option<HidLinkState>>);
+    struct BleOnlyWidget(std::cell::Cell<Option<KeyboardIndicator>>);
 
     impl Widget for BleOnlyWidget {
         fn measure(&self, _constraints: Size) -> Size {
@@ -617,11 +640,15 @@ mod tests {
             true
         }
         fn chrome_contribution(&self) -> Option<ChromeContribution> {
-            Some(ChromeContribution { ble: self.0.get(), ..Default::default() })
+            Some(ChromeContribution { keyboard: self.0.get(), ..Default::default() })
         }
     }
 
     fn ble_screen(state: Option<HidLinkState>) -> Screen {
+        indicator_screen(state.map(KeyboardIndicator::ble))
+    }
+
+    fn indicator_screen(state: Option<KeyboardIndicator>) -> Screen {
         let mut screen = Screen::new("T", vec![Box::new(BleOnlyWidget(std::cell::Cell::new(state)))]);
         screen.initialize_focus();
         screen
@@ -666,6 +693,38 @@ mod tests {
             any_pixel_near_the_right_title_edge(&screen, palette::TEXT_SECONDARY),
             "a Disconnected link should paint the BLE glyph in TEXT_SECONDARY"
         );
+    }
+
+    #[test]
+    fn usb_target_paints_the_usb_glyph_pixel_exact_in_brand_bright_and_not_the_ble_glyph() {
+        let chrome = super::super::chrome::compute_chrome(Size::new(320, 170));
+        let render = |k| {
+            let mut fb = FrameBuffer565::new(320, 170);
+            indicator_screen(Some(k)).render(&chrome, &mut fb, false, false).unwrap();
+            fb
+        };
+        let usb = render(KeyboardIndicator::usb());
+        let ble = render(KeyboardIndicator::ble(HidLinkState::Connected));
+        let mid_y = chrome.title.top_left.y + chrome.title.size.height as i32 / 2;
+        let left = 320 - TITLE_SIDE_MARGIN - USB_GLYPH_WIDTH;
+        let top = mid_y - USB_GLYPH_HEIGHT / 2;
+        for (dy, row) in USB_GLYPH_ROWS.iter().enumerate() {
+            for (dx, ch) in row.bytes().enumerate() {
+                let got = usb.pixel(Point::new(left + dx as i32, top + dy as i32));
+                let want = if ch == b'#' { palette::BRAND_BRIGHT } else { palette::SURFACE };
+                assert_eq!(got, want, "USB glyph pixel ({dx},{dy})");
+            }
+        }
+        let differs = (300..320).any(|x| (0..8).any(|y| usb.pixel(Point::new(x, y)) != ble.pixel(Point::new(x, y))));
+        assert!(differs, "USB and BLE glyphs must differ");
+    }
+
+    #[test]
+    fn a_usb_indicator_that_is_not_connected_never_draws_a_dimmed_usb_glyph() {
+        // No VBUS sensing: only a Connected USB target draws the USB glyph.
+        let k = KeyboardIndicator { state: HidLinkState::Disconnected, transport: OutputTransport::Usb };
+        let screen = indicator_screen(Some(k));
+        assert!(any_pixel_near_the_right_title_edge(&screen, palette::TEXT_SECONDARY), "falls back to the BLE glyph");
     }
 
     #[test]

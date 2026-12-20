@@ -259,7 +259,7 @@ fn typing_a_synced_credentials_username_and_password_through_the_full_nav_path_i
 
     assert_eq!(
         typed(addr),
-        vec![TypedStep::Type { text: KNOWN_USERNAME.to_string() }],
+        vec![TypedStep::Type { text: KNOWN_USERNAME.to_string(), transport: "ble".to_string() }],
         "the USERNAME field's 'Type username' row must emit exactly the synced username"
     );
 
@@ -286,7 +286,7 @@ fn typing_a_synced_credentials_username_and_password_through_the_full_nav_path_i
 
     assert_eq!(
         typed(addr),
-        vec![TypedStep::Type { text: KNOWN_USERNAME.to_string() }, TypedStep::Type { text: KNOWN_PASSWORD.to_string() }],
+        vec![TypedStep::Type { text: KNOWN_USERNAME.to_string(), transport: "ble".to_string() }, TypedStep::Type { text: KNOWN_PASSWORD.to_string(), transport: "ble".to_string() }],
         "both the username and password must have been captured, in emission order, byte-exact"
     );
 }
@@ -348,9 +348,9 @@ fn autofill_types_username_tab_password_as_one_atomic_sequence_over_http() {
     assert_eq!(
         typed(addr),
         vec![
-            TypedStep::Type { text: KNOWN_USERNAME.to_string() },
-            TypedStep::Key { key: "Tab".to_string() },
-            TypedStep::Type { text: KNOWN_PASSWORD.to_string() },
+            TypedStep::Type { text: KNOWN_USERNAME.to_string(), transport: "ble".to_string() },
+            TypedStep::Key { key: "Tab".to_string(), transport: "ble".to_string() },
+            TypedStep::Type { text: KNOWN_PASSWORD.to_string(), transport: "ble".to_string() },
         ],
         "Autofill must emit exactly one Sequence[Type(username), Key(Tab), Type(password)] over the real HTTP/App/run-loop path"
     );
