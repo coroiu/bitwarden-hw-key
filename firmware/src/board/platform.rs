@@ -21,6 +21,7 @@
 //! single fixed pair of concrete types across all builds.
 
 use bhk_core::platform::{DisplaySurface, InputSource, Platform};
+use bhk_core::NoFido;
 
 use super::ble_keyboard::BleHidKeyboard;
 use super::clock::EspClock;
@@ -46,6 +47,8 @@ pub struct BoardPlatform<D: DisplaySurface, I: InputSource> {
     keyboard: BleHidKeyboard,
     /// The `PowerControl` capability (epic `ai-bitwarden-hw-key-194`, the
     /// deep-sleep mechanism). Concrete, mirroring `keyboard` above.
+    /// Replaced by the real authenticator once this platform has one.
+    fido: NoFido,
     power: BoardPowerControl,
 }
 
@@ -61,7 +64,7 @@ impl<D: DisplaySurface, I: InputSource> BoardPlatform<D, I> {
     #[must_use]
     pub fn new(display: D, input: I, storage: NvsStorage, vault_storage: VaultBlobStorage, power: BoardPowerControl) -> Self {
         let keyboard = BleHidKeyboard::new().expect("failed to initialize the BLE HID keyboard actuator");
-        Self { display, input, clock: EspClock, storage, vault_storage, keyboard, power }
+        Self { display, input, clock: EspClock, storage, vault_storage, keyboard, power, fido: NoFido }
     }
 }
 
@@ -76,6 +79,7 @@ impl<D: DisplaySurface, I: InputSource> Platform for BoardPlatform<D, I> {
     /// store, no longer aliasing `Storage`/`NvsStorage` (see
     /// `vault_storage`'s doc comment below and [`VaultBlobStorage`]'s own
     /// module doc for the full design).
+    type Fido = NoFido;
     type VaultStorage = VaultBlobStorage;
 
     fn display(&mut self) -> &mut Self::Display {
@@ -104,6 +108,10 @@ impl<D: DisplaySurface, I: InputSource> Platform for BoardPlatform<D, I> {
 
     fn keyboard(&mut self) -> &mut Self::Keyboard {
         &mut self.keyboard
+    }
+
+    fn fido(&mut self) -> &mut Self::Fido {
+        &mut self.fido
     }
 
     fn power(&mut self) -> &mut Self::Power {

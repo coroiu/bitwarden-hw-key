@@ -65,6 +65,7 @@ fn sample_request(n: usize) -> SyncRequest {
                 password: format!("hunter{i}"),
                 uri: Some(format!("https://service{i}.example.com")),
                 notes: None,
+                passkeys: Vec::new(),
             })
             .collect(),
     }

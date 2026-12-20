@@ -33,3 +33,6 @@ pub mod status;
 pub mod store;
 #[cfg(any(test, feature = "test-client"))]
 pub mod test_client;
+
+/// The one authenticator a device has, shared by its transports and its UI.
+pub type Shared<S, R> = std::sync::Arc<std::sync::Mutex<authenticator::Authenticator<S, R>>>;

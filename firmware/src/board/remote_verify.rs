@@ -44,7 +44,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bhk_core::platform::{DisplayPower, DisplaySurface, FrameBuffer565};
+use bhk_core::platform::{Rectangle, DisplayPower, DisplaySurface, FrameBuffer565};
 use bhk_core::{platform::InputSource, NavIntent};
 use device_link::{encode_chunks, from_cbor, FramebufferHeader, MessageType, PixelFormat, WireIntent};
 use esp_idf_hal::delay::TickType;
@@ -128,6 +128,13 @@ impl<S: DisplaySurface> DisplaySurface for CapturingSurface<S> {
 
     fn flush(&mut self, framebuffer: &FrameBuffer565) -> Result<(), Self::Error> {
         self.inner.flush(framebuffer)?;
+        let mut last = self.last_frame.lock().unwrap();
+        framebuffer.write_be_bytes(&mut last);
+        Ok(())
+    }
+
+    fn flush_region(&mut self, framebuffer: &FrameBuffer565, region: Rectangle) -> Result<(), Self::Error> {
+        self.inner.flush_region(framebuffer, region)?;
         let mut last = self.last_frame.lock().unwrap();
         framebuffer.write_be_bytes(&mut last);
         Ok(())

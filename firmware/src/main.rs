@@ -157,6 +157,7 @@ fn demo_vault_items() -> Vec<VaultItem> {
             password: "hunter2".to_string(),
             uri: None,
             notes: None,
+            passkeys: Vec::new(),
         }
     }
 
@@ -225,6 +226,23 @@ fn vault_item_to_credential(item: &VaultItem) -> device_link::Credential {
         password: item.password.clone(),
         uri: item.uri.clone(),
         notes: item.notes.clone(),
+        passkeys: item.passkeys.iter().map(to_wire_passkey).collect(),
+    }
+}
+
+#[cfg(not(any(feature = "usb-link-echo", feature = "demo-seed")))]
+fn to_wire_passkey(passkey: &bhk_core::VaultPasskey) -> device_link::Passkey {
+    device_link::Passkey {
+        credential_id: passkey.credential_id.clone(),
+        rp_id: passkey.rp_id.clone(),
+        user_handle: passkey.user_handle.clone(),
+        user_name: passkey.user_name.clone(),
+        user_display_name: passkey.user_display_name.clone(),
+        rp_name: passkey.rp_name.clone(),
+        private_key: passkey.private_key.clone(),
+        discoverable: passkey.discoverable,
+        counter: passkey.counter,
+        creation_date: passkey.creation_date,
     }
 }
 

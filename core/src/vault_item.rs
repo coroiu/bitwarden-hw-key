@@ -32,4 +32,36 @@ pub struct VaultItem {
     pub password: String,
     pub uri: Option<String>,
     pub notes: Option<String>,
+    /// Absent in vaults persisted before passkeys existed.
+    #[serde(default)]
+    pub passkeys: Vec<VaultPasskey>,
+}
+
+/// A passkey of a vault item: the fields `fido_core`'s credential record
+/// needs from the vault. `Debug` never prints the private key.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultPasskey {
+    pub credential_id: Vec<u8>,
+    pub rp_id: String,
+    pub user_handle: Vec<u8>,
+    pub user_name: Option<String>,
+    pub user_display_name: Option<String>,
+    pub rp_name: Option<String>,
+    /// PKCS#8 DER, P-256.
+    pub private_key: Vec<u8>,
+    pub discoverable: bool,
+    /// 0 means none.
+    pub counter: u32,
+    /// Unix seconds.
+    pub creation_date: Option<u64>,
+}
+
+impl std::fmt::Debug for VaultPasskey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultPasskey")
+            .field("rp_id", &self.rp_id)
+            .field("user_name", &self.user_name)
+            .field("private_key", &"[redacted]")
+            .finish_non_exhaustive()
+    }
 }

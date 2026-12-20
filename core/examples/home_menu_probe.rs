@@ -27,6 +27,7 @@ fn item(name: &str, username: &str) -> bhk_core::VaultItem {
         password: "hunter2".to_string(),
         uri: None,
         notes: None,
+        passkeys: Vec::new(),
     }
 }
 

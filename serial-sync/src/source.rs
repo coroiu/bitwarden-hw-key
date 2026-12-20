@@ -27,8 +27,8 @@
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
-use bhk_core::{SyncSource, VaultItem};
-use push_protocol::Credential;
+use bhk_core::{SyncSource, VaultItem, VaultPasskey};
+use push_protocol::{Credential, Passkey};
 
 fn to_vault_item(credential: &Credential) -> VaultItem {
     VaultItem {
@@ -38,6 +38,22 @@ fn to_vault_item(credential: &Credential) -> VaultItem {
         password: credential.password.clone(),
         uri: credential.uri.clone(),
         notes: credential.notes.clone(),
+        passkeys: credential.passkeys.iter().map(to_vault_passkey).collect(),
+    }
+}
+
+fn to_vault_passkey(passkey: &Passkey) -> VaultPasskey {
+    VaultPasskey {
+        credential_id: passkey.credential_id.clone(),
+        rp_id: passkey.rp_id.clone(),
+        user_handle: passkey.user_handle.clone(),
+        user_name: passkey.user_name.clone(),
+        user_display_name: passkey.user_display_name.clone(),
+        rp_name: passkey.rp_name.clone(),
+        private_key: passkey.private_key.clone(),
+        discoverable: passkey.discoverable,
+        counter: passkey.counter,
+        creation_date: passkey.creation_date,
     }
 }
 
@@ -81,6 +97,7 @@ mod tests {
             password: "hunter2".to_string(),
             uri: Some("https://example.com".to_string()),
             notes: None,
+            passkeys: Vec::new(),
         }
     }
 
@@ -120,6 +137,7 @@ mod tests {
             password: "s3cr3t".to_string(),
             uri: Some("https://github.com".to_string()),
             notes: Some("work account".to_string()),
+            passkeys: Vec::new(),
         };
         let expected_id = cred.id;
         let mut source = SerialSyncSource::new(Arc::new(Mutex::new(vec![cred])));

@@ -73,6 +73,6 @@ pub use list::{ListItem, VerticalList, ROW_HEIGHT};
 pub use menu::{MenuItem, MenuList};
 pub use message::MessageView;
 pub use navigator::Navigator;
-pub use screen::Screen;
+pub use screen::{Redraw, Screen};
 pub use secret_field::{SecretField, MASK_GLYPH_COUNT};
 pub use widget::{Action, ChromeContribution, ChromeStatus, FocusEvent, Widget};

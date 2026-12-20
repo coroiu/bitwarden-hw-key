@@ -5,6 +5,7 @@
 //! + `focused_index`), reimplemented on `embedded-graphics`.
 
 use std::convert::Infallible;
+use std::time::Instant;
 
 use embedded_graphics::{
     draw_target::DrawTargetExt,
@@ -134,6 +135,51 @@ fn draw_ble_glyph(link_state: HidLinkState, right_cursor: i32, title_mid_y: i32,
     );
 
     right_cursor - ble_width - TITLE_ELEMENT_GAP
+}
+
+/// Drawn in the title bar of every screen of a build that lets the host
+/// approve security key requests.
+const TEST_BANNER: &str = "TEST BUILD: remote approve";
+const TEST_BANNER_PADDING: u32 = 4;
+
+/// What a tick changed on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Redraw {
+    Nothing,
+    Region(Rectangle),
+    Full,
+}
+
+/// The smallest rectangle covering both.
+#[must_use]
+pub(crate) fn union(a: Rectangle, b: Rectangle) -> Rectangle {
+    match (a.bottom_right(), b.bottom_right()) {
+        (Some(end_a), Some(end_b)) => Rectangle::with_corners(
+            Point::new(a.top_left.x.min(b.top_left.x), a.top_left.y.min(b.top_left.y)),
+            Point::new(end_a.x.max(end_b.x), end_a.y.max(end_b.y)),
+        ),
+        (Some(_), None) => a,
+        (None, _) => b,
+    }
+}
+
+/// Draws the test banner ending at `right`; returns the new right edge.
+fn draw_test_banner(right: i32, title: Rectangle, target: &mut FrameBuffer565) -> Result<i32, Infallible> {
+    let font = font::hint();
+    let width = text_width(&font, TEST_BANNER) + 2 * TEST_BANNER_PADDING;
+    let left = right - width as i32;
+    Rectangle::new(Point::new(left, title.top_left.y + 1), Size::new(width, title.size.height.saturating_sub(2)))
+        .into_styled(PrimitiveStyle::with_fill(palette::STATUS_ERROR))
+        .draw(target)?;
+    let _ = font.render_aligned(
+        TEST_BANNER,
+        Point::new(left + TEST_BANNER_PADDING as i32, title.top_left.y + title.size.height as i32 / 2),
+        VerticalPosition::Center,
+        HorizontalAlignment::Left,
+        FontColor::Transparent(palette::TEXT_PRIMARY),
+        target,
+    );
+    Ok(left - TITLE_ELEMENT_GAP)
 }
 
 pub struct Screen {
@@ -273,10 +319,56 @@ impl Screen {
     /// the focused widget's [`ChromeContribution`] (see
     /// [`Self::chrome_contribution`]) over this screen's static
     /// `title`/`hint` wherever the widget supplies one.
+    /// Where each visible widget draws within `content`, stacked top-down.
+    fn widget_areas(&self, content: Rectangle) -> Vec<Rectangle> {
+        let mut areas = Vec::with_capacity(self.widgets.len());
+        let mut y = content.top_left.y;
+        let bottom = content.top_left.y + content.size.height as i32;
+        for widget in &self.widgets {
+            if y >= bottom {
+                break;
+            }
+            let available = Size::new(content.size.width, (bottom - y) as u32);
+            let height = widget.measure(available).height.min(available.height);
+            areas.push(Rectangle::new(Point::new(content.top_left.x, y), Size::new(content.size.width, height)));
+            y += height as i32;
+        }
+        areas
+    }
+
+    pub(super) fn focused_captures_back(&self) -> bool {
+        self.focused_index.is_some_and(|index| self.widgets[index].captures_back())
+    }
+
+    /// Ticks every widget and reports how much has to be redrawn.
+    pub(super) fn tick(&mut self, now: Instant, chrome: &ChromeLayout) -> Redraw {
+        let areas_before = self.widget_areas(chrome.content);
+        let contribution_before = self.chrome_contribution();
+        let mut changed = Vec::new();
+        for (index, widget) in self.widgets.iter_mut().enumerate() {
+            if widget.tick(now) {
+                changed.push(index);
+            }
+        }
+        if changed.is_empty() {
+            return Redraw::Nothing;
+        }
+        let areas = self.widget_areas(chrome.content);
+        if areas != areas_before || self.chrome_contribution() != contribution_before {
+            return Redraw::Full;
+        }
+        changed
+            .into_iter()
+            .filter_map(|index| areas.get(index).copied())
+            .reduce(union)
+            .map_or(Redraw::Nothing, Redraw::Region)
+    }
+
     pub(super) fn render(
         &self,
         chrome: &ChromeLayout,
         target: &mut FrameBuffer565,
+        test_build: bool,
     ) -> Result<(), Infallible> {
         chrome.title.into_styled(PrimitiveStyle::with_fill(palette::SURFACE)).draw(target)?;
 
@@ -358,6 +450,10 @@ impl Screen {
         // title can never bleed into the readout/status dot — retiring the
         // old un-clipped single-blob title draw this bead's description
         // calls out.
+        if test_build {
+            right_cursor = draw_test_banner(right_cursor, chrome.title, target)?;
+        }
+
         let title_clip_width = (right_cursor - title_text_x).max(0) as u32;
         let title_rect = Rectangle::new(
             Point::new(title_text_x, chrome.title.top_left.y),
@@ -373,19 +469,8 @@ impl Screen {
             &mut title_target,
         );
 
-        let mut y = chrome.content.top_left.y;
-        let bottom = chrome.content.top_left.y + chrome.content.size.height as i32;
-        for widget in &self.widgets {
-            if y >= bottom {
-                break;
-            }
-            let available = Size::new(chrome.content.size.width, (bottom - y) as u32);
-            let requested = widget.measure(available);
-            let height = requested.height.min(available.height);
-
-            let area = Rectangle::new(Point::new(chrome.content.top_left.x, y), Size::new(chrome.content.size.width, height));
+        for (widget, area) in self.widgets.iter().zip(self.widget_areas(chrome.content)) {
             widget.render(area, target)?;
-            y += height as i32;
         }
 
         if chrome.hint.size.height > 0 {
@@ -444,7 +529,7 @@ mod tests {
         screen.initialize_focus();
         let chrome = super::super::chrome::compute_chrome(Size::new(320, 170));
         let mut fb = FrameBuffer565::new(320, 170);
-        screen.render(&chrome, &mut fb).unwrap();
+        screen.render(&chrome, &mut fb, false).unwrap();
         // Title bar was filled with its background color.
         assert_eq!(fb.pixel(Point::new(0, 0)), palette::SURFACE);
     }
@@ -490,7 +575,7 @@ mod tests {
     fn any_pixel_near_the_right_title_edge(screen: &Screen, color: embedded_graphics::pixelcolor::Rgb565) -> bool {
         let chrome = super::super::chrome::compute_chrome(Size::new(320, 170));
         let mut fb = FrameBuffer565::new(320, 170);
-        screen.render(&chrome, &mut fb).unwrap();
+        screen.render(&chrome, &mut fb, false).unwrap();
         (300..320).any(|x| (0..super::super::chrome::TITLE_BAR_HEIGHT as i32).any(|y| fb.pixel(Point::new(x, y)) == color))
     }
 

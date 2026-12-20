@@ -181,6 +181,7 @@ fn sample_credentials() -> Vec<Credential> {
             password: "S3cr3t-Pass!".to_string(),
             uri: Some("https://github.com".to_string()),
             notes: None,
+            passkeys: Vec::new(),
         },
         Credential {
             id: Uuid::new_v4(),
@@ -189,6 +190,7 @@ fn sample_credentials() -> Vec<Credential> {
             password: "Another$ecret9".to_string(),
             uri: Some("https://console.aws.amazon.com".to_string()),
             notes: Some("break-glass account".to_string()),
+            passkeys: Vec::new(),
         },
         Credential {
             id: Uuid::new_v4(),
@@ -197,6 +199,7 @@ fn sample_credentials() -> Vec<Credential> {
             password: "hunter2-hunter2".to_string(),
             uri: None,
             notes: None,
+            passkeys: Vec::new(),
         },
     ]
 }

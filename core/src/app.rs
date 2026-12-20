@@ -33,15 +33,21 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Instant;
+
+use embedded_graphics::geometry::OriginDimensions;
+use embedded_graphics::primitives::Rectangle;
 
 use crate::credential_detail_view::CredentialDetailView;
 use crate::credential_list_view::CredentialListView;
+use crate::fido::PromptAnswer;
 use crate::home_menu::HomeMenu;
 use crate::input::NavIntent;
 use crate::platform::{HidLinkState, OutputRequest, Storage};
 use crate::power::IdlePowerSetting;
 use crate::render::theme::palette;
-use crate::render::{Action, ConfirmView, FrameBuffer565, MenuItem, MessageView, Navigator, Screen};
+use crate::render::screen::union;
+use crate::render::{Action, ConfirmView, FrameBuffer565, MenuItem, MessageView, Navigator, Redraw, Screen};
 use crate::settings_view::SettingsView;
 use crate::sync_source::SyncSource;
 use crate::vault_item::VaultItem;
@@ -324,6 +330,11 @@ pub struct App {
     /// struct already uses elsewhere. See
     /// `.planning/decisions/2026-08-18-m2-ble-hid-output-seam.md`.
     pending_output: Vec<OutputRequest>,
+    /// Security key answers not yet drained by [`App::take_answers`].
+    pending_answers: Vec<(u32, PromptAnswer)>,
+    /// What ticking widgets changed since the last render; irrelevant while
+    /// `dirty` asks for the whole screen anyway.
+    dirty_region: Option<Rectangle>,
 }
 
 impl App {
@@ -380,6 +391,8 @@ impl App {
             framebuffer: FrameBuffer565::new(width, height),
             dirty: true,
             pending_output: Vec::new(),
+            pending_answers: Vec::new(),
+            dirty_region: None,
         }
     }
 
@@ -508,6 +521,7 @@ impl App {
             self.navigator.dispatch(intent);
         }
         self.pending_output.extend(self.navigator.take_output());
+        self.pending_answers.extend(self.navigator.take_answers());
         self.dirty = true;
     }
 
@@ -520,6 +534,51 @@ impl App {
     /// [`App::handle_input`]).
     pub fn take_output(&mut self) -> Vec<OutputRequest> {
         std::mem::take(&mut self.pending_output)
+    }
+
+    /// Drains the security key answers the user gave since the last call.
+    pub fn take_answers(&mut self) -> Vec<(u32, PromptAnswer)> {
+        std::mem::take(&mut self.pending_answers)
+    }
+
+    /// Shows `screen` above whatever is on screen, until
+    /// [`App::dismiss_interrupt`]. A second interrupt replaces the first.
+    pub fn present_interrupt(&mut self, screen: Screen) {
+        self.navigator.push_interrupt(screen);
+        self.dirty = true;
+    }
+
+    /// Returns to exactly the screen the interrupt covered. A no-op without
+    /// one.
+    pub fn dismiss_interrupt(&mut self) {
+        if self.navigator.dismiss_interrupt() {
+            self.dirty = true;
+        }
+    }
+
+    /// Lets the widgets on the current screen react to time passing.
+    pub fn tick(&mut self, now: Instant) {
+        match self.navigator.tick(now, self.framebuffer.size()) {
+            Redraw::Nothing => {}
+            Redraw::Region(region) => {
+                self.dirty_region = Some(self.dirty_region.map_or(region, |old| union(old, region)));
+            }
+            Redraw::Full => self.dirty = true,
+        }
+    }
+
+    /// The only part of the next [`App::render`] that differs from the last
+    /// one, or `None` if the whole frame has to be flushed. Read it before
+    /// rendering.
+    #[must_use]
+    pub fn flush_region(&self) -> Option<Rectangle> {
+        self.dirty_region.filter(|_| !self.dirty)
+    }
+
+    /// Marks every screen of this build as one the host can approve on.
+    pub fn set_test_build(&mut self, test_build: bool) {
+        self.navigator.set_test_build(test_build);
+        self.dirty = true;
     }
 
     /// Test-only seam: pushes an arbitrary `Screen` directly onto the
@@ -576,7 +635,7 @@ impl App {
     /// last time it was called.
     #[must_use]
     pub fn dirty(&self) -> bool {
-        self.dirty
+        self.dirty || self.dirty_region.is_some()
     }
 
     /// Forces the next [`App::render`] to redraw, without any actual
@@ -604,6 +663,7 @@ impl App {
             .render(&mut self.framebuffer)
             .expect("core DrawTarget is Infallible");
         self.dirty = false;
+        self.dirty_region = None;
         &self.framebuffer
     }
 }
@@ -630,6 +690,7 @@ mod tests {
             password: "hunter2".to_string(),
             uri: None,
             notes: None,
+            passkeys: Vec::new(),
         }
     }
 
