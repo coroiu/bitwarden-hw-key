@@ -1,10 +1,9 @@
 //! `authenticatorGetAssertion`: request parsing and the signed response.
 
 use ciborium::Value;
-use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 
 use crate::cbor::{self, Map};
-use crate::credential::{rp_id_hash, CredentialRecord};
+use crate::credential::{rp_id_hash, CredentialRecord, Signer};
 use crate::make_credential::{FLAG_UP, FLAG_UV};
 use crate::params::{self, as_array, as_bytes, as_map, descriptor_ids, get, option, required};
 use crate::status::Status;
@@ -69,7 +68,7 @@ impl GetAssertion {
     pub(crate) fn response(
         &self,
         record: &CredentialRecord,
-        key: &SigningKey,
+        key: &Signer,
         signing: Signing,
     ) -> Result<Vec<u8>, Status> {
         let mut auth_data = rp_id_hash(&self.rp_id).to_vec();
@@ -79,7 +78,7 @@ impl GetAssertion {
         auth_data.extend_from_slice(&signing.counter.to_be_bytes());
 
         let signed = [auth_data.as_slice(), &self.client_data_hash].concat();
-        let signature: Signature = key.sign(&signed);
+        let signature = key.sign(&signed).map_err(|_| Status::Other)?;
         let credential = Map::new()
             .entry("id", Value::Bytes(record.credential_id.clone()))
             .entry("type", "public-key");

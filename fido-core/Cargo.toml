@@ -16,6 +16,9 @@ test-client = []
 [dependencies]
 ciborium = "0.2"
 p256 = { version = "0.13", default-features = false, features = ["alloc", "ecdsa", "pkcs8"] }
+# `credential` signs and encodes keys without deriving the public key again.
+ecdsa = { version = "0.16", default-features = false, features = ["signing"] }
+sec1 = { version = "0.7", default-features = false, features = ["alloc", "der"] }
 rand_core = { version = "0.6", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_bytes = "0.11"

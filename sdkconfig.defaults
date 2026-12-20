@@ -233,3 +233,7 @@ CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
 # never burned on this project. If this breaks boot or BLE on hardware, drop it
 # and record why.
 CONFIG_EFUSE_VIRTUAL=y
+
+# P-256 is the slow part of an NFC reply, and Android gives up on one that
+# takes much longer than 600 ms.
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
