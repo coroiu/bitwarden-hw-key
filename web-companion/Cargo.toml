@@ -39,6 +39,10 @@ device-link = { path = "../device-link" }
 # `available_ports`/`SerialPortInfo`/`SerialPortType`/`UsbPortInfo`, used by
 # `crate::transport::usb_serial_targets` to filter by USB VID/PID.
 tokio-serial = "5.4"
+# Named only to turn on `UsbPortInfo::interface` in the `serialport` that
+# `tokio-serial` re-exports; `usb_serial_targets` picks the composite
+# device's CDC port with it.
+serialport = { version = "4", default-features = false, features = ["usbportinfo-interface"] }
 
 # Structured logging sink for frames the device sends unsolicited during a
 # handshake/push (`MessageType::Log`) -- see
