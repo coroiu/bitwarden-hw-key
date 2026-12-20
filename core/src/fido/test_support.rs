@@ -32,6 +32,10 @@ pub(crate) struct FakeState {
     pub pin_requests: Vec<PinRequest>,
     /// Outcomes for the next PIN operations and approvals; then success.
     pub refusals: std::collections::VecDeque<FidoError>,
+    /// Bump after changing `device` behind the app's back.
+    pub revision: u64,
+    /// Every `delete_credential` call.
+    pub deletes: Vec<(Vec<u8>, String)>,
 }
 
 #[derive(Clone, Default)]
@@ -87,7 +91,17 @@ impl FidoLink for FakeFido {
     fn apply_pin(&mut self, request: &PinRequest) -> Result<(), FidoError> {
         let mut state = self.0.borrow_mut();
         state.pin_requests.push(request.clone());
-        state.refusals.pop_front().map_or(Ok(()), Err)
+        let outcome = state.refusals.pop_front().map_or(Ok(()), Err);
+        drop(state);
+        match request {
+            PinRequest::Delete { credential_id, pin } if outcome.is_ok() => {
+                self.delete_credential(credential_id, pin)
+            }
+            _ => outcome,
+        }
+    }
+    fn credentials_revision(&mut self) -> u64 {
+        self.0.borrow().revision
     }
     fn pin_rng(&mut self) -> Option<PinRng> {
         self.0.borrow().rng.clone()
@@ -95,8 +109,12 @@ impl FidoLink for FakeFido {
     fn list_credentials(&mut self) -> Vec<PasskeyInfo> {
         self.0.borrow().device.clone()
     }
-    fn delete_credential(&mut self, _credential_id: &[u8], _pin: &str) -> Result<(), FidoError> {
-        self.0.borrow_mut().destructive_calls += 1;
+    fn delete_credential(&mut self, credential_id: &[u8], pin: &str) -> Result<(), FidoError> {
+        let mut state = self.0.borrow_mut();
+        state.destructive_calls += 1;
+        state.deletes.push((credential_id.to_vec(), pin.to_owned()));
+        state.device.retain(|p| p.credential_id != credential_id);
+        state.revision += 1;
         Ok(())
     }
     fn set_pin(&mut self, _pin: &str) -> Result<(), FidoError> {

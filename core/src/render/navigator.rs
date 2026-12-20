@@ -121,6 +121,10 @@ impl Navigator {
     fn apply_action(&mut self, action: Action) {
         match action {
             Action::PushView(builder) => self.push(builder()),
+            Action::ReplaceView(builder) => {
+                self.pop();
+                self.push(builder());
+            }
             Action::PopView | Action::Back => {
                 self.pop();
             }

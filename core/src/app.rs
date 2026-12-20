@@ -40,9 +40,10 @@ use embedded_graphics::primitives::Rectangle;
 
 use crate::credential_detail_view::CredentialDetailView;
 use crate::credential_list_view::CredentialListView;
-use crate::fido::{FidoError, FidoStatus, PendingPrompt, PinRequest, PromptAnswer};
+use crate::fido::{FidoError, FidoLink, FidoStatus, PendingPrompt, PinRequest, PromptAnswer};
 use crate::home_menu::HomeMenu;
 use crate::input::NavIntent;
+use crate::passkeys_view::{passkey_list_screen, Passkeys};
 use crate::platform::{HidLinkState, OutputRequest, Storage};
 use crate::power::IdlePowerSetting;
 use crate::render::theme::palette;
@@ -53,38 +54,38 @@ use crate::sync_source::SyncSource;
 use crate::vault_item::VaultItem;
 use crate::vault_store::{SyncStatus, VaultStore};
 
-/// Builds the app root screen: a [`HomeMenu`] with three fixed rows —
-/// Vault (item 0, default focus), Pair device (item 1), Settings (item
-/// 2) — wired via [`HomeMenu::on_activate_index`] (bead
-/// `ai-bitwarden-hw-key-mwg`, the Home/main-menu IA):
-///
-/// - Item 0 pushes the real [`credential_list_screen`].
-/// - Items 1/2 push [`placeholder_screen`]s — real stub *screens*, not
-///   disabled/greyed rows (per the ADR: swapping in the real Pair-device/
-///   Settings screens later is a one-line builder change here, not a
-///   reshape of the menu).
+/// Builds the app root screen: a [`HomeMenu`] with four fixed rows — Vault
+/// (item 0, default focus), Passkeys (1), Pair device (2), Settings (3) —
+/// wired via [`HomeMenu::on_activate_index`] (bead `ai-bitwarden-hw-key-mwg`,
+/// the Home/main-menu IA). Pair device is a real stub *screen*
+/// ([`placeholder_screen`]), not a disabled row.
 ///
 /// Vault being item 0 with `HomeMenu`'s default `selected = 0` is what
 /// gives "Vault is one press away" (per the ADR's rationale) without
-/// auto-entering it on boot — Home is still what's on screen first, so
-/// Pair device/Settings stay discoverable.
+/// auto-entering it on boot.
 fn home_screen(
     store: Rc<RefCell<VaultStore>>,
     link_state: Rc<Cell<HidLinkState>>,
     idle_power: Rc<Cell<IdlePowerSetting>>,
     settings_dirty: Rc<Cell<bool>>,
     vault_clear_requested: Rc<Cell<bool>>,
+    passkeys: Rc<RefCell<Passkeys>>,
 ) -> Screen {
     let store_for_activate = Rc::clone(&store);
     let store_for_settings = Rc::clone(&store);
-    let menu = HomeMenu::new(store, move |index| match index {
+    let passkeys_for_activate = Rc::clone(&passkeys);
+    let menu = HomeMenu::new(store, passkeys, move |index| match index {
         0 => {
             let store = Rc::clone(&store_for_activate);
             let link_state = Rc::clone(&link_state);
             Action::PushView(Box::new(move || credential_list_screen(store, link_state)))
         }
-        1 => Action::PushView(Box::new(|| placeholder_screen("Pair device", "BLE pairing is coming soon"))),
-        2 => {
+        1 => {
+            let passkeys = Rc::clone(&passkeys_for_activate);
+            Action::PushView(Box::new(move || passkey_list_screen(passkeys)))
+        }
+        2 => Action::PushView(Box::new(|| placeholder_screen("Pair device", "BLE pairing is coming soon"))),
+        3 => {
             let store = Rc::clone(&store_for_settings);
             let idle_power = Rc::clone(&idle_power);
             let settings_dirty = Rc::clone(&settings_dirty);
@@ -92,7 +93,7 @@ fn home_screen(
             Action::PushView(Box::new(move || settings_screen(store, idle_power, settings_dirty, vault_clear_requested)))
         }
         // Unreachable in practice: `HomeMenu` always clamps `selected`
-        // to its fixed 3-row range (see its `on_intent`/`move_selection`
+        // to its fixed 4-row range (see its `on_intent`/`move_selection`
         // clamp), so this callback is never invoked with an out-of-range
         // index. `Action::None` (rather than a `panic!`/`unreachable!`) is
         // the same defensive choice `Navigator`/`Screen` make elsewhere
@@ -317,6 +318,8 @@ pub struct App {
     /// a direct call for the same reason `settings_dirty` is: core
     /// widgets are platform-free and can't reach `Storage` themselves.
     vault_clear_requested: Rc<Cell<bool>>,
+    /// The security key's passkeys, shared with the screens that show them.
+    passkeys: Rc<RefCell<Passkeys>>,
     navigator: Navigator,
     framebuffer: FrameBuffer565,
     /// Whether the current screen state has changed since the last
@@ -374,12 +377,15 @@ impl App {
         let settings_dirty = Rc::new(Cell::new(false));
         let vault_clear_requested = Rc::new(Cell::new(false));
 
+        let passkeys = Rc::new(RefCell::new(Passkeys::default()));
+
         let navigator = Navigator::new(home_screen(
             Rc::clone(&store),
             Rc::clone(&link_state),
             Rc::clone(&idle_power),
             Rc::clone(&settings_dirty),
             Rc::clone(&vault_clear_requested),
+            Rc::clone(&passkeys),
         ));
         Self {
             store,
@@ -387,6 +393,7 @@ impl App {
             idle_power,
             settings_dirty,
             vault_clear_requested,
+            passkeys,
             navigator,
             framebuffer: FrameBuffer565::new(width, height),
             dirty: true,
@@ -566,6 +573,13 @@ impl App {
         }
     }
 
+    /// Reads the security key's passkeys again if they may have changed.
+    pub fn refresh_passkeys(&mut self, fido: &mut impl FidoLink) {
+        if self.passkeys.borrow_mut().refresh(fido) {
+            self.dirty = true;
+        }
+    }
+
     /// Lets the interrupt screen follow its request.
     pub fn update_prompt(&mut self, pending: &PendingPrompt) {
         if self.navigator.prompt(pending) {
@@ -606,12 +620,17 @@ impl App {
 
     /// Lets the widgets on the current screen react to time passing.
     pub fn tick(&mut self, now: Instant) {
+        let depth = self.navigator.depth();
         match self.navigator.tick(now, self.framebuffer.size()) {
             Redraw::Nothing => {}
             Redraw::Region(region) => {
                 self.dirty_region = Some(self.dirty_region.map_or(region, |old| union(old, region)));
             }
             Redraw::Full => self.dirty = true,
+        }
+        // A widget may have left its own screen.
+        if self.navigator.depth() != depth {
+            self.dirty = true;
         }
         self.collect_actions();
     }
@@ -952,8 +971,8 @@ mod tests {
     }
 
     #[test]
-    fn home_item_1_pushes_a_placeholder_screen_for_the_not_yet_implemented_pair_device_feature() {
-        // Pair device (item 1) is still a real, pushable stub screen per
+    fn home_item_2_pushes_a_placeholder_screen_for_the_not_yet_implemented_pair_device_feature() {
+        // Pair device (item 2) is still a real, pushable stub screen per
         // the ADR ("stubbed items are real placeholder screens, not
         // disabled rows") -- proven here the same way the Vault row is
         // proven above: drive real input through the real `App`, assert
@@ -963,7 +982,7 @@ mod tests {
         let mut app = App::new(320, 170, vec![]);
         assert_eq!(app.navigator_depth(), 1);
 
-        app.handle_input(vec![NavIntent::Next]); // Vault -> Pair device
+        app.handle_input(vec![NavIntent::Next, NavIntent::Next]); // Vault -> Passkeys -> Pair device
         app.handle_input(vec![NavIntent::Activate]);
         assert_eq!(app.navigator_depth(), 2, "activating the Pair device row should push a placeholder screen");
         app.handle_input(vec![NavIntent::Back]);
@@ -971,14 +990,14 @@ mod tests {
     }
 
     /// Navigates from a fresh `App`'s Home root to the Settings screen:
-    /// Vault -> Pair device -> Settings, then `Activate`.
+    /// Vault -> Passkeys -> Pair device -> Settings, then `Activate`.
     fn enter_settings(app: &mut App) {
-        app.handle_input(vec![NavIntent::Next, NavIntent::Next]); // Vault -> Pair device -> Settings
+        app.handle_input(vec![NavIntent::Next; 3]);
         app.handle_input(vec![NavIntent::Activate]);
     }
 
     #[test]
-    fn home_item_2_pushes_the_real_settings_screen() {
+    fn home_item_3_pushes_the_real_settings_screen() {
         let mut app = App::new(320, 170, vec![]);
         enter_settings(&mut app);
         assert_eq!(app.navigator_depth(), 2, "activating the Settings row should push the real Settings screen");

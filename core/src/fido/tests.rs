@@ -377,10 +377,10 @@ fn run_pushes_vault_passkeys_at_boot_and_on_change_and_clearing_spares_the_devic
 
     // Settings, "Clear all items", "Clear everything"; the companion has
     // meanwhile stopped holding any item.
-    let steps: [NavIntent; 6] = [Next, Next, Activate, Next, Activate, Next];
-    drive(&mut platform, &mut app, &mut sync, None, 10, |i| match i {
-        1..=6 => input.0.borrow_mut().push(steps[i as usize - 1]),
-        7 => {
+    let steps: [NavIntent; 7] = [Next, Next, Next, Activate, Next, Activate, Next];
+    drive(&mut platform, &mut app, &mut sync, None, 11, |i| match i {
+        1..=7 => input.0.borrow_mut().push(steps[i as usize - 1]),
+        8 => {
             live.0.borrow_mut().clear();
             input.0.borrow_mut().push(Activate);
         }
@@ -517,4 +517,26 @@ fn delete_and_reset_and_settings_go_through_the_link() {
     assert!(!link.status().nfc_enabled);
     link.factory_reset().unwrap();
     assert!(!link.status().pin_set);
+}
+
+#[test]
+fn the_revision_follows_registration_vault_pushes_and_a_delete_request() {
+    let mut link = real(MemStore::default());
+    let empty = link.credentials_revision();
+    register_device_passkey(&mut link, "device.example");
+    let registered = link.credentials_revision();
+    assert_ne!(empty, registered);
+    link.set_vault_passkeys(&[item("GitHub", Some("vault.example"))]);
+    assert_ne!(registered, link.credentials_revision());
+
+    link.set_pin("1234").unwrap();
+    let credential_id = link.list_credentials()[0].credential_id.clone();
+    let before = link.credentials_revision();
+    link.apply_pin(&PinRequest::Delete {
+        credential_id,
+        pin: "1234".into(),
+    })
+    .unwrap();
+    assert_ne!(before, link.credentials_revision());
+    assert_eq!(link.list_credentials().len(), 1);
 }

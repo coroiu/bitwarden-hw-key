@@ -62,6 +62,8 @@ pub enum Action {
     /// Pop the current screen (e.g. "selection complete, return to the
     /// list that opened me").
     PopView,
+    /// Pop the current screen and push another in its place.
+    ReplaceView(Box<dyn FnOnce() -> Screen>),
     /// Semantic back-navigation, as distinct from `PopView`: a widget may
     /// want to signal "back" for reasons other than "I'm done" (e.g.
     /// cancelling an in-progress action). The `Navigator` currently treats

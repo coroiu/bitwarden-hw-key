@@ -115,6 +115,20 @@ impl Emulator {
         }
     }
 
+    /// The first screenshot, other than `not`, that stays put for longer than
+    /// a countdown bar holds still.
+    fn settled_screenshot(&self, not: &[u8]) -> Vec<u8> {
+        let start = Instant::now();
+        loop {
+            let first = self.screenshot_where(|png| png != not);
+            std::thread::sleep(Duration::from_millis(300));
+            if self.screenshot_where(|_| true) == first {
+                return first;
+            }
+            assert!(start.elapsed() < TIMEOUT, "the screen never settled");
+        }
+    }
+
     fn approve(&self) {
         self.ok("POST", "/api/fido/decision", br#"{"decision":"approve"}"#);
     }
@@ -220,8 +234,9 @@ fn make_credential_over_usb_and_nfc_is_prompted_approved_and_attested() {
     let response = hid_receive(&mut stream);
     assert_eq!((response.cid, response.command), (cid, CMD_CBOR));
     let _ = verify_attestation(&response.payload, &request);
-    emulator.screenshot_where(|png| png == home);
     assert_eq!(emulator.state()["device_credentials"], 1);
+    // Back on Home, which now counts the passkey.
+    let home = emulator.settled_screenshot(&home);
 
     // NFC: the first tap is refused and only raises the prompt.
     let request = MakeCredentialRequest::new("nfc.example", &[2]);

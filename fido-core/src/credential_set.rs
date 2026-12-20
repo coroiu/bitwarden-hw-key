@@ -32,6 +32,7 @@ impl VaultSnapshot {
 pub struct CredentialSet<S> {
     device: DeviceCredentialStore<S>,
     vault: VaultSnapshot,
+    revision: u64,
 }
 
 impl<S: FidoStore> CredentialSet<S> {
@@ -40,6 +41,7 @@ impl<S: FidoStore> CredentialSet<S> {
         Self {
             device,
             vault: VaultSnapshot::default(),
+            revision: 0,
         }
     }
 
@@ -49,6 +51,7 @@ impl<S: FidoStore> CredentialSet<S> {
     }
 
     pub fn device_mut(&mut self) -> &mut DeviceCredentialStore<S> {
+        self.revision += 1;
         &mut self.device
     }
 
@@ -60,6 +63,14 @@ impl<S: FidoStore> CredentialSet<S> {
     /// Replaces the vault snapshot. Never touches the device store.
     pub fn set_vault_passkeys(&mut self, records: Vec<CredentialRecord>) {
         self.vault = VaultSnapshot::new(records);
+        self.revision += 1;
+    }
+
+    /// Changes whenever [`Self::list`] may have, so a UI knows when to read
+    /// it again. It can also change when the list did not.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Device records, then vault records.

@@ -108,6 +108,8 @@ pub enum PinRequest {
     Verify(String),
     Set(String),
     Change { current: String, new: String },
+    /// Delete a device passkey.
+    Delete { credential_id: Vec<u8>, pin: String },
 }
 
 impl std::fmt::Debug for PinRequest {
@@ -116,6 +118,7 @@ impl std::fmt::Debug for PinRequest {
             Self::Verify(_) => "Verify(<redacted>)",
             Self::Set(_) => "Set(<redacted>)",
             Self::Change { .. } => "Change(<redacted>)",
+            Self::Delete { .. } => "Delete(<redacted>)",
         })
     }
 }
@@ -178,6 +181,9 @@ pub trait FidoLink {
 
     fn status(&mut self) -> FidoStatus;
 
+    /// Changes whenever [`Self::list_credentials`] may have.
+    fn credentials_revision(&mut self) -> u64;
+
     /// Device passkeys, then vault passkeys.
     fn list_credentials(&mut self) -> Vec<PasskeyInfo>;
 
@@ -221,6 +227,7 @@ pub trait FidoLink {
             PinRequest::Verify(pin) => self.verify_pin(pin),
             PinRequest::Set(pin) => self.set_pin(pin),
             PinRequest::Change { current, new } => self.change_pin(current, new),
+            PinRequest::Delete { credential_id, pin } => self.delete_credential(credential_id, pin),
         }
     }
 
@@ -256,6 +263,9 @@ impl FidoLink for NoFido {
     }
     fn status(&mut self) -> FidoStatus {
         FidoStatus::default()
+    }
+    fn credentials_revision(&mut self) -> u64 {
+        0
     }
     fn list_credentials(&mut self) -> Vec<PasskeyInfo> {
         Vec::new()
@@ -445,6 +455,10 @@ impl<S: FidoStore + 'static, R: CryptoRngCore + 'static> FidoLink for fido_core:
 
     fn status(&mut self) -> FidoStatus {
         status_of(&lock(self), now_ms())
+    }
+
+    fn credentials_revision(&mut self) -> u64 {
+        lock(self).credentials().revision()
     }
 
     fn list_credentials(&mut self) -> Vec<PasskeyInfo> {
