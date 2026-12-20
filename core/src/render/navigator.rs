@@ -39,6 +39,7 @@ pub struct Navigator {
     /// The stack depth below the interrupt screen, while one is shown.
     interrupt_floor: Option<usize>,
     test_build: bool,
+    safe_usb: bool,
 }
 
 impl Navigator {
@@ -55,6 +56,7 @@ impl Navigator {
             pending_disarm: false,
             interrupt_floor: None,
             test_build: false,
+            safe_usb: false,
         }
     }
 
@@ -231,6 +233,11 @@ impl Navigator {
         self.test_build = test_build;
     }
 
+    /// Shows the "SAFE USB" status on every screen.
+    pub fn set_safe_usb(&mut self, safe_usb: bool) {
+        self.safe_usb = safe_usb;
+    }
+
     pub fn dispatch(&mut self, intent: NavIntent) {
         match intent {
             NavIntent::Next | NavIntent::NextN(_) => {
@@ -285,7 +292,7 @@ impl Navigator {
     pub fn render(&self, target: &mut FrameBuffer565) -> Result<(), Infallible> {
         target.clear(palette::BACKGROUND)?;
         let chrome = compute_chrome(target.size());
-        self.current().render(&chrome, target, self.test_build)
+        self.current().render(&chrome, target, self.test_build, self.safe_usb)
     }
 }
 

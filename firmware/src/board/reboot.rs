@@ -6,7 +6,6 @@ use std::time::Duration;
 use device_link::{encode_frame, from_cbor, MessageType, RebootTarget};
 use esp_idf_svc::sys;
 
-#[cfg(not(feature = "usb-otg-spike"))]
 use super::boot_guard;
 
 /// The USB-Serial-JTAG driver (ESP-IDF 5.3) has no "wait until sent" call, so
@@ -37,11 +36,7 @@ pub fn handle(payload: &[u8], send: impl FnOnce(&[u8]), before_restart: impl FnO
 
     match target {
         RebootTarget::Normal => {}
-        #[cfg(not(feature = "usb-otg-spike"))]
         RebootTarget::SafeUsb => boot_guard::request_safe_mode(),
-        // SPIKE: arms the deliberate crash loop instead, which ends in safe mode.
-        #[cfg(feature = "usb-otg-spike")]
-        RebootTarget::SafeUsb => super::usb_otg_spike::arm_crash_loop(),
         RebootTarget::Download => {
             let register = RTC_CNTL_OPTION1_REG as *mut u32;
             // SAFETY: a documented, always-mapped RTC controller register;

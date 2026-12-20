@@ -12,6 +12,23 @@ use std::fmt::{self, Write as _};
 
 use device_link::MAX_LAST_PANIC_CHARS;
 
+mod usb_watchdog;
+
+pub use usb_watchdog::{
+    Fault, LinkStatus, UsbWatchdog, ENUMERATION_TIMEOUT, FIRST_FRAME_TIMEOUT, IDLE_TIMEOUT,
+    RX_STALL_TIMEOUT,
+};
+
+/// Consecutive crash resets after which USB stays on USB-Serial-JTAG.
+pub const SAFE_MODE_CRASHES: u8 = 3;
+
+/// Whether this boot leaves USB on USB-Serial-JTAG instead of starting the
+/// composite device.
+#[must_use]
+pub fn usb_safe_mode(crash_count: u8, safe_requested: bool) -> bool {
+    safe_requested || crash_count >= SAFE_MODE_CRASHES
+}
+
 /// Marks an initialised record. Change it whenever the layout changes.
 const MAGIC: u32 = 0x4248_4B01;
 /// Room for [`MAX_LAST_PANIC_CHARS`] characters of any UTF-8 width.
@@ -139,7 +156,10 @@ impl BootRecord {
             self.reset();
         }
         self.panic_len = 0;
-        let mut writer = PanicWriter { record: self, chars: 0 };
+        let mut writer = PanicWriter {
+            record: self,
+            chars: 0,
+        };
         // An error only means the message was truncated.
         let _ = write!(writer, "{message}");
     }
@@ -201,6 +221,27 @@ mod tests {
             safe_request: 1,
             panic: [0xFF; PANIC_CAPACITY],
         }
+    }
+
+    #[test]
+    fn three_crashes_or_a_request_mean_safe_mode() {
+        assert!(!usb_safe_mode(0, false));
+        assert!(!usb_safe_mode(SAFE_MODE_CRASHES - 1, false));
+        assert!(usb_safe_mode(SAFE_MODE_CRASHES, false));
+        assert!(usb_safe_mode(u8::MAX, false));
+        assert!(usb_safe_mode(0, true));
+    }
+
+    #[test]
+    fn a_crash_loop_reaches_safe_mode_on_the_third_boot() {
+        let mut record = BootRecord::new();
+        let modes: Vec<bool> = (0..3)
+            .map(|_| {
+                let state = record.boot(ResetReason::Panic);
+                usb_safe_mode(state.crash_count, state.safe_requested)
+            })
+            .collect();
+        assert_eq!(modes, [false, false, true]);
     }
 
     #[test]
@@ -292,6 +333,9 @@ mod tests {
         let mut record = BootRecord::new();
         record.record_panic(&"a long first message");
         record.record_panic(&"short");
-        assert_eq!(record.boot(ResetReason::Panic).last_panic.as_deref(), Some("short"));
+        assert_eq!(
+            record.boot(ResetReason::Panic).last_panic.as_deref(),
+            Some("short")
+        );
     }
 }

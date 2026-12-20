@@ -23,6 +23,9 @@ void bhk_usb_stop_to_jtag(void);
 // True while the host has the device configured.
 bool bhk_usb_mounted(void);
 
+// True while the bus is suspended: the host sleeps, or the cable is out.
+bool bhk_usb_suspended(void);
+
 // Number of USB bus resets seen since bhk_usb_start.
 uint32_t bhk_usb_bus_reset_count(void);
 

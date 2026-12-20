@@ -297,6 +297,10 @@ bool bhk_usb_mounted(void) {
     return s_running && tud_mounted();
 }
 
+bool bhk_usb_suspended(void) {
+    return s_running && tud_suspended();
+}
+
 uint32_t bhk_usb_bus_reset_count(void) {
     return s_bus_resets;
 }

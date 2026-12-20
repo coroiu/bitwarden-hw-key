@@ -673,6 +673,12 @@ impl App {
         self.dirty = true;
     }
 
+    /// Marks every screen with "SAFE USB": composite USB is off this boot.
+    pub fn set_safe_usb(&mut self, safe_usb: bool) {
+        self.navigator.set_safe_usb(safe_usb);
+        self.dirty = true;
+    }
+
     /// Test-only seam: pushes an arbitrary `Screen` directly onto the
     /// navigator, bypassing `App`'s fixed Home/Vault/Detail screen
     /// hierarchy. Exists so `crate::run`'s tests (a different module, with

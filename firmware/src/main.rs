@@ -114,7 +114,9 @@ use serial_sync::{encode_reply, SerialSyncReceiver};
 #[cfg(not(any(feature = "usb-link-echo", feature = "demo-seed")))]
 use serial_sync::SerialSyncSource;
 #[cfg(not(feature = "usb-link-echo"))]
-use crate::board::{boot_guard, framed_log, reboot, UsbSerialJtagLink};
+use crate::board::{boot_guard, framed_log, reboot, UsbLink, UsbSerialJtagLink};
+#[cfg(all(feature = "usb-otg", not(feature = "usb-link-echo")))]
+use crate::board::usb_composite;
 
 // WS5 (bead ai-bitwarden-hw-key-2ox.5): the agent verify-seam, behind the
 // off-by-default `remote-verify` feature.
@@ -371,7 +373,7 @@ fn write_reply_with_retry(link: &framed_log::SharedUsbLink, frame: &[u8]) {
 }
 
 /// The device side of the serial link: one `device_link::Decoder` routes each
-/// frame read off the shared `UsbSerialJtagLink`.
+/// frame read off the shared `UsbLink`.
 ///
 /// - `Reboot` -> `board::reboot`
 /// - `InputInject` -> `remote_verify::inject_handler` (`remote-verify` only)
@@ -406,6 +408,8 @@ fn serial_sync_rx_loop(
         // read per 10ms tick cannot keep up with an unpaced host write
         // (ai-bitwarden-hw-key-1u9).
         loop {
+            #[cfg(feature = "usb-otg")]
+            usb_composite::beat(&link);
             let read_result = {
                 let mut guard = link.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard.read_nonblocking(&mut buf)
@@ -427,20 +431,19 @@ fn serial_sync_rx_loop(
             while let Some(result) = decoder.poll() {
                 // Framing noise: the decoder resyncs past it on its own.
                 let Ok(frame) = result else { continue };
-                #[cfg(feature = "usb-otg-spike")]
-                crate::board::usb_otg_spike::host_seen();
+                #[cfg(feature = "usb-otg")]
+                usb_composite::host_frame();
                 match frame.msg_type {
                     MessageType::Reboot => {
                         reboot::handle(
                             &frame.payload,
                             |ack| write_reply_with_retry(&link, ack),
-                            #[cfg_attr(not(feature = "usb-otg-spike"), allow(unused_variables))]
-                            |target| {
-                                // Download mode is only reachable over USB-Serial-JTAG.
-                                #[cfg(feature = "usb-otg-spike")]
-                                if target == device_link::RebootTarget::Download {
-                                    crate::board::usb_otg_spike::stop(&link);
-                                }
+                            // Download mode is only reachable over
+                            // USB-Serial-JTAG, and the PHY routing survives a
+                            // restart.
+                            |_target| {
+                                #[cfg(feature = "usb-otg")]
+                                usb_composite::stop(&link);
                             },
                         );
                     }
@@ -472,7 +475,7 @@ fn serial_sync_rx_loop(
 
 /// What `Pong` reports about this firmware.
 #[cfg(not(feature = "usb-link-echo"))]
-fn device_descriptor(boot: BootReport) -> DeviceDescriptor {
+fn device_descriptor(boot: BootReport, usb_mode: &str) -> DeviceDescriptor {
     // `black_box` keeps the whole marker, not just the id inside it, in the
     // image.
     let marker = std::hint::black_box(BUILD_ID_MARKER);
@@ -484,7 +487,7 @@ fn device_descriptor(boot: BootReport) -> DeviceDescriptor {
         panel_h: DISPLAY_HEIGHT,
         build_id: build_id.to_string(),
         features: env!("BHK_FEATURES").split(',').map(str::to_string).collect(),
-        usb_mode: "jtag".to_string(),
+        usb_mode: usb_mode.to_string(),
         boot: Some(boot),
     }
 }
@@ -500,7 +503,7 @@ fn device_descriptor(boot: BootReport) -> DeviceDescriptor {
 fn install_framed_log(usb_serial: USB_SERIAL, d_minus: Gpio19, d_plus: Gpio20) -> Option<framed_log::SharedUsbLink> {
     match UsbSerialJtagLink::new(usb_serial, d_minus, d_plus) {
         Ok(link) => {
-            let shared: framed_log::SharedUsbLink = Arc::new(Mutex::new(link));
+            let shared: framed_log::SharedUsbLink = Arc::new(Mutex::new(UsbLink::new(link)));
             framed_log::install(Arc::clone(&shared), log::LevelFilter::Info).expect(
                 "framed_log::install must only be called once per process, and nothing else installs a logger first in this binary",
             );
@@ -529,9 +532,6 @@ fn main() -> Result<(), EspError> {
 
     // The OTG pin routing survives panics and `esp_restart`: hand the PHY back
     // before anything can fail, so the console and espflash work during init.
-    #[cfg(feature = "usb-otg-spike")]
-    // SAFETY: reads RTC_CNTL_USB_CONF_REG, a documented, always-mapped register.
-    let usb_conf_at_boot = unsafe { (0x6000_8120 as *const u32).read_volatile() };
     #[cfg(feature = "usb-otg")]
     board::usb_otg_ffi::stop_to_jtag();
 
@@ -547,9 +547,18 @@ fn main() -> Result<(), EspError> {
     );
     boot_guard::clear_crash_count_when_stable();
 
-    // Link proof only: composite USB is not started yet.
+    // Decided here so that `Pong` reports it from the first reply. Composite
+    // USB needs the serial link: without it nothing could reboot the device.
     #[cfg(feature = "usb-otg")]
-    board::usb_otg_ffi::keep_linked();
+    let composite = shared_usb_link.is_some() && !::boot_guard::usb_safe_mode(boot_report.crash_count, safe_requested);
+    #[cfg(feature = "usb-otg")]
+    let usb_mode = if composite { "composite" } else { "safe" };
+    #[cfg(not(feature = "usb-otg"))]
+    let usb_mode = "jtag";
+    #[cfg(feature = "usb-otg")]
+    if let Some(link) = shared_usb_link.as_ref().filter(|_| composite) {
+        link.lock().unwrap_or_else(std::sync::PoisonError::into_inner).hold_for_composite();
+    }
 
     let display = St7789Surface::new(
         peripherals.lcd_spi,
@@ -616,19 +625,7 @@ fn main() -> Result<(), EspError> {
 
     // The RX thread owns the receiver. Under `demo-seed` nothing reads the
     // vault it fills; the thread is there for `Ping` and `Reboot`.
-    #[cfg(feature = "usb-otg-spike")]
-    let composite = boot_report.crash_count < 3 && !safe_requested;
-    #[cfg_attr(not(feature = "usb-otg-spike"), allow(unused_mut))]
-    let mut descriptor = device_descriptor(boot_report);
-    #[cfg(feature = "usb-otg-spike")]
-    {
-        if composite {
-            crate::board::usb_otg_spike::expect_composite();
-        }
-        descriptor.usb_mode = if composite { "composite" } else { "safe" }.to_string();
-        // Bit 19 set = the internal PHY was still routed to USB-OTG at boot.
-        descriptor.fw_version = format!("{} usbconf_at_boot={usb_conf_at_boot:#010x}", descriptor.fw_version);
-    }
+    let descriptor = device_descriptor(boot_report, usb_mode);
     #[cfg_attr(feature = "demo-seed", allow(unused_mut))]
     let mut receiver = SerialSyncReceiver::new(descriptor);
     // Bead ai-bitwarden-hw-key-dh9: seed the receiver's shared vault BEFORE
@@ -670,8 +667,8 @@ fn main() -> Result<(), EspError> {
         (sync, initial_items)
     };
 
-    #[cfg(feature = "usb-otg-spike")]
-    let spike_link = shared_usb_link.clone();
+    #[cfg(feature = "usb-otg")]
+    let composite_link = shared_usb_link.clone().filter(|_| composite);
 
     if let Some(link) = shared_usb_link {
         // Generous stack (recall bead ai-bitwarden-hw-key-1k8's main-task
@@ -740,16 +737,15 @@ fn main() -> Result<(), EspError> {
     // The PHY switch is the last init step: everything above (NFC included)
     // allocates as it does in a build without composite USB, and can still be
     // reached over USB-Serial-JTAG if it fails.
-    #[cfg(feature = "usb-otg-spike")]
+    #[cfg(feature = "usb-otg")]
     {
-        use crate::board::usb_otg_spike;
-        match spike_link {
-            Some(link) if composite => usb_otg_spike::start(&link),
-            _ => usb_otg_spike::disarm_crash_loop(),
+        app.set_safe_usb(!composite);
+        if let Some(link) = composite_link {
+            usb_composite::start(&link);
         }
         // SAFETY: reads a heap statistic.
         let internal_free = unsafe { esp_idf_svc::sys::heap_caps_get_free_size(esp_idf_svc::sys::MALLOC_CAP_INTERNAL) };
-        log::info!("usb-otg-spike: composite={composite} internal_free={internal_free}");
+        log::info!("usb: mode={usb_mode} internal_free={internal_free}");
     }
 
     log::info!("Entering main loop");
@@ -869,7 +865,7 @@ fn main() -> Result<(), EspError> {
         }
     };
 
-    let shared: SharedUsbLink = Arc::new(Mutex::new(link));
+    let shared: SharedUsbLink = Arc::new(Mutex::new(crate::board::UsbLink::new(link)));
     crate::board::framed_log::install(Arc::clone(&shared), log::LevelFilter::Info)
         .expect("framed_log::install must only be called once per process, and nothing else installs a logger first in this binary");
 

@@ -53,7 +53,7 @@ use super::framed_log::SharedUsbLink;
 
 /// [`bhk_core::platform::PowerControl`] for the T-Embed CC1101.
 ///
-/// Holds an `Option<SharedUsbLink>` (the same `Arc<Mutex<UsbSerialJtagLink>>`
+/// Holds an `Option<SharedUsbLink>` (the same `Arc<Mutex<UsbLink>>`
 /// handle `main.rs` already threads to the framed logger and the
 /// serial-sync RX thread) purely to read `is_connected()` off it --
 /// `BoardPowerControl` never itself reads or writes bytes on the link.
@@ -74,7 +74,7 @@ impl BoardPowerControl {
 }
 
 impl PowerControl for BoardPowerControl {
-    /// Reads `UsbSerialJtagLink::is_connected` off the shared link. If the
+    /// Reads `UsbLink::is_connected` off the shared link. If the
     /// link never came up this boot (`usb_link: None`), conservatively
     /// reports `true` ("assume connected, never sleep") rather than `false`
     /// -- per this crate's "prefer safe abstractions first" / fail-safe
