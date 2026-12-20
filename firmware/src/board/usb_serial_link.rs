@@ -173,6 +173,14 @@ impl<'d> UsbSerialJtagLink<'d> {
     /// display-render-loop-adjacent context where blocking on I/O would
     /// stall rendering (see this crate's real-time render-loop standard).
     pub fn read_nonblocking(&mut self, buf: &mut [u8]) -> Result<usize, EspError> {
+        #[cfg(all(feature = "usb-otg-spike", not(feature = "usb-link-echo")))]
+        if super::usb_otg_spike::active() {
+            return Ok(super::usb_otg_ffi::cdc_read(buf));
+        }
+        #[cfg(all(feature = "usb-otg-spike", not(feature = "usb-link-echo")))]
+        if super::usb_otg_spike::pending() {
+            return Ok(0);
+        }
         self.driver.read(buf, NON_BLOCK)
     }
 
@@ -230,6 +238,11 @@ impl<'d> UsbSerialJtagLink<'d> {
     ///
     /// Returns `EspError` under the same conditions as [`Self::write`].
     pub fn write_timeout(&mut self, bytes: &[u8], timeout: TickType_t) -> Result<usize, EspError> {
+        #[cfg(all(feature = "usb-otg-spike", not(feature = "usb-link-echo")))]
+        if super::usb_otg_spike::active() {
+            let ms = u64::from(timeout) * 1000 / u64::from(esp_idf_hal::sys::configTICK_RATE_HZ);
+            return Ok(super::usb_otg_ffi::cdc_write(bytes, u32::try_from(ms).unwrap_or(u32::MAX)));
+        }
         self.driver.write(bytes, timeout)
     }
 
@@ -244,6 +257,10 @@ impl<'d> UsbSerialJtagLink<'d> {
     /// returning `Ok(0)`), so the default build genuinely never calls it.
     #[allow(dead_code)]
     pub fn is_connected(&self) -> bool {
+        #[cfg(all(feature = "usb-otg-spike", not(feature = "usb-link-echo")))]
+        if super::usb_otg_spike::active() {
+            return super::usb_otg_ffi::mounted();
+        }
         self.driver.is_connected()
     }
 }

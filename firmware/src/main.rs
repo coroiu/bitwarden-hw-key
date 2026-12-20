@@ -427,9 +427,22 @@ fn serial_sync_rx_loop(
             while let Some(result) = decoder.poll() {
                 // Framing noise: the decoder resyncs past it on its own.
                 let Ok(frame) = result else { continue };
+                #[cfg(feature = "usb-otg-spike")]
+                crate::board::usb_otg_spike::host_seen();
                 match frame.msg_type {
                     MessageType::Reboot => {
-                        reboot::handle(&frame.payload, |ack| write_reply_with_retry(&link, ack));
+                        reboot::handle(
+                            &frame.payload,
+                            |ack| write_reply_with_retry(&link, ack),
+                            #[cfg_attr(not(feature = "usb-otg-spike"), allow(unused_variables))]
+                            |target| {
+                                // Download mode is only reachable over USB-Serial-JTAG.
+                                #[cfg(feature = "usb-otg-spike")]
+                                if target == device_link::RebootTarget::Download {
+                                    crate::board::usb_otg_spike::stop(&link);
+                                }
+                            },
+                        );
                     }
                     #[cfg(feature = "remote-verify")]
                     MessageType::InputInject => remote_verify::inject_handler(&frame.payload, &injected),
@@ -514,6 +527,14 @@ fn main() -> Result<(), EspError> {
     // its message kept.
     let (boot_report, safe_requested) = boot_guard::init();
 
+    // The OTG pin routing survives panics and `esp_restart`: hand the PHY back
+    // before anything can fail, so the console and espflash work during init.
+    #[cfg(feature = "usb-otg-spike")]
+    // SAFETY: reads RTC_CNTL_USB_CONF_REG, a documented, always-mapped register.
+    let usb_conf_at_boot = unsafe { (0x6000_8120 as *const u32).read_volatile() };
+    #[cfg(feature = "usb-otg")]
+    board::usb_otg_ffi::stop_to_jtag();
+
     let peripherals = BoardPeripherals::take()?;
     // Before the first `log::` call: see `install_framed_log`.
     let shared_usb_link = install_framed_log(peripherals.usb_serial, peripherals.usb_d_minus, peripherals.usb_d_plus);
@@ -595,8 +616,21 @@ fn main() -> Result<(), EspError> {
 
     // The RX thread owns the receiver. Under `demo-seed` nothing reads the
     // vault it fills; the thread is there for `Ping` and `Reboot`.
+    #[cfg(feature = "usb-otg-spike")]
+    let composite = boot_report.crash_count < 3 && !safe_requested;
+    #[cfg_attr(not(feature = "usb-otg-spike"), allow(unused_mut))]
+    let mut descriptor = device_descriptor(boot_report);
+    #[cfg(feature = "usb-otg-spike")]
+    {
+        if composite {
+            crate::board::usb_otg_spike::expect_composite();
+        }
+        descriptor.usb_mode = if composite { "composite" } else { "safe" }.to_string();
+        // Bit 19 set = the internal PHY was still routed to USB-OTG at boot.
+        descriptor.fw_version = format!("{} usbconf_at_boot={usb_conf_at_boot:#010x}", descriptor.fw_version);
+    }
     #[cfg_attr(feature = "demo-seed", allow(unused_mut))]
-    let mut receiver = SerialSyncReceiver::new(device_descriptor(boot_report));
+    let mut receiver = SerialSyncReceiver::new(descriptor);
     // Bead ai-bitwarden-hw-key-dh9: seed the receiver's shared vault BEFORE
     // anything reads from it -- see `persisted_vault_items`'s comment above
     // and `bhk_core::vault_persistence`'s module doc for why this can't just
@@ -635,6 +669,9 @@ fn main() -> Result<(), EspError> {
         let initial_items = sync.sync().expect("SerialSyncSource::sync is Infallible");
         (sync, initial_items)
     };
+
+    #[cfg(feature = "usb-otg-spike")]
+    let spike_link = shared_usb_link.clone();
 
     if let Some(link) = shared_usb_link {
         // Generous stack (recall bead ai-bitwarden-hw-key-1k8's main-task
@@ -694,11 +731,26 @@ fn main() -> Result<(), EspError> {
     // live from here on (see that module's doc comment).
     app.set_idle_power(idle_power);
 
-    // Last, so the RX thread and BLE get their internal RAM first: spawned
-    // before them, the RX thread's 48 KiB stack no longer fits.
+    // After the RX thread and BLE, so they get their internal RAM first:
+    // spawned before them, the RX thread's 48 KiB stack no longer fits.
     // The display has raised GPIO15 (peripheral power) by now.
     #[cfg(feature = "nfc")]
     nfc_task::spawn(peripherals.nfc, nfc_task::standalone_authenticator());
+
+    // The PHY switch is the last init step: everything above (NFC included)
+    // allocates as it does in a build without composite USB, and can still be
+    // reached over USB-Serial-JTAG if it fails.
+    #[cfg(feature = "usb-otg-spike")]
+    {
+        use crate::board::usb_otg_spike;
+        match spike_link {
+            Some(link) if composite => usb_otg_spike::start(&link),
+            _ => usb_otg_spike::disarm_crash_loop(),
+        }
+        // SAFETY: reads a heap statistic.
+        let internal_free = unsafe { esp_idf_svc::sys::heap_caps_get_free_size(esp_idf_svc::sys::MALLOC_CAP_INTERNAL) };
+        log::info!("usb-otg-spike: composite={composite} internal_free={internal_free}");
+    }
 
     log::info!("Entering main loop");
     // `Some(bhk_core::power::DEFAULT_IDLE_TIMEOUT)`/deep-sleep-armed-gated
