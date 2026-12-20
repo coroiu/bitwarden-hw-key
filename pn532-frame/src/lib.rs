@@ -1,5 +1,6 @@
 //! Frame codec for the PN532 host interface (UM0701-02 §6.2.1): normal and
-//! extended information frames and the ACK frame.
+//! extended information frames and the ACK frame, and the reading of the
+//! status byte of a target-mode receive.
 
 /// The ACK frame, in both directions. Sent by the host it aborts the command
 /// the PN532 is working on.
@@ -89,6 +90,45 @@ pub fn decode(buf: &[u8]) -> Result<&[u8], FrameError> {
     }
 }
 
+/// RF errors in a row after which the activation is given up, so that a PN532
+/// which only ever reports them cannot keep the caller spinning.
+const MAX_CORRUPTED: u8 = 8;
+
+/// What the status byte of `TgGetInitiatorCommand` means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Received {
+    /// The frame arrived.
+    Frame,
+    /// It arrived damaged and is to be dropped. The activation stands: the
+    /// reader asks again with `R(NAK)`.
+    Corrupted,
+    /// The activation is over.
+    Released,
+}
+
+/// Reads the status bytes of one activation.
+#[derive(Debug, Default)]
+pub struct TargetStatus {
+    corrupted: u8,
+}
+
+impl TargetStatus {
+    pub fn read(&mut self, status: u8) -> Received {
+        match status {
+            0x00 => {
+                self.corrupted = 0;
+                Received::Frame
+            }
+            // CRC, parity and framing errors (UM0701-02 §7.1).
+            0x02 | 0x03 | 0x05 if self.corrupted < MAX_CORRUPTED => {
+                self.corrupted += 1;
+                Received::Corrupted
+            }
+            _ => Received::Released,
+        }
+    }
+}
+
 fn sum(bytes: &[u8]) -> u8 {
     bytes.iter().fold(0, |acc, byte| acc.wrapping_add(*byte))
 }
@@ -120,6 +160,31 @@ mod tests {
         let dcs = frame.len() - 2;
         frame[dcs] = frame[dcs].wrapping_sub(1);
         assert_eq!(decode(&frame).unwrap(), command);
+    }
+
+    #[test]
+    fn rf_errors_keep_the_activation() {
+        let mut status = TargetStatus::default();
+        assert_eq!(status.read(0x00), Received::Frame);
+        for code in [0x02, 0x03, 0x05] {
+            assert_eq!(status.read(code), Received::Corrupted);
+        }
+        // Timeout, released by the initiator, wrong context.
+        for code in [0x01, 0x29, 0x25] {
+            assert_eq!(status.read(code), Received::Released);
+        }
+    }
+
+    #[test]
+    fn gives_up_on_rf_errors_without_end() {
+        let mut status = TargetStatus::default();
+        for _ in 0..MAX_CORRUPTED {
+            assert_eq!(status.read(0x02), Received::Corrupted);
+        }
+        assert_eq!(status.read(0x02), Received::Released);
+        // A good frame starts the count again.
+        assert_eq!(status.read(0x00), Received::Frame);
+        assert_eq!(status.read(0x02), Received::Corrupted);
     }
 
     #[test]

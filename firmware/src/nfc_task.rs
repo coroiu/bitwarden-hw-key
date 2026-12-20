@@ -21,6 +21,7 @@ use fido_core::nfc::Nfc;
 use fido_core::store::FidoStore;
 use iso_dep::describe::Describer;
 use iso_dep::{Event, Target, ATS};
+use pn532_frame::{Received, TargetStatus};
 use rand_core::{CryptoRng, CryptoRngCore, RngCore};
 
 use crate::board::board_config::NfcPeripherals;
@@ -275,13 +276,18 @@ impl<S: FidoStore, R: CryptoRngCore> Task<S, R> {
     /// Blocks until the activation is over and says why.
     fn exchange(&mut self, target: &mut Target) -> Result<&'static str, Error> {
         let mut describer = Describer::default();
+        let mut receptions = TargetStatus::default();
         while enabled(&self.authenticator) {
             let data = self.pn532.receive(SESSION_IDLE)?;
             let Some((&status, block)) = data.split_first() else {
                 return Err(Error::Protocol("empty TgGetInitiatorCommand"));
             };
-            if status != 0 {
+            let received = receptions.read(status);
+            if received != Received::Frame {
                 log::info!("nfc: TgGetInitiatorCommand status 0x{status:02x}");
+                if received == Received::Corrupted {
+                    continue;
+                }
                 return Ok("released");
             }
             let mut last = None;
