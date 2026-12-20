@@ -204,6 +204,15 @@ pub struct BoardPeripherals {
     pub usb_d_plus: Gpio20,
 }
 
+/// GPIO interrupt settings survive `esp_restart`. The PN532's IRQ (GPIO17) is
+/// level triggered, so one left enabled while the PN532 pulls the line low
+/// fires as soon as the GPIO interrupt service is installed, with no handler
+/// to clear it: an interrupt watchdog reset on every boot, safe mode included.
+pub fn disable_stale_interrupts() {
+    // SAFETY: a valid pin number; only clears its interrupt enable bits.
+    unsafe { esp_idf_svc::sys::gpio_intr_disable(17) };
+}
+
 /// I2C0 (SDA 8, SCL 18) plus the PN532's reset (45) and IRQ (17) lines.
 #[cfg(feature = "nfc")]
 pub struct NfcPeripherals {

@@ -582,6 +582,9 @@ fn main() -> Result<(), EspError> {
     // implemented by esp-idf-sys might not link properly. See https://github.com/esp-rs/esp-idf-template/issues/71
     esp_idf_svc::sys::link_patches();
 
+    // Before anything installs the GPIO interrupt service.
+    board::board_config::disable_stale_interrupts();
+
     // Before anything that can panic, so a crash during init is counted and
     // its message kept.
     let (boot_report, safe_requested) = boot_guard::init();
