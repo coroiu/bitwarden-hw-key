@@ -529,9 +529,12 @@ pub fn run<P: Platform, S: SyncSource>(
         let deep_sleep_timeout = if idle_power_enabled { deep_sleep_timeout } else { None };
 
         if intents.is_empty() {
-            // Never sleeps while a request is waiting.
-            let idle_timeout = idle_timeout.filter(|_| shown.is_none());
-            let deep_sleep_timeout = deep_sleep_timeout.filter(|_| shown.is_none());
+            // Never sleeps while a request is waiting, nor before a changed
+            // screen is flushed: asleep, nothing flushes, and the input guard
+            // would drop the input that wakes the display.
+            let may_sleep = shown.is_none() && !input_guard.awaits_flush();
+            let idle_timeout = idle_timeout.filter(|_| may_sleep);
+            let deep_sleep_timeout = deep_sleep_timeout.filter(|_| may_sleep);
             if let Some(idle_timeout) = idle_timeout {
                 if power_state == PowerState::Active && frame_start.saturating_duration_since(last_input) >= idle_timeout {
                     match platform.display().set_power(DisplayPower::Off) {

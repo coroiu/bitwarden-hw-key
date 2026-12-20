@@ -238,6 +238,38 @@ fn input_is_ignored_for_750_ms_after_the_interrupt_is_gone() {
 }
 
 #[test]
+fn the_display_stays_awake_until_the_restored_screen_is_flushed() {
+    let (fido, mut app, mut platform) = asking(request(PromptKind::SignIn));
+    let script = fido.clone();
+    let shown = platform.display.clone();
+    drive(
+        &mut platform,
+        &mut app,
+        &mut LiveSync::default(),
+        Some(Duration::from_secs(10)),
+        7,
+        |i, clock| {
+            match i {
+                2 => {
+                    shown.0.borrow_mut().broken = true;
+                    script.0.borrow_mut().prompt = None;
+                }
+                3 => clock.advance(Duration::from_secs(11)),
+                5 => shown.0.borrow_mut().broken = false,
+                6 => {
+                    clock.advance(INPUT_DELAY);
+                    return vec![Activate];
+                }
+                _ => {}
+            }
+            Vec::new()
+        },
+    );
+    assert_eq!(shown.0.borrow().power, vec![]);
+    assert_eq!(app.navigator_depth(), 2, "input works again");
+}
+
+#[test]
 fn an_unanswered_request_times_out_after_30_seconds() {
     let after = |seconds| {
         let (fido, mut app, mut platform) = asking(request(PromptKind::Register));
