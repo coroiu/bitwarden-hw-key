@@ -28,7 +28,7 @@ const DELAY_STEP_MS: u64 = 100;
 const DELAY_MAX_MS: u64 = 3000;
 
 /// How long to wait for a reader before probing as one ourselves.
-const TARGET_WAIT: Duration = Duration::from_secs(20);
+const TARGET_WAIT: Duration = Duration::from_secs(10);
 
 const FIDO_AID: [u8; 8] = [0xA0, 0x00, 0x00, 0x06, 0x47, 0x2F, 0x00, 0x01];
 
@@ -214,9 +214,42 @@ impl Pn532 {
         // MaxRetries: ATR_RES default, PSL default, passive activation retried until the timeout.
         let _ = self.command(&[0x32, 0x05, 0xFF, 0x01, 0xFF], 2, short);
         let found = self.command(&[0x4A, 0x01, 0x00], 64, Some(Duration::from_secs(2)));
+        // NbTg, Tg, SENS_RES, SEL_RES: the card's id stays out of the log.
+        let found = found.map(|data| data[..data.len().min(5)].to_vec());
+        // Err is 0x2D after an over-current switched the field off.
+        let general = self.command(&[0x04], 16, short);
         // RFConfiguration: field off.
         let _ = self.command(&[0x32, 0x01, 0x00], 2, short);
-        format!("{found:02x?}")
+        format!("{found:02x?}, GetGeneralStatus: {general:02x?}")
+    }
+
+    /// `Diagnose` self antenna test (UM0701-02 §7.2.1) over a range of
+    /// thresholds, with the field on. Each entry is
+    /// `threshold:result/Andet_Control`: result 0 means an antenna current
+    /// inside the thresholds, bit 7 of the register "below the low one", bit 6
+    /// "above the high one".
+    fn antenna_test(&mut self) -> String {
+        let short = Some(Duration::from_millis(500));
+        let _ = self.command(&[0x32, 0x01, 0x01], 2, short);
+        let mut report = String::new();
+        // Low threshold swept with the high one at its maximum, then the high
+        // one swept with the low one at its minimum. Bit 0 enables detection.
+        let low = (0..4u8).map(|low| (low << 4) | (7 << 1) | 1);
+        let high = (0..7u8).map(|high| (high << 1) | 1);
+        for threshold in low.chain(high) {
+            let result = self.command(&[0x00, 0x07, threshold], 4, short);
+            let register = self.command(&[0x06, 0x61, 0x0C], 4, short);
+            match (result, register) {
+                (Ok(result), Ok(register)) => {
+                    let _ = write!(report, " {threshold:02x}:{result:02x?}/{register:02x?}");
+                }
+                (result, register) => {
+                    let _ = write!(report, " {threshold:02x}: {result:02x?} {register:02x?}");
+                }
+            }
+        }
+        let _ = self.command(&[0x32, 0x01, 0x00], 2, short);
+        report
     }
 
     /// Coupling diagnostic: how often the CIU detects an external field
@@ -343,6 +376,7 @@ impl Card {
                     log::info!("nfc: no reader in {TARGET_WAIT:?}; probing as reader, InListPassiveTarget: {probe}");
                     let field = self.nfc.pn532.watch_field();
                     log::info!("nfc: {field}");
+                    log::info!("nfc: antenna self test:{}", self.nfc.pn532.antenna_test());
                 }
                 Err(e) => {
                     log::error!("nfc: TgInitAsTarget: {e}");
