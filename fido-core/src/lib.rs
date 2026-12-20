@@ -17,11 +17,15 @@
 //! canonical-CBOR tests here, plus driving the engine with a real client
 //! (`python-fido2`) through the emulator.
 
+pub mod authenticator;
 pub mod cbor;
 pub mod credential;
 pub mod credential_set;
 pub mod info;
+mod make_credential;
 pub mod pin;
 pub mod rng;
 pub mod status;
 pub mod store;
+#[cfg(any(test, feature = "test-client"))]
+pub mod test_client;

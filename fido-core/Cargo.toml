@@ -8,6 +8,11 @@ rust-version = "1.77"
 # Platform-free CTAP2 authenticator logic. Like `bhk-core`, this crate MUST
 # NOT depend on esp-idf-*, minifb, tiny_http or any other platform crate.
 
+[features]
+# A minimal CTAP2 client (request builders, response verification and an
+# in-memory store) for tests of this and dependent crates.
+test-client = []
+
 [dependencies]
 ciborium = "0.2"
 p256 = { version = "0.13", default-features = false, features = ["alloc", "ecdsa", "pkcs8"] }
