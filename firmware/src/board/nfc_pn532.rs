@@ -26,6 +26,10 @@ const ADDRESS: u8 = 0x24;
 const I2C_TIMEOUT_MS: u64 = 100;
 const READY: u8 = 0x01;
 
+/// `WriteRegister` for `CIU_Mode` (0x6301): the value the PN532 itself uses
+/// (0x3B) plus `ModeDetOff` (bit 2).
+const MODE_DETECTOR_OFF: [u8; 4] = [0x08, 0x63, 0x01, 0x3F];
+
 /// Longest response read: an extended frame plus the ready byte.
 const READ_BUF: usize = 1 + pn532_frame::MAX_PAYLOAD + pn532_frame::OVERHEAD;
 
@@ -161,10 +165,18 @@ impl Pn532 {
     /// The short read covers a RATS, which must be answered within about
     /// 5 ms; a longer first frame fails to decode.
     ///
+    /// The PN532 also answers `FeliCa` polls as a target, which no
+    /// `TgInitAsTarget` parameter switches off, and a phone that once found
+    /// it that way keeps polling it instead of activating the ISO14443-4
+    /// card. With the CIU's mode detector off the receiver stays at 106 kbit/s
+    /// type A and hears no `FeliCa` poll. Written each time, as the PN532
+    /// restores the register.
+    ///
     /// # Errors
     ///
     /// [`Error`].
     pub fn target_init(&mut self, keep_waiting: &dyn Fn() -> bool) -> Result<Vec<u8>, Error> {
+        self.command(&MODE_DETECTOR_OFF, 0, Some(LOCAL), &|| true)?;
         let mut command = vec![0x8C, 0x01];
         command.extend_from_slice(&[0x04, 0x00, 0x12, 0x34, 0x56, 0x20]); // SENS_RES, NFCID1t, SEL_RES
         command.extend_from_slice(&[0; 18]); // FeliCa parameters
