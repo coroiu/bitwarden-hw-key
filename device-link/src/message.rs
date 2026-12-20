@@ -35,6 +35,12 @@ pub enum MessageType {
     FramebufferRequest = 0x05,
     /// Empty payload; expects a `Pong` in reply.
     Ping = 0x06,
+    /// CBOR-encoded [`RebootTarget`]; answered with `RebootAck` before the
+    /// device restarts.
+    Reboot = 0x07,
+    /// CBOR-encoded [`FidoTestDecision`]. Test-only: firmware built without
+    /// the `fido-test-approve` feature ignores it.
+    FidoTestDecision = 0x08,
 
     // Device -> Host
     /// CBOR-encoded `push_protocol::SyncResponse`, reused verbatim.
@@ -49,6 +55,8 @@ pub enum MessageType {
     Log = 0x84,
     /// CBOR [`DeviceDescriptor`]; reply to `Ping`.
     Pong = 0x85,
+    /// Empty payload; acknowledges a `Reboot`.
+    RebootAck = 0x86,
 }
 
 impl From<MessageType> for u8 {
@@ -75,11 +83,14 @@ impl TryFrom<u8> for MessageType {
             0x04 => MessageType::InputInject,
             0x05 => MessageType::FramebufferRequest,
             0x06 => MessageType::Ping,
+            0x07 => MessageType::Reboot,
+            0x08 => MessageType::FidoTestDecision,
             0x81 => MessageType::SyncAck,
             0x82 => MessageType::SyncNack,
             0x83 => MessageType::FramebufferData,
             0x84 => MessageType::Log,
             0x85 => MessageType::Pong,
+            0x86 => MessageType::RebootAck,
             other => return Err(UnknownMessageType(other)),
         })
     }
@@ -173,6 +184,33 @@ pub enum WireIntent {
     Back,
 }
 
+/// Host -> Device, CBOR payload of [`MessageType::Reboot`]: what the device
+/// should come back up as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RebootTarget {
+    /// Plain restart into the application.
+    Normal,
+    /// Restart into the application's USB safe mode (USB-Serial-JTAG only).
+    SafeUsb,
+    /// Restart into the ROM download mode, ready to be flashed.
+    Download,
+}
+
+/// Host -> Device, CBOR payload of [`MessageType::FidoTestDecision`]: answers
+/// the pending FIDO prompt in place of a physical press. Test builds only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FidoTestDecision {
+    /// Approve the pending request.
+    Approve {
+        /// Entry to choose in the account picker; `None` keeps its default.
+        account_index: Option<u8>,
+        /// Device PIN as ASCII digits; `None` enters no PIN.
+        pin: Option<String>,
+    },
+    /// Deny the pending request.
+    Deny,
+}
+
 /// Device -> Host, CBOR payload of [`MessageType::SyncNack`]: sync failed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncNack {
@@ -182,12 +220,43 @@ pub struct SyncNack {
 
 /// Device -> Host, CBOR payload of [`MessageType::Pong`]: identifies the
 /// device and its panel in reply to a `Ping`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Fields after `panel_h` are `#[serde(default)]`, so a `Pong` from firmware
+/// that predates them still decodes (as empty / `None`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceDescriptor {
     pub name: String,
     pub fw_version: String,
     pub panel_w: u16,
     pub panel_h: u16,
+    /// Identifies the flashed build (git hash); empty if not reported.
+    #[serde(default)]
+    pub build_id: String,
+    /// Cargo features the firmware was built with.
+    #[serde(default)]
+    pub features: Vec<String>,
+    /// Current USB personality: `"jtag"`, `"composite"` or `"safe"`; empty if
+    /// not reported.
+    #[serde(default)]
+    pub usb_mode: String,
+    /// How the device last booted, if it reports that.
+    #[serde(default)]
+    pub boot: Option<BootReport>,
+}
+
+/// Maximum length, in characters, of [`BootReport::last_panic`]. The sender
+/// is responsible for truncating to it.
+pub const MAX_LAST_PANIC_CHARS: usize = 256;
+
+/// Boot diagnostics carried in [`DeviceDescriptor::boot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootReport {
+    /// Why the chip last reset.
+    pub reset_reason: String,
+    /// Consecutive crash resets counted by the boot guard.
+    pub crash_count: u8,
+    /// Most recent panic message, at most [`MAX_LAST_PANIC_CHARS`] long.
+    pub last_panic: Option<String>,
 }
 
 /// Pixel format tag for [`FramebufferHeader::format`]. Only `Rgb565` is
@@ -294,6 +363,9 @@ mod tests {
             MessageType::FramebufferData,
             MessageType::Log,
             MessageType::Pong,
+            MessageType::Reboot,
+            MessageType::FidoTestDecision,
+            MessageType::RebootAck,
         ];
         for mt in all {
             let byte: u8 = mt.into();
@@ -360,5 +432,113 @@ mod tests {
         let mut wire = [0u8; FRAMEBUFFER_HEADER_LEN];
         wire[4] = 0x7F;
         assert_eq!(FramebufferHeader::decode(&wire), Err(FramebufferHeaderError::UnknownFormat(0x7F)));
+    }
+
+    /// Encode one frame, run it through the decoder, and hand back what the
+    /// receiving end sees.
+    fn over_the_wire(msg_type: MessageType, payload: &[u8]) -> crate::Frame {
+        let wire = crate::encode_frame(msg_type, 0, payload).unwrap();
+        let mut decoder = crate::Decoder::new();
+        decoder.feed(&wire);
+        decoder.poll().unwrap().unwrap()
+    }
+
+    #[test]
+    fn reboot_roundtrips_for_every_target() {
+        for target in [RebootTarget::Normal, RebootTarget::SafeUsb, RebootTarget::Download] {
+            let frame = over_the_wire(MessageType::Reboot, &to_cbor(&target).unwrap());
+            assert_eq!(frame.msg_type, MessageType::Reboot);
+            assert_eq!(from_cbor::<RebootTarget>(&frame.payload).unwrap(), target);
+        }
+    }
+
+    #[test]
+    fn reboot_ack_is_an_empty_frame() {
+        let frame = over_the_wire(MessageType::RebootAck, &[]);
+        assert_eq!(frame.msg_type, MessageType::RebootAck);
+        assert!(frame.payload.is_empty());
+    }
+
+    #[test]
+    fn fido_test_decision_roundtrips() {
+        for decision in [
+            FidoTestDecision::Approve { account_index: None, pin: None },
+            FidoTestDecision::Approve { account_index: Some(2), pin: Some("0042".into()) },
+            FidoTestDecision::Deny,
+        ] {
+            let frame = over_the_wire(MessageType::FidoTestDecision, &to_cbor(&decision).unwrap());
+            assert_eq!(frame.msg_type, MessageType::FidoTestDecision);
+            assert_eq!(from_cbor::<FidoTestDecision>(&frame.payload).unwrap(), decision);
+        }
+    }
+
+    #[test]
+    fn device_descriptor_roundtrips_with_build_identity_and_boot_report() {
+        let descriptor = DeviceDescriptor {
+            name: "Bitwarden Key".into(),
+            fw_version: "0.1.0".into(),
+            panel_w: 320,
+            panel_h: 170,
+            build_id: "5f1c7d1-dirty".into(),
+            features: vec!["demo-seed".into(), "remote-verify".into()],
+            usb_mode: "safe".into(),
+            boot: Some(BootReport {
+                reset_reason: "panic".into(),
+                crash_count: 3,
+                last_panic: Some("p".repeat(MAX_LAST_PANIC_CHARS)),
+            }),
+        };
+        let frame = over_the_wire(MessageType::Pong, &to_cbor(&descriptor).unwrap());
+        assert_eq!(from_cbor::<DeviceDescriptor>(&frame.payload).unwrap(), descriptor);
+    }
+
+    /// The `DeviceDescriptor` shape shipped before the build identity fields.
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct OldDeviceDescriptor {
+        name: String,
+        fw_version: String,
+        panel_w: u16,
+        panel_h: u16,
+    }
+
+    fn old_descriptor() -> OldDeviceDescriptor {
+        OldDeviceDescriptor {
+            name: "Bitwarden Key".into(),
+            fw_version: "0.1.0".into(),
+            panel_w: 320,
+            panel_h: 170,
+        }
+    }
+
+    #[test]
+    fn old_shape_device_descriptor_decodes_with_defaults() {
+        let bytes = to_cbor(&old_descriptor()).unwrap();
+        let decoded: DeviceDescriptor = from_cbor(&bytes).unwrap();
+        assert_eq!(
+            decoded,
+            DeviceDescriptor {
+                name: "Bitwarden Key".into(),
+                fw_version: "0.1.0".into(),
+                panel_w: 320,
+                panel_h: 170,
+                ..DeviceDescriptor::default()
+            }
+        );
+    }
+
+    #[test]
+    fn old_host_decodes_a_new_device_descriptor() {
+        let bytes = to_cbor(&DeviceDescriptor {
+            name: "Bitwarden Key".into(),
+            fw_version: "0.1.0".into(),
+            panel_w: 320,
+            panel_h: 170,
+            build_id: "5f1c7d1".into(),
+            features: vec!["demo-seed".into()],
+            usb_mode: "composite".into(),
+            boot: Some(BootReport { reset_reason: "poweron".into(), crash_count: 0, last_panic: None }),
+        })
+        .unwrap();
+        assert_eq!(from_cbor::<OldDeviceDescriptor>(&bytes).unwrap(), old_descriptor());
     }
 }

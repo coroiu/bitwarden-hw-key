@@ -71,14 +71,16 @@ pub mod chunk;
 pub mod decoder;
 pub mod frame;
 pub mod message;
+pub mod usb;
 
 pub use chunk::{encode_chunks, Reassembler};
 pub use decoder::{DecodeError, Decoder};
 pub use frame::{encode_frame, EncodeError, Frame, FLAG_MORE, HEADER_LEN, MAGIC, MAX_PAYLOAD_LEN};
 pub use message::{
-    from_cbor, to_cbor, CborError, DeviceDescriptor, FramebufferHeader, FramebufferHeaderError,
-    MessageType, PixelFormat, SyncBegin, SyncEnd, SyncNack, UnknownMessageType, WireIntent,
-    FRAMEBUFFER_HEADER_LEN,
+    from_cbor, to_cbor, BootReport, CborError, DeviceDescriptor, FidoTestDecision,
+    FramebufferHeader, FramebufferHeaderError, MessageType, PixelFormat, RebootTarget, SyncBegin,
+    SyncEnd, SyncNack, UnknownMessageType, WireIntent, FRAMEBUFFER_HEADER_LEN,
+    MAX_LAST_PANIC_CHARS,
 };
 
 // Re-exported so callers building SyncAck payloads don't need a separate

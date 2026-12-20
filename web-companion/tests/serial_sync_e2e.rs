@@ -51,6 +51,7 @@ fn descriptor() -> LinkDeviceDescriptor {
         fw_version: "0.0.0-test".to_string(),
         panel_w: 320,
         panel_h: 170,
+        ..Default::default()
     }
 }
 

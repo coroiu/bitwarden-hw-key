@@ -670,6 +670,7 @@ fn main() -> Result<(), EspError> {
             fw_version: env!("CARGO_PKG_VERSION").to_string(),
             panel_w: DISPLAY_WIDTH,
             panel_h: DISPLAY_HEIGHT,
+            ..Default::default()
         };
         let mut receiver = SerialSyncReceiver::new(descriptor);
         // Bead ai-bitwarden-hw-key-dh9: seed the receiver's shared vault
