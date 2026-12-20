@@ -60,6 +60,8 @@ pub struct MakeCredentialRequest {
     pub rk: Option<bool>,
     pub uv: Option<bool>,
     pub up: Option<bool>,
+    pub pin_uv_auth_param: Option<Vec<u8>>,
+    pub pin_uv_auth_protocol: Option<u8>,
 }
 
 impl MakeCredentialRequest {
@@ -78,6 +80,8 @@ impl MakeCredentialRequest {
             rk: None,
             uv: None,
             up: None,
+            pin_uv_auth_param: None,
+            pin_uv_auth_protocol: None,
         }
     }
 
@@ -125,6 +129,12 @@ impl MakeCredentialRequest {
             }
         }
         request = request.entry(0x07, options);
+        if let Some(param) = &self.pin_uv_auth_param {
+            request = request.entry(0x08, Value::Bytes(param.clone()));
+        }
+        if let Some(protocol) = self.pin_uv_auth_protocol {
+            request = request.entry(0x09, protocol);
+        }
         let mut bytes = vec![0x01];
         bytes.extend(cbor::encode(request).expect("encodable request"));
         bytes
@@ -208,6 +218,8 @@ pub struct GetAssertionRequest {
     pub allow: Vec<Vec<u8>>,
     pub up: Option<bool>,
     pub uv: Option<bool>,
+    pub pin_uv_auth_param: Option<Vec<u8>>,
+    pub pin_uv_auth_protocol: Option<u8>,
 }
 
 impl GetAssertionRequest {
@@ -220,6 +232,8 @@ impl GetAssertionRequest {
             allow: Vec::new(),
             up: None,
             uv: None,
+            pin_uv_auth_param: None,
+            pin_uv_auth_protocol: None,
         }
     }
 
@@ -250,6 +264,12 @@ impl GetAssertionRequest {
             }
         }
         request = request.entry(0x05, options);
+        if let Some(param) = &self.pin_uv_auth_param {
+            request = request.entry(0x06, Value::Bytes(param.clone()));
+        }
+        if let Some(protocol) = self.pin_uv_auth_protocol {
+            request = request.entry(0x07, protocol);
+        }
         let mut bytes = vec![0x02];
         bytes.extend(cbor::encode(request).expect("encodable request"));
         bytes

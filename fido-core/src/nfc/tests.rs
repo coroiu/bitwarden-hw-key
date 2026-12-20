@@ -335,3 +335,39 @@ fn a_reader_that_cannot_poll_gets_two_taps_even_under_held_tap() {
     // The configured mode is still in force for a reader that can.
     assert_eq!(tag.send(0x80, &bytes, 400), WAITING);
 }
+
+#[test]
+fn the_touch_probe_is_answered_by_the_tap_and_leaves_no_prompt() {
+    let probe = MakeCredentialRequest {
+        pin_uv_auth_param: Some(Vec::new()),
+        ..registration()
+    }
+    .to_bytes();
+    for mut tag in [Tag::new(), Tag::held()] {
+        tag.tap(0);
+        assert_eq!(tag.send(0x80, &probe, 0), [0x35, 0x90, 0x00]);
+        assert_eq!(tag.auth.pending(), None);
+        assert_eq!(tag.auth.credentials().device().list().count(), 0);
+    }
+}
+
+#[test]
+fn the_touch_probe_neither_blocks_nor_spends_a_two_tap_approval() {
+    let mut tag = Tag::new();
+    let request = registration().to_bytes();
+    let probe = MakeCredentialRequest {
+        pin_uv_auth_param: Some(Vec::new()),
+        ..registration()
+    }
+    .to_bytes();
+    assert_eq!(tag.send(0x80, &request, 0), DENIED);
+    // While the prompt is up, and after it is approved.
+    assert_eq!(tag.send(0x80, &probe, 1), [0x35, 0x90, 0x00]);
+    tag.approve(2);
+    tag.field_off(3);
+    tag.tap(4);
+    assert_eq!(tag.send(0x80, &probe, 4), [0x35, 0x90, 0x00]);
+    assert!(tag.auth.is_armed(4));
+    let response = tag.send(0x80, &request, 4);
+    assert_eq!(tag.drain(response, 4).0[0], 0x00);
+}

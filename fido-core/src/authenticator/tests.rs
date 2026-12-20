@@ -4,7 +4,9 @@ use super::*;
 use crate::credential::MAX_NAME_LEN;
 use crate::rng::tests::TestRng;
 use crate::store::CAPACITY;
-use crate::test_client::{verify_attestation, MakeCredentialRequest, MemStore};
+use crate::test_client::{
+    verify_attestation, GetAssertionRequest, MakeCredentialRequest, MemStore,
+};
 
 const RP: &str = "example.com";
 const PIN: &str = "1234";
@@ -413,4 +415,82 @@ fn get_info_reports_whether_a_pin_is_set() {
     assert_eq!(info(&mut auth), expected(false));
     auth.set_pin(PIN).unwrap();
     assert_eq!(info(&mut auth), expected(true));
+}
+
+fn register_probe() -> Vec<u8> {
+    MakeCredentialRequest {
+        pin_uv_auth_param: Some(Vec::new()),
+        ..rk(1)
+    }
+    .to_bytes()
+}
+
+fn sign_in_probe() -> Vec<u8> {
+    GetAssertionRequest {
+        pin_uv_auth_param: Some(Vec::new()),
+        ..GetAssertionRequest::new(RP)
+    }
+    .to_bytes()
+}
+
+#[test]
+fn zero_length_pin_auth_asks_for_a_touch_and_stores_or_signs_nothing() {
+    for pin_set in [false, true] {
+        let mut auth = authenticator();
+        register(&mut auth, &rk(9));
+        if pin_set {
+            auth.set_pin(PIN).unwrap();
+        }
+        let status = if pin_set { 0x31 } else { 0x35 };
+        let before: Vec<_> = auth.credentials().device().list().cloned().collect();
+        for message in [register_probe(), sign_in_probe()] {
+            let Outcome::Pending(prompt) = auth.begin(&message, Transport::Usb, 0) else {
+                panic!("no prompt");
+            };
+            assert_eq!(prompt.kind, PromptKind::Selection);
+            assert_eq!(prompt.rp_id, "");
+            assert!(!prompt.needs_pin);
+            assert_eq!(auth.resolve(prompt.id, APPROVE, 1).unwrap(), [status]);
+        }
+        let after: Vec<_> = auth.credentials().device().list().cloned().collect();
+        assert_eq!(after, before);
+    }
+}
+
+#[test]
+fn an_unanswered_probe_ends_like_any_prompt() {
+    for (decision, status) in [
+        (Decision::Deny, 0x27),
+        (Decision::Timeout, 0x2F),
+        (Decision::Cancel, 0x2D),
+    ] {
+        let mut auth = authenticator();
+        let Outcome::Pending(prompt) = auth.begin(&register_probe(), Transport::Usb, 0) else {
+            panic!("no prompt");
+        };
+        assert_eq!(auth.resolve(prompt.id, decision, 1).unwrap(), [status]);
+        assert_eq!(device_count(&auth), 0);
+    }
+}
+
+#[test]
+fn a_non_empty_pin_auth_is_rejected_without_a_prompt() {
+    let mut auth = authenticator();
+    register(&mut auth, &rk(9));
+    for (protocol, status) in [(None, 0x14), (Some(1), 0x02), (Some(2), 0x02)] {
+        let make = MakeCredentialRequest {
+            pin_uv_auth_param: Some(vec![0; 16]),
+            pin_uv_auth_protocol: protocol,
+            ..rk(1)
+        };
+        let get = GetAssertionRequest {
+            pin_uv_auth_param: Some(vec![0; 16]),
+            pin_uv_auth_protocol: protocol,
+            ..GetAssertionRequest::new(RP)
+        };
+        assert_eq!(rejected(&mut auth, &make.to_bytes()), status);
+        assert_eq!(rejected(&mut auth, &get.to_bytes()), status);
+    }
+    assert_eq!(auth.pending(), None);
+    assert_eq!(device_count(&auth), 1);
 }

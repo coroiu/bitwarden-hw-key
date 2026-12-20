@@ -31,3 +31,5 @@ headless_scene.png
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+/tools/fido-harness/.venv/
+__pycache__/

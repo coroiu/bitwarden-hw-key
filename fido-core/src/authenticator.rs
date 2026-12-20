@@ -25,6 +25,7 @@ use crate::credential_set::CredentialSet;
 use crate::get_assertion::{GetAssertion, Signing};
 use crate::info::{self, MAX_MSG_SIZE};
 use crate::make_credential::MakeCredential;
+use crate::params;
 use crate::pin::{DevicePin, PinError};
 use crate::rng;
 use crate::status::Status;
@@ -74,7 +75,8 @@ pub enum PromptKind {
     SignIn,
     /// Sign in with one of several passkeys; approving picks one.
     SignInPick,
-    /// The host asks which authenticator the user means.
+    /// The host asks which authenticator the user means, by
+    /// `authenticatorSelection` or a zero-length `pinUvAuthParam`.
     Selection,
 }
 
@@ -270,7 +272,9 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         now_ms: u64,
     ) -> Result<(), PinError<S::Error>> {
         let storage = self.credentials.device_mut().storage_mut();
-        let result = self.pin.change(storage, current, new, now_ms, &mut self.rng);
+        let result = self
+            .pin
+            .change(storage, current, new, now_ms, &mut self.rng);
         if result.is_err() {
             self.arm = None;
         }
@@ -381,23 +385,27 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         }
         let (&command, params) = request.split_first().ok_or(Status::InvalidLength)?;
         match command {
-            CMD_MAKE_CREDENTIAL => self.make_credential(params, transport, now_ms),
-            CMD_GET_ASSERTION => self.get_assertion(params, transport, now_ms),
+            CMD_MAKE_CREDENTIAL => {
+                if params::touch_probe(params, 0x08, 0x09)? {
+                    self.probe(transport, now_ms)
+                } else {
+                    self.make_credential(params, transport, now_ms)
+                }
+            }
+            CMD_GET_ASSERTION => {
+                if params::touch_probe(params, 0x06, 0x07)? {
+                    self.probe(transport, now_ms)
+                } else {
+                    self.get_assertion(params, transport, now_ms)
+                }
+            }
             CMD_GET_INFO => {
                 let body = info::get_info(self.pin.is_set()).map_err(|_| Status::Other)?;
                 let response = [&[Status::Ok.code()], body.as_slice()].concat();
                 Ok(Outcome::Done(response))
             }
             CMD_SELECTION if params.is_empty() => {
-                let ask = Ask {
-                    kind: PromptKind::Selection,
-                    rp_id: String::new(),
-                    user_name: None,
-                    user_display_name: None,
-                    accounts: Vec::new(),
-                    request: Request::Selection,
-                };
-                self.ask(ask, transport, now_ms)
+                self.select_authenticator(Request::Selection, transport, now_ms)
             }
             CMD_SELECTION => Err(Status::InvalidLength),
             // Reset is only offered on the device, and the account is picked
@@ -405,6 +413,42 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
             CMD_RESET | CMD_GET_NEXT_ASSERTION => Err(Status::NotAllowed),
             _ => Err(Status::InvalidCommand),
         }
+    }
+
+    /// A zero-length `pinUvAuthParam`: the host wants a touch, then to hear
+    /// whether there is a PIN. Nothing is created or signed. Over NFC the tap
+    /// is the touch; a two-tap prompt here would answer the request the host
+    /// sends next with "busy".
+    fn probe(&mut self, transport: Transport, now_ms: u64) -> Result<Outcome, Status> {
+        match transport {
+            Transport::Usb => self.select_authenticator(Request::Probe, transport, now_ms),
+            Transport::Nfc => Err(self.probe_status()),
+        }
+    }
+
+    fn probe_status(&self) -> Status {
+        if self.pin.is_set() {
+            Status::PinInvalid
+        } else {
+            Status::PinNotSet
+        }
+    }
+
+    fn select_authenticator(
+        &mut self,
+        request: Request,
+        transport: Transport,
+        now_ms: u64,
+    ) -> Result<Outcome, Status> {
+        let ask = Ask {
+            kind: PromptKind::Selection,
+            rp_id: String::new(),
+            user_name: None,
+            user_display_name: None,
+            accounts: Vec::new(),
+            request,
+        };
+        self.ask(ask, transport, now_ms)
     }
 
     fn make_credential(
@@ -608,7 +652,7 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
                         .get(account.unwrap_or(0))
                         .ok_or(ResolveError::NoSuchAccount)?
                         .clone(),
-                    Request::Selection => Vec::new(),
+                    Request::Selection | Request::Probe => Vec::new(),
                 };
                 let verifies = !matches!(
                     pending.prompt.kind,
@@ -674,6 +718,7 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
                 self.sign_assertion(&request, account, kind == PromptKind::SignInPick)
             }
             (_, Request::Selection) => Ok(status_response(Status::Ok)),
+            (_, Request::Probe) => Err(self.probe_status()),
         };
         response.unwrap_or_else(status_response)
     }
