@@ -25,3 +25,10 @@ headless_scene.png
 
 # local git worktrees for bead work
 .worktrees/
+
+# Beads / Dolt files (added by bd init)
+.dolt/
+*.db
+.beads-credential-key
+.beads/proxieddb/
+*.gate.lock*

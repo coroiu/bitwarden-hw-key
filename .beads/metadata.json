@@ -1,4 +1,7 @@
 {
-  "database": "beads.db",
-  "jsonl_export": "issues.jsonl"
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "ai_bitwarden_hw_key",
+  "project_id": "7d85003a-ec6c-4c3a-99a6-45a365639e39"
 }
