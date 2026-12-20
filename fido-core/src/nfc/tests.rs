@@ -40,6 +40,12 @@ fn message(p1: u8, payload: &[u8]) -> Vec<Vec<u8>> {
     parts.iter().enumerate().map(apdu).collect()
 }
 
+/// An extended length command APDU asking for up to 65536 bytes.
+fn extended(header: [u8; 4], data: &[u8]) -> Vec<u8> {
+    let lc = u16::try_from(data.len()).unwrap().to_be_bytes();
+    [&header[..], &[0x00], &lc, data, &[0x00, 0x00]].concat()
+}
+
 fn poll_apdu(p1: u8) -> [u8; 5] {
     [0x80, 0x11, p1, 0x00, 0x00]
 }
@@ -232,8 +238,12 @@ fn unknown_and_malformed_commands_are_refused() {
         &[0x80, 0x10, 0x00][..],
         &[0x80, 0x10, 0x00, 0x00, 0x05, 0x04],
         &[0x80, 0x10, 0x00, 0x00, 0x01, 0x04, 0x00, 0x00],
-        // Extended length.
-        &[0x80, 0x10, 0x00, 0x00, 0x00, 0x00, 0x01, 0x04],
+        // Extended length: a truncated field, short data, an empty `Lc` and a
+        // one byte `Le`.
+        &[0x80, 0x10, 0x00, 0x00, 0x00, 0x00],
+        &[0x80, 0x10, 0x00, 0x00, 0x00, 0x00, 0x02, 0x04],
+        &[0x80, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04],
+        &[0x80, 0x10, 0x00, 0x00, 0x00, 0x00, 0x01, 0x04, 0x00],
     ] {
         assert_eq!(tag.apdu(bad, 0), [0x67, 0x00], "{bad:02X?}");
     }
@@ -370,4 +380,44 @@ fn the_touch_probe_neither_blocks_nor_spends_a_two_tap_approval() {
     assert!(tag.auth.is_armed(4));
     let response = tag.send(0x80, &request, 4);
     assert_eq!(tag.drain(response, 4).0[0], 0x00);
+}
+
+#[test]
+fn an_extended_length_select_and_get_info_are_answered() {
+    let mut tag = Tag::new();
+    tag.field_off(0);
+    // The bytes Android sends first. Refusing them makes it fall back to U2F.
+    let select = [
+        0x00, 0xA4, 0x04, 0x00, 0x00, 0x00, 0x08, 0xA0, 0x00, 0x00, 0x06, 0x47, 0x2F, 0x00, 0x01,
+        0x00, 0x00,
+    ];
+    assert_eq!(tag.nfc.apdu(&mut tag.auth, &select, 0), b"FIDO_2_0\x90\x00");
+    let get_info = [0x80, 0x10, 0x00, 0x00, 0x00, 0x00, 0x01, 0x04, 0x00, 0x00];
+    let info = tag.nfc.apdu(&mut tag.auth, &get_info, 0);
+    assert_eq!(info[0], 0x00);
+    assert_eq!(info[info.len() - 2..], [0x90, 0x00]);
+}
+
+#[test]
+fn an_extended_length_request_is_answered_in_one_response() {
+    let mut tag = Tag::held();
+    let public_key = tag.vault_passkey(780);
+    let request = GetAssertionRequest::new("example.com");
+    let apdu = extended([0x80, 0x10, 0x80, 0x00], &request.to_bytes());
+    assert_eq!(tag.nfc.apdu(&mut tag.auth, &apdu, 0), WAITING);
+    let resolved = tag.approve(100);
+    let poll = [0x80, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00];
+    let mut response = tag.nfc.apdu(&mut tag.auth, &poll, 200);
+    assert_eq!(response.split_off(response.len() - 2), [0x90, 0x00]);
+    assert_eq!(response, resolved);
+    let _ = verify_assertion(&response, &request, &public_key);
+}
+
+#[test]
+fn an_extended_le_still_limits_the_response() {
+    let mut tag = Tag::new();
+    let apdu = [0x80, 0x10, 0x00, 0x00, 0x00, 0x00, 0x01, 0x04, 0x00, 0x14];
+    let first = tag.nfc.apdu(&mut tag.auth, &apdu, 0);
+    assert_eq!(first.len(), 22);
+    assert_eq!(first[20], 0x61);
 }

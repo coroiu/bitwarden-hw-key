@@ -10,8 +10,10 @@ pub mod describe;
 /// only), TB (FWI 14, about 4.9 s; SFGI 0), TC (no CID, no NAD).
 pub const ATS: [u8; 5] = [0x05, 0x75, 0x00, 0xE0, 0x00];
 
-/// The largest command APDU accepted from a chain of I-blocks.
-pub const MAX_APDU: usize = 512;
+/// The largest command APDU accepted from a chain of I-blocks: an extended
+/// length one carrying a whole CTAP message (`maxMsgSize` 1200), with its
+/// header, `Lc` and `Le`.
+pub const MAX_APDU: usize = 1200 + 9;
 
 const RATS: u8 = 0xE0;
 /// PPSS, ignoring the CID nibble.
