@@ -22,7 +22,7 @@ const RECV_WAIT_MS: u32 = 10;
 /// A host that takes longer than this for one report has stopped reading.
 const SEND_DEADLINE: Duration = Duration::from_secs(1);
 
-/// Starts serving. Call once the composite device runs. A failure is logged
+/// Starts serving; idle until the composite device runs. A failure is logged
 /// and leaves the device without USB FIDO, but still reachable over CDC.
 pub fn spawn(authenticator: BoardFido, link: SharedUsbLink) {
     let spawned = std::thread::Builder::new()

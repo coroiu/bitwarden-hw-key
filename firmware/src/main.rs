@@ -697,6 +697,12 @@ fn main() -> Result<(), EspError> {
         nfc_task::spawn(peripherals.nfc, nfc_task::standalone_authenticator());
     }
     mem_report::stage("NFC");
+    // Spawned here, ahead of the vault load, though it idles until composite
+    // USB starts.
+    #[cfg(feature = "usb-otg")]
+    if let Some(link) = served_link.as_ref().filter(|_| composite) {
+        fido_usb::spawn(fido, Arc::clone(link));
+    }
 
     // Loaded last, after every task and BLE have their internal RAM; see
     // `bhk_core::vault_persistence` ("Boot-seeding") for why the receiver is
@@ -768,7 +774,6 @@ fn main() -> Result<(), EspError> {
         app.set_safe_usb(composite_link.is_none());
         if let Some(link) = composite_link {
             usb_composite::start(&link);
-            fido_usb::spawn(fido, link);
         }
         // SAFETY: reads a heap statistic.
         let internal_free = unsafe { esp_idf_svc::sys::heap_caps_get_free_size(esp_idf_svc::sys::MALLOC_CAP_INTERNAL) };
