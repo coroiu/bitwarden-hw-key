@@ -176,7 +176,7 @@ pub struct BoardPeripherals {
     pub encoder_button: Gpio0,
     /// PN532 NFC controller on I2C0 (`BOARD_PN532_*` in `utilities.h`). The
     /// bus is shared with the BQ27220 and BQ25896.
-    #[cfg(feature = "nfc-spike")]
+    #[cfg(feature = "nfc")]
     pub nfc: NfcPeripherals,
     /// The ESP32-S3's dedicated USB-Serial-JTAG peripheral, for
     /// `board::usb_serial_link::UsbSerialJtagLink` (bead
@@ -205,7 +205,7 @@ pub struct BoardPeripherals {
 }
 
 /// I2C0 (SDA 8, SCL 18) plus the PN532's reset (45) and IRQ (17) lines.
-#[cfg(feature = "nfc-spike")]
+#[cfg(feature = "nfc")]
 pub struct NfcPeripherals {
     pub i2c: esp_idf_hal::i2c::I2C0,
     pub sda: esp_idf_hal::gpio::Gpio8,
@@ -237,7 +237,7 @@ impl BoardPeripherals {
             encoder_pin_a: p.pins.gpio4,
             encoder_pin_b: p.pins.gpio5,
             encoder_button: p.pins.gpio0,
-            #[cfg(feature = "nfc-spike")]
+            #[cfg(feature = "nfc")]
             nfc: NfcPeripherals {
                 i2c: p.i2c0,
                 sda: p.pins.gpio8,

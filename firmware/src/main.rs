@@ -44,8 +44,8 @@
 //! per-adapter unverified assumptions.
 
 mod board;
-#[cfg(all(feature = "nfc-spike", not(feature = "usb-link-echo")))]
-mod nfc_spike;
+#[cfg(all(feature = "nfc", not(feature = "usb-link-echo")))]
+mod nfc_task;
 
 // `SyncSource`: needed whenever `usb-link-echo` is off (the default
 // `main`'s call to `SerialSyncSource::sync()` -- the trait must be in
@@ -515,9 +515,6 @@ fn main() -> Result<(), EspError> {
     let (boot_report, safe_requested) = boot_guard::init();
 
     let peripherals = BoardPeripherals::take()?;
-    #[cfg(feature = "nfc-spike")]
-    let mut peripherals = peripherals;
-
     // Before the first `log::` call: see `install_framed_log`.
     let shared_usb_link = install_framed_log(peripherals.usb_serial, peripherals.usb_d_minus, peripherals.usb_d_plus);
 
@@ -532,11 +529,6 @@ fn main() -> Result<(), EspError> {
     // Link proof only: composite USB is not started yet.
     #[cfg(feature = "usb-otg")]
     board::usb_otg_ffi::keep_linked();
-
-    // Probes the PN532 with GPIO15 still low, so it has to run before the
-    // display takes that pin and raises it.
-    #[cfg(feature = "nfc-spike")]
-    let nfc = nfc_spike::prepare(peripherals.nfc, &mut peripherals.peripheral_power_on);
 
     let display = St7789Surface::new(
         peripherals.lcd_spi,
@@ -704,8 +696,9 @@ fn main() -> Result<(), EspError> {
 
     // Last, so the RX thread and BLE get their internal RAM first: spawned
     // before them, the RX thread's 48 KiB stack no longer fits.
-    #[cfg(feature = "nfc-spike")]
-    nfc_spike::spawn(nfc);
+    // The display has raised GPIO15 (peripheral power) by now.
+    #[cfg(feature = "nfc")]
+    nfc_task::spawn(peripherals.nfc, nfc_task::standalone_authenticator());
 
     log::info!("Entering main loop");
     // `Some(bhk_core::power::DEFAULT_IDLE_TIMEOUT)`/deep-sleep-armed-gated

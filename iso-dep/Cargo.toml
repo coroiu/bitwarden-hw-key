@@ -1,0 +1,12 @@
+[package]
+name = "iso-dep"
+version = "0.1.0"
+authors = ["Andreas Coroiu <andreas.coroiu@gmail.com>"]
+edition = "2021"
+rust-version = "1.77"
+
+# The card side of ISO/IEC 14443-4 (ISO-DEP), pure and host-tested. The
+# firmware does this itself because the PN532's own emulation gives a reader
+# only about 100 ms per command (bead ai-bitwarden-hw-key-qqo.8).
+
+[dependencies]
