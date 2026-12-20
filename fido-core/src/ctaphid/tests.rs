@@ -309,7 +309,7 @@ fn a_second_channel_is_busy_and_cannot_disturb_the_first() {
 
     assert_eq!(device.exchange(second, PING, b"x"), error(second, BUSY));
     assert_eq!(device.exchange(second, CBOR, &[0x04]), error(second, BUSY));
-    assert_eq!(device.exchange(second, CANCEL, &[]), error(second, BUSY));
+    assert_eq!(device.exchange(second, CANCEL, &[]), []);
     // Opening and resynchronizing channels still works.
     assert_eq!(device.open(), 3);
     assert_eq!(device.exchange(second, INIT, &[0; 8])[0].command, INIT);
@@ -381,6 +381,18 @@ fn init_on_the_waiting_channel_cancels_the_prompt_silently() {
     let replies = device.exchange(cid, INIT, &[0; 8]);
     assert_eq!(replies.len(), 1);
     assert_eq!(replies[0].command, INIT);
+    assert_eq!(device.auth.pending(), None);
+    device.tick(1000);
+    assert_eq!(device.received(), []);
+}
+
+#[test]
+fn a_disconnect_withdraws_the_prompt_and_sends_nothing() {
+    let mut device = Device::new();
+    let cid = device.open();
+    device.register(cid, 0);
+    device.tick(0);
+    device.hid.disconnect(&mut device.auth, 1);
     assert_eq!(device.auth.pending(), None);
     device.tick(1000);
     assert_eq!(device.received(), []);
