@@ -4,27 +4,26 @@
 //! The core's `Storage` trait is an opaque key/value blob store (`get`
 //! returns `Option<Vec<u8>>`, `set` takes ownership of a `Vec<u8>`) — it
 //! doesn't know or care that the underlying store is NVS. This adapter
-//! is the thing that does: it uses `EspNvs`'s `RawStorage` impl
-//! (`embedded_svc::storage::RawStorage`, re-exported via the `nvs`
-//! module) to read/write raw byte blobs under a fixed namespace.
+//! is the thing that does.
+//!
+//! Every value is written with `nvs_set_blob`, which keeps the old value until
+//! the new one is stored. It calls ESP-IDF directly because `EspNvs::set_raw`
+//! and `set_blob` erase the key first. Older builds wrote with `set_raw`, so
+//! a value shorter than 8 bytes may still be a `u64` entry; see
+//! [`bhk_core::legacy_nvs`].
 //!
 //! **Untested on hardware.** NVS is one of the more mature, heavily used
 //! parts of ESP-IDF, so functional risk here is lower than the display
 //! or encoder adapters, but this has not been flashed or run against a
 //! real NVS partition — only compiled.
 
-use bhk_core::platform::Storage;
-use embedded_svc::storage::RawStorage;
-use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
-use esp_idf_svc::sys::EspError;
+use std::ffi::CStr;
 
-/// ESP-IDF's NVS keys are capped at 15 bytes (16 with the implicit NUL
-/// terminator) — this is a documented ESP-IDF constraint, not something
-/// discovered on hardware. Silently truncating a longer key would risk
-/// two distinct keys colliding into the same NVS entry, which is worse
-/// than failing loudly, so `NvsStorage::set` rejects them instead (see
-/// [`NvsStorageError::KeyTooLong`]).
-const NVS_MAX_KEY_LEN: usize = 15;
+use bhk_core::platform::Storage;
+use esp_idf_svc::nvs::EspDefaultNvsPartition;
+use esp_idf_svc::sys::{self, esp, nvs_handle_t, EspError, ESP_ERR_NVS_NOT_FOUND, ESP_ERR_NVS_TYPE_MISMATCH};
+
+use super::fido_store::{c_key, read};
 
 /// Errors from [`NvsStorage::set`]. `Storage::get` can't report errors
 /// (the core trait returns a bare `Option`, not a `Result` — frozen in
@@ -55,23 +54,45 @@ impl From<EspError> for NvsStorageError {
 /// partition, namespaced so this app's keys can't collide with any other
 /// NVS consumer sharing the same partition.
 pub struct NvsStorage {
-    nvs: EspNvs<NvsDefault>,
+    handle: nvs_handle_t,
+    /// Keeps the partition initialized while the handle is open.
+    _partition: EspDefaultNvsPartition,
 }
 
 impl NvsStorage {
-    /// The NVS namespace this app's keys live under. NVS namespaces are
-    /// also capped at 15 bytes; `"bhk"` is comfortably under that.
-    const NAMESPACE: &'static str = "bhk";
+    /// The NVS namespace this app's keys live under.
+    const NAMESPACE: &'static CStr = c"bhk";
 
     /// # Errors
     ///
-    /// Returns `EspError` if the default NVS partition can't be taken
-    /// (e.g. it's already taken elsewhere in the process, or the
-    /// partition is corrupt and re-init fails) or the namespace can't be
-    /// opened read/write.
+    /// Returns `EspError` if the namespace can't be opened read/write.
     pub fn new(partition: EspDefaultNvsPartition) -> Result<Self, EspError> {
-        let nvs = EspNvs::new(partition, Self::NAMESPACE, true)?;
-        Ok(Self { nvs })
+        let mut handle = 0;
+        // SAFETY: the default partition is initialized (`partition`), the
+        // name is NUL-terminated and `handle` is writable.
+        esp!(unsafe { sys::nvs_open(Self::NAMESPACE.as_ptr(), sys::nvs_open_mode_t_NVS_READWRITE, &mut handle) })?;
+        Ok(Self { handle, _partition: partition })
+    }
+
+    fn commit(&self) -> Result<(), EspError> {
+        // SAFETY: `handle` is open.
+        esp!(unsafe { sys::nvs_commit(self.handle) })
+    }
+
+    fn read_legacy(&self, key: &[u8; 16]) -> Option<Vec<u8>> {
+        let mut value = 0;
+        // SAFETY: `handle` is open, `key` is NUL-terminated and `value` is
+        // writable.
+        let found = unsafe { sys::nvs_get_u64(self.handle, key.as_ptr().cast(), &mut value) };
+        esp!(found).ok()?;
+        bhk_core::legacy_nvs::decode_small_value(value)
+    }
+}
+
+impl Drop for NvsStorage {
+    fn drop(&mut self) {
+        // SAFETY: opened by `new`, closed once.
+        unsafe { sys::nvs_close(self.handle) };
     }
 }
 
@@ -79,23 +100,15 @@ impl Storage for NvsStorage {
     type Error = NvsStorageError;
 
     fn get(&self, key: &str) -> Option<Vec<u8>> {
-        if key.len() > NVS_MAX_KEY_LEN {
+        let Some(c_key) = c_key(key) else {
             log::warn!("NvsStorage::get: key {key:?} exceeds NVS's 15-byte limit, treating as absent");
             return None;
-        }
-
-        let len = match RawStorage::len(&self.nvs, key) {
-            Ok(len) => len?,
-            Err(e) => {
-                log::warn!("NvsStorage::get({key:?}): NVS read failed: {e:?}");
-                return None;
-            }
         };
-
-        let mut buf = vec![0u8; len];
-        match self.nvs.get_raw(key, &mut buf) {
-            Ok(Some(bytes)) => Some(bytes.to_vec()),
-            Ok(None) => None,
+        // A blob shadows a legacy entry of the same key.
+        match read(self.handle, &c_key) {
+            Ok(Some(value)) => Some(value),
+            Ok(None) => self.read_legacy(&c_key),
+            Err(e) if e.code() == ESP_ERR_NVS_TYPE_MISMATCH => self.read_legacy(&c_key),
             Err(e) => {
                 log::warn!("NvsStorage::get({key:?}): NVS read failed: {e:?}");
                 None
@@ -104,30 +117,31 @@ impl Storage for NvsStorage {
     }
 
     fn set(&mut self, key: &str, value: Vec<u8>) -> Result<(), Self::Error> {
-        if key.len() > NVS_MAX_KEY_LEN {
-            return Err(NvsStorageError::KeyTooLong);
-        }
-
-        self.nvs.set_raw(key, &value)?;
+        let key = c_key(key).ok_or(NvsStorageError::KeyTooLong)?;
+        // SAFETY: `handle` is open, `key` is NUL-terminated and `value` is
+        // valid for `value.len()` bytes.
+        esp!(unsafe { sys::nvs_set_blob(self.handle, key.as_ptr().cast(), value.as_ptr().cast(), value.len()) })?;
+        self.commit()?;
         Ok(())
     }
 
     /// Overrides `Storage::remove`'s default ("overwrite with an empty
-    /// blob") to use NVS's real entry-delete (`EspNvs::remove`, an
-    /// inherent method separate from -- and what actually gets called
-    /// here instead of -- `embedded_svc::storage::StorageBase::remove`)
-    /// -- added for bead `ai-bitwarden-hw-key-dh9`
-    /// (`vault_persistence::clear_all`) so a "clear all items" actually
-    /// frees the NVS slot rather than leaving a zero-length entry
-    /// behind, which matters on this partition's tight 64KB budget
-    /// (shared with settings and, once `gty.10` lands, BLE bonds -- see
+    /// blob") to free the entry, which matters on this partition's tight 64KB
+    /// budget (shared with settings, passkeys and BLE bonds, see
     /// `partitions.csv`).
     fn remove(&mut self, key: &str) -> Result<(), Self::Error> {
-        if key.len() > NVS_MAX_KEY_LEN {
-            return Err(NvsStorageError::KeyTooLong);
+        let key = c_key(key).ok_or(NvsStorageError::KeyTooLong)?;
+        // One erase removes one entry, and a key may have a blob and a legacy
+        // entry.
+        loop {
+            // SAFETY: `handle` is open and `key` is NUL-terminated.
+            let erased = unsafe { sys::nvs_erase_key(self.handle, key.as_ptr().cast()) };
+            if erased == ESP_ERR_NVS_NOT_FOUND {
+                break;
+            }
+            esp!(erased)?;
         }
-
-        self.nvs.remove(key)?;
+        self.commit()?;
         Ok(())
     }
 }

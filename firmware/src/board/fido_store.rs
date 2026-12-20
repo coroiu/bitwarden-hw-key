@@ -43,7 +43,7 @@ pub enum FidoStoreError {
 }
 
 /// NVS keys are at most 15 bytes plus the NUL.
-fn c_key(key: &str) -> Option<[u8; 16]> {
+pub(super) fn c_key(key: &str) -> Option<[u8; 16]> {
     let mut buf = [0; 16];
     (key.len() < buf.len() && !key.bytes().any(|b| b == 0)).then(|| {
         buf[..key.len()].copy_from_slice(key.as_bytes());
@@ -51,7 +51,7 @@ fn c_key(key: &str) -> Option<[u8; 16]> {
     })
 }
 
-fn read(handle: nvs_handle_t, key: &[u8; 16]) -> Result<Option<Vec<u8>>, EspError> {
+pub(super) fn read(handle: nvs_handle_t, key: &[u8; 16]) -> Result<Option<Vec<u8>>, EspError> {
     let mut len = 0;
     // SAFETY: `handle` is open, `key` is NUL-terminated, and a null buffer
     // asks only for the length.

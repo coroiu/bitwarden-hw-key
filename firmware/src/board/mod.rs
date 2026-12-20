@@ -48,6 +48,7 @@ pub mod hw_rng;
 pub mod mem_report;
 #[cfg(feature = "nfc")]
 pub mod nfc_pn532;
+pub mod nvs_recovery;
 pub mod nvs_storage;
 pub mod platform;
 // The `PowerControl` capability's real ESP32-S3 actuator (epic
