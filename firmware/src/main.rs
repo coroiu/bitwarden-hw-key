@@ -614,7 +614,6 @@ fn main() -> Result<(), EspError> {
 
     // The RX thread owns the receiver. Under `demo-seed` nothing reads the
     // vault it fills; the thread is there for `Ping` and `Reboot`.
-    #[cfg_attr(feature = "demo-seed", allow(unused_mut))]
     #[cfg(feature = "usb-otg-spike")]
     let composite = boot_report.crash_count < 3 && !safe_requested;
     #[cfg_attr(not(feature = "usb-otg-spike"), allow(unused_mut))]
@@ -628,6 +627,7 @@ fn main() -> Result<(), EspError> {
         // Bit 19 set = the internal PHY was still routed to USB-OTG at boot.
         descriptor.fw_version = format!("{} usbconf_at_boot={usb_conf_at_boot:#010x}", descriptor.fw_version);
     }
+    #[cfg_attr(feature = "demo-seed", allow(unused_mut))]
     let mut receiver = SerialSyncReceiver::new(descriptor);
     // Bead ai-bitwarden-hw-key-dh9: seed the receiver's shared vault BEFORE
     // anything reads from it -- see `persisted_vault_items`'s comment above
