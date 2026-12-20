@@ -257,20 +257,60 @@ fn a_button_already_down_when_the_screen_opens_does_not_count() {
     assert_eq!(device.fill(), 0);
 }
 
-#[test]
-fn a_request_over_the_reset_screen_breaks_the_hold() {
-    let mut device = Device::new(fake());
-    let fido = device.platform.fido.clone();
+/// One `run` for the whole story, so the input guard stays armed across frames
+/// as it does on the device: the button goes down under an interrupt screen
+/// and is still down when that screen goes away.
+fn hold_that_began_under_an_interrupt(show: fn(&FakeFido), hide: fn(&FakeFido)) {
+    let fido = fake();
+    let mut device = Device::new(fido.clone());
     device.open_reset();
-    device.button(true);
-    device.wait(1000);
-    fido.ask(1, "example.com");
-    device.wait(1500);
-    fido.0.borrow_mut().prompt = None;
-    device.wait(300);
+    let depth = device.app.navigator_depth();
+    let clock = device.platform.clock.clone();
+    let button = device.platform.input.1.clone();
+
+    let mut frame = 0_u32;
+    let script = fido.clone();
+    run(&mut device.platform, &mut device.app, &mut device.sync, Duration::ZERO, None, None, || {
+        clock.advance(Duration::from_millis(100));
+        frame += 1;
+        match frame {
+            3 => show(&script),
+            15 => button.set(true),
+            18 => hide(&script),
+            _ => {}
+        }
+        frame < 80
+    });
 
     assert_eq!(fido.0.borrow().destructive_calls, 0);
+    assert_eq!(device.app.navigator_depth(), depth);
     assert_eq!(device.fill(), 0);
+
+    // A real release, then a full hold, still resets.
+    device.button(false);
+    device.button(true);
+    device.wait(2100);
+    assert_eq!(fido.0.borrow().destructive_calls, 1);
+}
+
+#[test]
+fn a_hold_begun_under_a_request_screen_never_resets() {
+    hold_that_began_under_an_interrupt(
+        |fido| fido.ask(1, "example.com"),
+        |fido| fido.0.borrow_mut().prompt = None,
+    );
+}
+
+#[test]
+fn a_hold_begun_under_the_tap_again_screen_never_resets() {
+    hold_that_began_under_an_interrupt(
+        |fido| {
+            let mut state = fido.0.borrow_mut();
+            state.status.nfc_armed = true;
+            state.status.nfc_arm_remaining = Duration::from_secs(20);
+        },
+        |fido| fido.0.borrow_mut().status.nfc_armed = false,
+    );
 }
 
 #[test]

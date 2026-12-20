@@ -493,11 +493,13 @@ pub fn run<P: Platform, S: SyncSource>(
         if guarded {
             intents.clear();
         }
-        let button_held =
-            !guarded && power_state == PowerState::Active && platform.input().button_held();
+        // Unknown, not up, while input is not reaching the screen: a hold must
+        // never see a release that did not happen.
+        let button_held = (!guarded && power_state == PowerState::Active)
+            .then(|| platform.input().button_held());
         app.set_button_held(button_held);
         // A held button is the user being here.
-        if button_held {
+        if button_held == Some(true) {
             last_input = frame_start;
         }
         if shown.is_some() || was_shown.is_some() {

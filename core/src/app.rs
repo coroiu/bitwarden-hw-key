@@ -71,7 +71,7 @@ fn home_screen(
     settings_dirty: Rc<Cell<bool>>,
     vault_clear_requested: Rc<Cell<bool>>,
     passkeys: Rc<RefCell<Passkeys>>,
-    button_held: Rc<Cell<bool>>,
+    button_held: Rc<Cell<Option<bool>>>,
 ) -> Screen {
     let store_for_activate = Rc::clone(&store);
     let store_for_settings = Rc::clone(&store);
@@ -123,7 +123,7 @@ fn settings_screen(
     settings_dirty: Rc<Cell<bool>>,
     vault_clear_requested: Rc<Cell<bool>>,
     passkeys: Rc<RefCell<Passkeys>>,
-    button_held: Rc<Cell<bool>>,
+    button_held: Rc<Cell<Option<bool>>>,
 ) -> Screen {
     let idle_power_for_view = Rc::clone(&idle_power);
     let settings = SettingsView::new(idle_power_for_view, move |index| match index {
@@ -333,7 +333,7 @@ pub struct App {
     /// The security key's passkeys, shared with the screens that show them.
     passkeys: Rc<RefCell<Passkeys>>,
     /// Whether the select button is down, for hold-to-confirm screens.
-    button_held: Rc<Cell<bool>>,
+    button_held: Rc<Cell<Option<bool>>>,
     navigator: Navigator,
     framebuffer: FrameBuffer565,
     /// Whether the current screen state has changed since the last
@@ -392,7 +392,7 @@ impl App {
         let vault_clear_requested = Rc::new(Cell::new(false));
 
         let passkeys = Rc::new(RefCell::new(Passkeys::default()));
-        let button_held = Rc::new(Cell::new(false));
+        let button_held = Rc::new(Cell::new(None));
 
         let navigator = Navigator::new(home_screen(
             Rc::clone(&store),
@@ -598,8 +598,9 @@ impl App {
         }
     }
 
-    /// Publishes the select button's level. Set it before this frame's input.
-    pub fn set_button_held(&mut self, held: bool) {
+    /// Publishes the select button's level, `None` while it cannot be trusted
+    /// (input is being ignored). Set it before this frame's input.
+    pub fn set_button_held(&mut self, held: Option<bool>) {
         self.button_held.set(held);
     }
 

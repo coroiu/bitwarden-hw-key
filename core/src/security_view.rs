@@ -51,7 +51,7 @@ const HINT_BACK: &str = "Hold: back";
 /// The "Security key" screen: tries left above three rows.
 struct SecurityView {
     rng: PinRng,
-    button_held: Rc<Cell<bool>>,
+    button_held: Rc<Cell<Option<bool>>>,
     /// Unknown until the security key has said.
     status: Option<FidoStatus>,
     selected: usize,
@@ -217,7 +217,7 @@ enum Reset {
 
 /// "Reset security key?": the fill bar of a 2 s hold.
 struct ResetView {
-    button_held: Rc<Cell<bool>>,
+    button_held: Rc<Cell<Option<bool>>>,
     state: Reset,
     /// Pixels of the bar filled.
     fill: u32,
@@ -228,7 +228,7 @@ impl ResetView {
     /// release, so none that arrives while the button is down means anything.
     fn dismiss(&self) -> Action {
         match self.state {
-            _ if self.button_held.get() => Action::None,
+            _ if self.button_held.get() == Some(true) => Action::None,
             Reset::Resetting { .. } | Reset::Done { settled: false, .. } => Action::None,
             _ => Action::PopView,
         }
@@ -236,13 +236,17 @@ impl ResetView {
 
     fn advance(&self, now: Instant) -> Reset {
         let held = self.button_held.get();
+        let down = held == Some(true);
+        let up = held == Some(false);
         match self.state {
-            Reset::Unarmed if !held => Reset::Ready,
-            Reset::Ready if held => Reset::Holding {
+            Reset::Unarmed if up => Reset::Ready,
+            Reset::Ready if down => Reset::Holding {
                 since: now,
                 last: now,
             },
-            Reset::Holding { .. } if !held => Reset::Cancelled { at: Some(now) },
+            // Not watching any more: only a real release arms it again.
+            Reset::Ready | Reset::Holding { .. } if held.is_none() => Reset::Unarmed,
+            Reset::Holding { .. } if up => Reset::Cancelled { at: Some(now) },
             Reset::Holding { last, .. } if now.saturating_duration_since(last) > TICK_GAP => {
                 Reset::Unarmed
             }
@@ -251,7 +255,7 @@ impl ResetView {
             }
             Reset::Holding { since, .. } => Reset::Holding { since, last: now },
             Reset::Done { ok, released, .. } => {
-                let released = (!held).then(|| released.unwrap_or(now));
+                let released = up.then(|| released.unwrap_or(now));
                 Reset::Done {
                     ok,
                     released,
@@ -385,7 +389,7 @@ impl Widget for ResetView {
     }
 }
 
-fn reset_screen(button_held: Rc<Cell<bool>>) -> Screen {
+fn reset_screen(button_held: Rc<Cell<Option<bool>>>) -> Screen {
     let view = ResetView {
         button_held,
         state: Reset::Unarmed,
@@ -402,7 +406,7 @@ fn message_screen(message: &str) -> Screen {
 /// The "Security key" screen, or why there is none.
 pub(crate) fn security_screen(
     passkeys: &Rc<RefCell<Passkeys>>,
-    button_held: Rc<Cell<bool>>,
+    button_held: Rc<Cell<Option<bool>>>,
 ) -> Screen {
     let Some(rng) = passkeys.borrow().rng() else {
         return message_screen("Not available yet");
