@@ -1,0 +1,19 @@
+[package]
+name = "fido-core"
+version = "0.1.0"
+authors = ["Andreas Coroiu <andreas.coroiu@gmail.com>"]
+edition = "2021"
+rust-version = "1.77"
+
+# Platform-free CTAP2 authenticator logic. Like `bhk-core`, this crate MUST
+# NOT depend on esp-idf-*, minifb, tiny_http or any other platform crate.
+
+[dependencies]
+ciborium = "0.2"
+p256 = { version = "0.13", default-features = false, features = ["alloc", "ecdsa", "pkcs8"] }
+rand_core = { version = "0.6", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+sha2 = "0.10"
+# No `v4` feature: IDs are built from bytes of the caller's RNG (see `rng`),
+# never from an implicit OS source.
+uuid = { version = "1.8.0", features = ["serde"] }
