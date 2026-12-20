@@ -4006,6 +4006,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serial-sync-core",
+ "serialport",
  "tokio",
  "tokio-serial",
  "tower 0.4.13",
