@@ -18,6 +18,8 @@ use super::{boot_guard, usb_otg_ffi};
 
 /// Set while the serial link is carried by CDC.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Set from boot until `start` on a composite boot.
+static PENDING: AtomicBool = AtomicBool::new(false);
 /// Set by every device-link frame received over CDC.
 static HOST_SEEN: AtomicBool = AtomicBool::new(false);
 
@@ -57,6 +59,16 @@ pub fn active() -> bool {
     ACTIVE.load(Ordering::SeqCst)
 }
 
+/// Leaves USB-Serial-JTAG unread until `start`, so that a reply always means
+/// the CDC link works.
+pub fn expect_composite() {
+    PENDING.store(true, Ordering::SeqCst);
+}
+
+pub fn pending() -> bool {
+    PENDING.load(Ordering::SeqCst)
+}
+
 pub fn host_seen() {
     HOST_SEEN.store(true, Ordering::SeqCst);
 }
@@ -87,6 +99,7 @@ pub fn start(link: &SharedUsbLink) {
         let _link = link.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let started = usb_otg_ffi::start();
         ACTIVE.store(started, Ordering::SeqCst);
+        PENDING.store(false, Ordering::SeqCst);
         started
     };
     if !started {

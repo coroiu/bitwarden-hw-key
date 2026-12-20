@@ -621,6 +621,9 @@ fn main() -> Result<(), EspError> {
     let mut descriptor = device_descriptor(boot_report);
     #[cfg(feature = "usb-otg-spike")]
     {
+        if composite {
+            crate::board::usb_otg_spike::expect_composite();
+        }
         descriptor.usb_mode = if composite { "composite" } else { "safe" }.to_string();
         // Bit 19 set = the internal PHY was still routed to USB-OTG at boot.
         descriptor.fw_version = format!("{} usbconf_at_boot={usb_conf_at_boot:#010x}", descriptor.fw_version);

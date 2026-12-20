@@ -177,6 +177,10 @@ impl<'d> UsbSerialJtagLink<'d> {
         if super::usb_otg_spike::active() {
             return Ok(super::usb_otg_ffi::cdc_read(buf));
         }
+        #[cfg(all(feature = "usb-otg-spike", not(feature = "usb-link-echo")))]
+        if super::usb_otg_spike::pending() {
+            return Ok(0);
+        }
         self.driver.read(buf, NON_BLOCK)
     }
 
