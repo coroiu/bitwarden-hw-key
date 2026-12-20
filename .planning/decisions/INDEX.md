@@ -12,10 +12,11 @@ Quick reference for all architectural and technical decisions made in this proje
 
 | Date | Title | Status | File |
 |------|-------|--------|------|
+| 2026-12-20 | M3 FIDO2 Architecture: Composite USB and NFC Passkeys | Accepted | [2026-12-20-m3-fido2-architecture.md](2026-12-20-m3-fido2-architecture.md) |
 | 2026-08-18 | M2 BLE HID Output Seam and NimBLE Integration | Accepted | [2026-08-18-m2-ble-hid-output-seam.md](2026-08-18-m2-ble-hid-output-seam.md) |
 | 2026-08-18 | Home Menu Information Architecture: Introducing Top-Level Menu Root | Accepted | [2026-08-18-home-menu-information-architecture.md](2026-08-18-home-menu-information-architecture.md) |
 | 2026-08-17 | Device-Link Serial Framing Protocol and Multiplexed Message Types | Accepted | [2026-08-17-device-link-serial-framing-protocol.md](2026-08-17-device-link-serial-framing-protocol.md) |
-| 2026-08-17 | Phase 2 Device USB Transport: USB-Serial-JTAG First, Defer TinyUSB to M2 | Accepted | [2026-08-17-phase2-usb-transport-jtag-first.md](2026-08-17-phase2-usb-transport-jtag-first.md) |
+| 2026-08-17 | Phase 2 Device USB Transport: USB-Serial-JTAG First, Defer TinyUSB to M2 | Superseded-in-part | [2026-08-17-phase2-usb-transport-jtag-first.md](2026-08-17-phase2-usb-transport-jtag-first.md) |
 | 2026-08-12 | Web Companion: Local Rust Server + Thin Web UI with Native SDK | Accepted | [2026-08-12-web-companion-local-server.md](2026-08-12-web-companion-local-server.md) |
 | 2026-08-12 | M1 Vault Data Ownership: Shared VaultStore Observed by Domain Widgets | Accepted | [2026-08-12-m1-vault-store-data-ownership.md](2026-08-12-m1-vault-store-data-ownership.md) |
 | 2026-08-12 | M1 Companion: bw-CLI Bridge + Shared Push-Protocol Crate | Superseded | [2026-08-12-m1-companion-bw-cli-bridge.md](2026-08-12-m1-companion-bw-cli-bridge.md) |
@@ -52,4 +53,5 @@ For future organization, consider categorizing decisions by:
 - **Accepted**: Implemented or decided; applies to current work
 - **Proposed**: Under consideration or awaiting stakeholder approval
 - **Superseded**: Replaced by a newer decision (see the newer ADR for rationale)
+- **Superseded-in-part**: Some of the decision is replaced by a newer one; the rest still applies
 - **Deprecated**: No longer applies; kept for historical context
