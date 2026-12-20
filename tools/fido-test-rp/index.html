@@ -1,0 +1,64 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FIDO test RP</title>
+<style>
+  body { font: 18px system-ui, sans-serif; margin: 1.5em auto; max-width: 30em; padding: 0 1em; }
+  input, select, button { font: inherit; padding: .5em; margin: .3em 0; width: 100%; box-sizing: border-box; }
+  #status { white-space: pre-wrap; margin-top: 1em; }
+</style>
+<h1>FIDO test RP</h1>
+<label>User name <input id="username" value="alice" autocapitalize="none"></label>
+<label>User verification
+  <select id="uv"><option>discouraged</option><option>preferred</option><option>required</option></select>
+</label>
+<label>Resident key
+  <select id="residentKey"><option>preferred</option><option>required</option><option>discouraged</option></select>
+</label>
+<button id="register">Register</button>
+<button id="signin">Sign in as this user</button>
+<button id="usernameless">Sign in without a user name</button>
+<div id="status">Ready.</div>
+<script>
+const field = id => document.getElementById(id).value;
+const show = text => { document.getElementById("status").textContent = text; };
+
+async function post(path, body) {
+  const response = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error);
+  return data;
+}
+
+async function run(what, ceremony) {
+  show(what + ": waiting for the security key...");
+  try {
+    const done = await ceremony();
+    show(`${what}: OK, user ${done.username}, user verified: ${done.userVerified}`);
+  } catch (error) {
+    show(`${what}: FAILED: ${error.name}: ${error.message}`);
+  }
+}
+
+document.getElementById("register").onclick = () => run("Register", async () => {
+  const { session, options } = await post("/register/begin",
+    { username: field("username"), uv: field("uv"), residentKey: field("residentKey") });
+  const publicKey = PublicKeyCredential.parseCreationOptionsFromJSON(options.publicKey);
+  const credential = await navigator.credentials.create({ publicKey });
+  return post("/register/complete", { session, credential: credential.toJSON() });
+});
+
+async function signIn(username) {
+  const { session, options } = await post("/auth/begin", { username, uv: field("uv") });
+  const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON(options.publicKey);
+  const credential = await navigator.credentials.get({ publicKey });
+  return post("/auth/complete", { session, credential: credential.toJSON() });
+}
+
+document.getElementById("signin").onclick = () => run("Sign in", () => signIn(field("username")));
+document.getElementById("usernameless").onclick = () => run("Sign in (no user name)", () => signIn(""));
+</script>
