@@ -5,6 +5,7 @@
 //!
 //! Throwaway: M3-40 replaces it with `board::nfc_pn532`.
 
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -276,14 +277,17 @@ impl Card {
         Self { nfc, ramp: Ramp::default(), start: Instant::now(), activations: 0, lines: Vec::new() }
     }
 
-    fn note(&mut self, line: String) {
+    fn note(&mut self, line: &str) {
         self.lines.push(format!("t={}ms {line}", self.start.elapsed().as_millis()));
     }
 
     fn note_bytes(&mut self, label: &str, bytes: &[u8]) {
-        self.note(format!("{label} len={}", bytes.len()));
+        self.note(&format!("{label} len={}", bytes.len()));
         for (i, chunk) in bytes.chunks(32).enumerate() {
-            let hex: String = chunk.iter().map(|b| format!("{b:02x}")).collect();
+            let hex = chunk.iter().fold(String::new(), |mut hex, byte| {
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            });
             self.lines.push(format!("  {:04x} {hex}", i * 32));
         }
     }
@@ -360,7 +364,7 @@ impl Card {
             };
             if let Some(previous) = session.unconfirmed.take() {
                 session.confirmed_after_get_info |= session.saw_get_info;
-                self.note(format!("CONFIRMED response to {previous} at delay={}ms", self.ramp.delay_ms));
+                self.note(&format!("CONFIRMED response to {previous} at delay={}ms", self.ramp.delay_ms));
             }
             self.note_bytes("C-APDU", &apdu);
 
@@ -379,7 +383,7 @@ impl Card {
                 break e;
             }
         };
-        self.note(format!("session end: {end}"));
+        self.note(&format!("session end: {end}"));
         self.judge(&session);
     }
 
@@ -391,20 +395,20 @@ impl Card {
         let delay = self.ramp.delay_ms;
         if let Some(command) = session.unconfirmed {
             self.ramp.fails_here += 1;
-            self.note(format!("TRIAL delay={delay}ms DROP after {command} (fail {} at this delay)", self.ramp.fails_here));
+            self.note(&format!("TRIAL delay={delay}ms DROP after {command} (fail {} at this delay)", self.ramp.fails_here));
             if self.ramp.fails_here >= 3 {
                 self.ramp.done = true;
                 self.ramp.delay_ms = 0;
-                self.note(format!("TIMING RESULT last_ok={:?}ms first_fail={delay}ms", self.ramp.last_ok_ms));
+                self.note(&format!("TIMING RESULT last_ok={:?}ms first_fail={delay}ms", self.ramp.last_ok_ms));
             }
         } else if session.confirmed_after_get_info {
-            self.note(format!("TRIAL delay={delay}ms OK"));
+            self.note(&format!("TRIAL delay={delay}ms OK"));
             self.ramp.fails_here = 0;
             self.ramp.last_ok_ms = Some(delay);
             if delay >= DELAY_MAX_MS {
                 self.ramp.done = true;
                 self.ramp.delay_ms = 0;
-                self.note(format!("TIMING RESULT last_ok={delay}ms first_fail=none"));
+                self.note(&format!("TIMING RESULT last_ok={delay}ms first_fail=none"));
             } else {
                 self.ramp.delay_ms += DELAY_STEP_MS;
             }
