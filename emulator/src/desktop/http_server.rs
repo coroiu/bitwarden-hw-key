@@ -33,7 +33,7 @@ fn is_forbidden(request: &tiny_http::Request) -> bool {
             || hosts.peek().is_none()
             || !hosts.all(loopback::is_loopback_host);
     }
-    matches!(request.url(), "/api/sync" | "/api/clear" | "/api/input" | "/api/button" | "/api/nfc/key")
+    matches!(request.url(), "/api/sync" | "/api/clear" | "/api/input" | "/api/button" | "/api/nfc/key" | "/api/keyboard/links")
         && !values("Origin").all(loopback::is_loopback_origin)
 }
 
@@ -212,6 +212,7 @@ impl SyncServer {
             (&Method::Post, "/api/nfc/key") => self.handle_extra_key(request),
             (&Method::Get, "/api/screenshot") => self.handle_screenshot(request),
             (&Method::Get, "/api/typed") => self.handle_typed(request),
+            (&Method::Post | &Method::Get, "/api/keyboard/links") => self.handle_keyboard_links(request),
             (&Method::Post, "/api/shutdown") => self.handle_shutdown(request),
             (_, url) if FIDO_ROUTES.contains(&url) => self.handle_fido(request),
             _ => request
@@ -474,6 +475,35 @@ impl SyncServer {
                             .parse::<Header>()
                             .unwrap(),
                     ),
+            )
+            .map_err(Into::into)
+    }
+
+    /// `POST /api/keyboard/links`: sets the simulated USB/BLE links (test
+    /// mode), body `{"usb_mounted":bool,"usb_suspended":bool,"ble":
+    /// "connected"|"disconnected"|"pairing"|"unavailable",
+    /// "drop_after_reports":n}` (all optional). `GET` reads them back plus
+    /// the aborted-request count.
+    fn handle_keyboard_links(&self, mut request: tiny_http::Request) -> Result<(), Box<dyn Error>> {
+        let Some(keyboard) = &self.typed_keyboard else {
+            return request
+                .respond(Response::from_string("no keyboard sink registered").with_status_code(StatusCode(404)))
+                .map_err(Into::into);
+        };
+        if request.method() == &Method::Post {
+            let links: crate::platform::KeyboardLinks = match serde_json::from_reader(request.as_reader()) {
+                Ok(links) => links,
+                Err(_) => return request.respond(Response::empty(400)).map_err(Into::into),
+            };
+            keyboard.lock().unwrap().set_links(links);
+        }
+        let guard = keyboard.lock().unwrap();
+        let body = serde_json::json!({ "links": guard.links(), "aborted": guard.aborted() });
+        drop(guard);
+        request
+            .respond(
+                Response::from_string(body.to_string())
+                    .with_header("Content-Type: application/json".parse::<Header>().unwrap()),
             )
             .map_err(Into::into)
     }

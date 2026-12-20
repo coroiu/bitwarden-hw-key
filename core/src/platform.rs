@@ -276,6 +276,108 @@ pub enum HidLinkState {
     Connected,
 }
 
+/// Which physical link a keyboard request goes out over (design
+/// `.planning/design/2026-12-20-usb-hid-keyboard.md`, bead
+/// `ai-bitwarden-hw-key-z6u.6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputTransport {
+    Usb,
+    Ble,
+}
+
+impl OutputTransport {
+    /// Stable lowercase label (`GET /api/typed`, the "Typed via ..." latch).
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Usb => "usb",
+            Self::Ble => "ble",
+        }
+    }
+}
+
+/// The user's "Type over" preference. Only `Auto` is reachable from the UI
+/// today; the Settings row is a deferred bead, but the parameter exists
+/// from day one so `choose_transport`'s signature never changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TypingTarget {
+    #[default]
+    Auto,
+    Usb,
+    Bluetooth,
+}
+
+/// State of the USB keyboard interface, as reported by the platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UsbKbdState {
+    /// The composite device was started with the keyboard interface.
+    pub keyboard_present: bool,
+    /// Configured by a host.
+    pub mounted: bool,
+    /// The host suspended the bus (unplugged also reads as suspended: there
+    /// is no VBUS sensing).
+    pub suspended: bool,
+}
+
+impl UsbKbdState {
+    /// Whether a type request could reach a host over USB right now.
+    #[must_use]
+    pub fn usable(self) -> bool {
+        self.keyboard_present && self.mounted && !self.suspended
+    }
+}
+
+/// THE transport rule, pure and shared by firmware and emulator. `Auto`:
+/// USB if usable, else BLE if connected, else none. `Usb`/`Bluetooth`
+/// force one link (and never fall back to the other). Applied at enqueue;
+/// the result is pinned for the whole request (abort on drop, never fail
+/// over -- failing over would type the rest of a password into another
+/// host).
+#[must_use]
+pub fn choose_transport(usb: UsbKbdState, ble: HidLinkState, pref: TypingTarget) -> Option<OutputTransport> {
+    let usb_ok = usb.usable();
+    let ble_ok = ble == HidLinkState::Connected;
+    match pref {
+        TypingTarget::Auto if usb_ok => Some(OutputTransport::Usb),
+        TypingTarget::Auto | TypingTarget::Bluetooth if ble_ok => Some(OutputTransport::Ble),
+        TypingTarget::Usb if usb_ok => Some(OutputTransport::Usb),
+        _ => None,
+    }
+}
+
+/// What the title bar's single "typing target" glyph and the Type rows
+/// read: the state of the transport a Type would use right now. With no
+/// target, `transport` is `Ble` and `state` says why (pairing /
+/// disconnected / unavailable); USB is never drawn dimmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyboardIndicator {
+    pub state: HidLinkState,
+    pub transport: OutputTransport,
+}
+
+impl KeyboardIndicator {
+    #[must_use]
+    pub fn ble(state: HidLinkState) -> Self {
+        Self { state, transport: OutputTransport::Ble }
+    }
+
+    #[must_use]
+    pub fn usb() -> Self {
+        Self { state: HidLinkState::Connected, transport: OutputTransport::Usb }
+    }
+
+    #[must_use]
+    pub fn connected(self) -> bool {
+        self.state == HidLinkState::Connected
+    }
+}
+
+impl From<HidLinkState> for KeyboardIndicator {
+    fn from(state: HidLinkState) -> Self {
+        Self::ble(state)
+    }
+}
+
 /// Sends typed output (credential fields) to whatever host is currently
 /// paired over the keyboard-output link. Implementations: firmware's BLE
 /// HID actuator (bead `ai-bitwarden-hw-key-gty.9`), the emulator's
@@ -298,8 +400,17 @@ pub trait KeyboardOutput {
     /// propagates into the platform-free core.
     fn type_text(&mut self, request: OutputRequest) -> bool;
 
-    /// The current connection state of the keyboard-output link.
+    /// The state of the transport a Type would use right now (see
+    /// [`choose_transport`]): `Connected` when USB is usable or BLE is
+    /// connected, else the BLE state (pairing/disconnected/unavailable).
     fn link_state(&self) -> HidLinkState;
+
+    /// The transport a request enqueued now would be pinned to, `None` when
+    /// there is no target. Default: BLE when `Connected` (single-transport
+    /// implementations).
+    fn transport(&self) -> Option<OutputTransport> {
+        (self.link_state() == HidLinkState::Connected).then_some(OutputTransport::Ble)
+    }
 }
 
 /// Controls the device's deeper (below display-blank) power state — the
@@ -383,4 +494,57 @@ pub trait Platform {
 
     /// The security key (see [`crate::fido`]).
     fn fido(&mut self) -> &mut Self::Fido;
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    const ST: [HidLinkState; 4] =
+        [HidLinkState::Unavailable, HidLinkState::Disconnected, HidLinkState::Pairing, HidLinkState::Connected];
+
+    fn usb(present: bool, mounted: bool, suspended: bool) -> UsbKbdState {
+        UsbKbdState { keyboard_present: present, mounted, suspended }
+    }
+
+    #[test]
+    fn auto_prefers_usb_when_usable_regardless_of_ble() {
+        for ble in ST {
+            assert_eq!(choose_transport(usb(true, true, false), ble, TypingTarget::Auto), Some(OutputTransport::Usb));
+        }
+    }
+
+    #[test]
+    fn auto_uses_ble_only_when_connected_and_usb_unusable() {
+        for u in [usb(false, true, false), usb(true, false, false), usb(true, true, true), usb(false, false, false)] {
+            for ble in ST {
+                let want = (ble == HidLinkState::Connected).then_some(OutputTransport::Ble);
+                assert_eq!(choose_transport(u, ble, TypingTarget::Auto), want, "{u:?} {ble:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_preferences_never_fall_back() {
+        let both = (usb(true, true, false), HidLinkState::Connected);
+        assert_eq!(choose_transport(both.0, both.1, TypingTarget::Usb), Some(OutputTransport::Usb));
+        assert_eq!(choose_transport(both.0, both.1, TypingTarget::Bluetooth), Some(OutputTransport::Ble));
+        assert_eq!(choose_transport(usb(true, false, false), HidLinkState::Connected, TypingTarget::Usb), None);
+        assert_eq!(choose_transport(usb(true, true, false), HidLinkState::Pairing, TypingTarget::Bluetooth), None);
+    }
+
+    #[test]
+    fn default_trait_transport_follows_link_state() {
+        struct K(HidLinkState);
+        impl KeyboardOutput for K {
+            fn type_text(&mut self, _: OutputRequest) -> bool {
+                true
+            }
+            fn link_state(&self) -> HidLinkState {
+                self.0
+            }
+        }
+        assert_eq!(K(HidLinkState::Connected).transport(), Some(OutputTransport::Ble));
+        assert_eq!(K(HidLinkState::Pairing).transport(), None);
+    }
 }

@@ -93,7 +93,7 @@ fn typed_text_captured_through_the_keyboard_sink_is_observable_over_http_in_orde
     let typed: Vec<TypedStep> = serde_json::from_slice(&body).expect("body is a JSON array of typed steps");
     assert_eq!(
         typed,
-        vec![TypedStep::Type { text: "hunter2".to_string() }, TypedStep::Type { text: "carol@example.com".to_string() }],
+        vec![TypedStep::Type { text: "hunter2".to_string(), transport: "ble".to_string() }, TypedStep::Type { text: "carol@example.com".to_string(), transport: "ble".to_string() }],
         "captured text must be exact and ordered"
     );
 }

@@ -657,7 +657,11 @@ pub fn run<P: Platform, S: SyncSource>(
         // reuse this same frame's reading instead of calling
         // `platform.keyboard().link_state()` a second time.
         let link_state = platform.keyboard().link_state();
-        app.set_link_state(link_state);
+        let transport = platform.keyboard().transport();
+        app.set_keyboard_indicator(crate::platform::KeyboardIndicator {
+            state: link_state,
+            transport: transport.unwrap_or(crate::platform::OutputTransport::Ble),
+        });
 
         // Bead ai-bitwarden-hw-key-gty.15: live-gate this iteration's
         // idle/deep-sleep policy constants on the Settings screen's

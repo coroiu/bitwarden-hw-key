@@ -56,7 +56,7 @@
 //!   auto-submit by default (the device is blind to host focus, so a
 //!   stray Enter into an unknown field is the one irreversible harm this
 //!   avoids; auto-submit is a possible *future* opt-in, not built here).
-//!   Pressing it while not `Connected` relabels the row "Pair to
+//!   Pressing it while not `Connected` relabels the row "Connect to
 //!   autofill" and routes to [`not_connected_screen`], exactly like the
 //!   field action menu's "Type X" rows ([`emit_or_route`]) — never a dead,
 //!   silently-no-op row. Default-focusing a press-capable action on open
@@ -65,7 +65,7 @@
 //!   disconnected device is inert here), it never auto-submits (worst
 //!   case is recoverable), and encoder jitter only rotates focus, never
 //!   fires it. See [`CredentialDetailView::activate_autofill`] for the
-//!   input-latched "Typed ✓"/"Couldn't autofill" feedback and its one
+//!   input-latched "Typed via USB/Bluetooth"/"Couldn't autofill" feedback and its one
 //!   documented honesty limitation.
 
 // Identical allow (and rationale) as `bhk_core::render`/`credential_list_view`:
@@ -97,7 +97,9 @@ use u8g2_fonts::{
 use uuid::Uuid;
 
 use crate::input::NavIntent;
-use crate::platform::{HidKey, HidLinkState, OutputRequest, OutputRequestBody, OutputStep};
+use crate::platform::{HidKey, KeyboardIndicator, OutputRequest, OutputRequestBody, OutputStep, OutputTransport};
+#[cfg(test)]
+use crate::platform::HidLinkState;
 use crate::render::theme::{font, icon, palette};
 use crate::render::{
     Action, ChromeContribution, ChromeStatus, FocusEvent, FrameBuffer565, MenuItem, MenuList, MessageView, Screen,
@@ -302,8 +304,9 @@ fn detail_rows(item: &VaultItem) -> Vec<Row> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AutofillFeedback {
     /// The Sequence was dispatched as an `Action::Emit` — renders "Typed
-    /// ✓".
-    Sent,
+    /// via USB" / "Typed via Bluetooth". The transport is the one chosen
+    /// at press time, which the platform pins for the whole request.
+    Sent(OutputTransport),
     /// A locally observable reason the row couldn't act (e.g. the
     /// credential disappeared from the store between focus and press) —
     /// renders "Couldn't autofill".
@@ -334,7 +337,7 @@ enum AutofillFeedback {
 /// and handed to `Action::Emit`.
 fn field_action_menu_screen(
     store: Rc<RefCell<VaultStore>>,
-    link_state: Rc<Cell<HidLinkState>>,
+    link_state: Rc<Cell<KeyboardIndicator>>,
     id: Uuid,
     field: Field,
     secret: Rc<SecretField>,
@@ -393,11 +396,11 @@ fn field_action_menu_screen(
 /// `Connected` gate above.
 fn emit_or_route(
     store: &Rc<RefCell<VaultStore>>,
-    link_state: &Rc<Cell<HidLinkState>>,
+    link_state: &Rc<Cell<KeyboardIndicator>>,
     id: Uuid,
     field_value: impl FnOnce(&VaultItem) -> Option<String>,
 ) -> Action {
-    if link_state.get() != HidLinkState::Connected {
+    if !link_state.get().connected() {
         return Action::PushView(Box::new(not_connected_screen));
     }
     match store.borrow().get(id).and_then(field_value) {
@@ -415,10 +418,10 @@ fn emit_or_route(
 /// is the proportionate "simple inline message" version the bead
 /// description explicitly calls out as sufficient for now.
 fn not_connected_screen() -> Screen {
-    let view = MessageView::new("No keyboard connected")
-        .with_icon(icon::BLUETOOTH)
+    let view = MessageView::new("No computer connected")
+        .with_icon(icon::LINK_BROKEN)
         .with_icon_color(palette::TEXT_SECONDARY)
-        .with_subline("Pair a device, then try again");
+        .with_subline("Plug in USB or connect Bluetooth");
     Screen::new("Not Connected", vec![Box::new(view)]).with_hint("Hold to go back")
 }
 
@@ -457,7 +460,7 @@ pub struct CredentialDetailView {
     /// `ble` glyph, and cloned into each [`field_action_menu_screen`] this
     /// view pushes so its "Type X" rows can gate on it at activation time
     /// (see [`emit_or_route`]).
-    link_state: Rc<Cell<HidLinkState>>,
+    link_state: Rc<Cell<KeyboardIndicator>>,
     /// Input-latched feedback for the Autofill row (bead
     /// `ai-bitwarden-hw-key-gty.13`) — see [`AutofillFeedback`] and
     /// [`Self::activate_autofill`]. `Cell`, not a plain field, for the
@@ -474,7 +477,7 @@ pub struct CredentialDetailView {
 
 impl CredentialDetailView {
     #[must_use]
-    pub fn new(store: Rc<RefCell<VaultStore>>, link_state: Rc<Cell<HidLinkState>>, id: Uuid) -> Self {
+    pub fn new(store: Rc<RefCell<VaultStore>>, link_state: Rc<Cell<KeyboardIndicator>>, id: Uuid) -> Self {
         Self {
             store,
             id,
@@ -548,7 +551,7 @@ impl CredentialDetailView {
     /// # The feedback latch is an honest approximation, not a completion
     /// signal
     ///
-    /// Sets `autofill_feedback` to `Sent` ("Typed ✓") the moment the
+    /// Sets `autofill_feedback` to `Sent` ("Typed via USB/Bluetooth") the moment the
     /// `Sequence` is dispatched as an `Action::Emit` — this is the
     /// earliest, and ONLY, point in the current architecture where this
     /// widget can react at all: `Action::Emit` is fire-and-forget
@@ -570,14 +573,14 @@ impl CredentialDetailView {
     /// (`Action` shape) change, out of this bead's scope, flagged here
     /// rather than hacked around.
     fn activate_autofill(&self) -> Action {
-        if self.link_state.get() != HidLinkState::Connected {
+        if !self.link_state.get().connected() {
             return Action::PushView(Box::new(not_connected_screen));
         }
 
         if let Some(item) = self.store.borrow().get(self.id) {
             let steps =
                 vec![OutputStep::Type(item.username.clone()), OutputStep::Key(HidKey::Tab), OutputStep::Type(item.password.clone())];
-            self.autofill_feedback.set(Some(AutofillFeedback::Sent));
+            self.autofill_feedback.set(Some(AutofillFeedback::Sent(self.link_state.get().transport)));
             Action::Emit(OutputRequest { body: OutputRequestBody::Sequence(steps) })
         } else {
             self.autofill_feedback.set(Some(AutofillFeedback::Failed));
@@ -672,17 +675,18 @@ impl CredentialDetailView {
     /// The label reflects, in priority order: an active
     /// [`AutofillFeedback`] latch (sticks until the next input — see
     /// [`Self::activate_autofill`]), else the live `link_state` ("Autofill"
-    /// when `Connected`, "Pair to autofill" otherwise, mirroring
+    /// when `Connected`, "Connect to autofill" otherwise, mirroring
     /// [`emit_or_route`]'s not-connected relabeling for "Type X" rows).
     fn render_autofill_row<D>(&self, row_rect: Rectangle, is_focused: bool, target: &mut D) -> Result<(), Infallible>
     where
         D: embedded_graphics::draw_target::DrawTarget<Color = embedded_graphics::pixelcolor::Rgb565, Error = Infallible>,
     {
         let label = match self.autofill_feedback.get() {
-            Some(AutofillFeedback::Sent) => "Typed \u{2713}",
+            Some(AutofillFeedback::Sent(OutputTransport::Usb)) => "Typed via USB",
+            Some(AutofillFeedback::Sent(OutputTransport::Ble)) => "Typed via Bluetooth",
             Some(AutofillFeedback::Failed) => "Couldn't autofill",
-            None if self.link_state.get() == HidLinkState::Connected => "Autofill",
-            None => "Pair to autofill",
+            None if self.link_state.get().connected() => "Autofill",
+            None => "Connect to autofill",
         };
         crate::render::menu::draw_row(target, row_rect, label, palette::TEXT_PRIMARY, &font::name(), is_focused, crate::render::menu::Trailing::Caret)
     }
@@ -883,7 +887,7 @@ impl Widget for CredentialDetailView {
             readout: None,
             hint: Some(hint),
             status: Some(self.chrome_status()),
-            ble: Some(self.link_state.get()),
+            keyboard: Some(self.link_state.get()),
         })
     }
 }
@@ -926,8 +930,8 @@ mod tests {
     /// `ai-bitwarden-hw-key-gty.7` added the gate. Tests that specifically
     /// exercise the gate (see the `link_state_gating_tests` module) build
     /// and set their own cell instead.
-    fn stub_link_state() -> Rc<Cell<HidLinkState>> {
-        Rc::new(Cell::new(HidLinkState::Connected))
+    fn stub_link_state() -> Rc<Cell<KeyboardIndicator>> {
+        Rc::new(Cell::new(HidLinkState::Connected.into()))
     }
 
     const AREA: Rectangle = Rectangle::new(Point::new(0, 0), Size::new(320, 150));
@@ -1473,7 +1477,7 @@ mod tests {
         /// `crate::run`'s own tests).
         pub(super) fn navigator_with_detail_and_link_state(
             store: Rc<RefCell<VaultStore>>,
-            link_state: Rc<Cell<HidLinkState>>,
+            link_state: Rc<Cell<KeyboardIndicator>>,
             id: Uuid,
         ) -> (Navigator, Rc<SecretField>) {
             let view = CredentialDetailView::new(store, link_state, id);
@@ -1645,7 +1649,7 @@ mod tests {
             let full = full_item("GitHub");
             let id = full.id;
             let store = store_with(vec![full]);
-            let link_state = Rc::new(Cell::new(HidLinkState::Connected));
+            let link_state = Rc::new(Cell::new(HidLinkState::Connected.into()));
             let (mut nav, _secret) = navigator_with_detail_and_link_state(store, link_state, id);
 
             nav.dispatch(NavIntent::Next); // Autofill -> Username
@@ -1660,7 +1664,7 @@ mod tests {
             let full = full_item("GitHub");
             let id = full.id;
             let store = store_with(vec![full]);
-            let link_state = Rc::new(Cell::new(HidLinkState::Disconnected));
+            let link_state = Rc::new(Cell::new(HidLinkState::Disconnected.into()));
             let (mut nav, _secret) = navigator_with_detail_and_link_state(store, link_state, id);
 
             nav.dispatch(NavIntent::Next); // Autofill -> Username
@@ -1684,7 +1688,7 @@ mod tests {
                 let full = full_item("GitHub");
                 let id = full.id;
                 let store = store_with(vec![full]);
-                let link_state = Rc::new(Cell::new(state));
+                let link_state = Rc::new(Cell::new(state.into()));
                 let (mut nav, _secret) = navigator_with_detail_and_link_state(store, link_state, id);
 
                 nav.dispatch(NavIntent::Next); // Autofill -> Username
@@ -1707,7 +1711,7 @@ mod tests {
             let full = full_item("GitHub");
             let id = full.id;
             let store = store_with(vec![full]);
-            let link_state = Rc::new(Cell::new(HidLinkState::Disconnected));
+            let link_state = Rc::new(Cell::new(HidLinkState::Disconnected.into()));
             let (mut nav, secret) = navigator_with_detail_and_link_state(store, link_state, id);
 
             nav.dispatch(NavIntent::Next); // Autofill -> Username
@@ -1729,7 +1733,7 @@ mod tests {
             let full = full_item("GitHub");
             let id = full.id;
             let store = store_with(vec![full]);
-            let link_state = Rc::new(Cell::new(HidLinkState::Disconnected));
+            let link_state = Rc::new(Cell::new(HidLinkState::Disconnected.into()));
             let (mut nav, _secret) = navigator_with_detail_and_link_state(store, Rc::clone(&link_state), id);
 
             nav.dispatch(NavIntent::Next); // Autofill -> Username
@@ -1739,7 +1743,7 @@ mod tests {
             assert!(nav.take_output().is_empty());
 
             nav.dispatch(NavIntent::Back); // back to the USERNAME menu
-            link_state.set(HidLinkState::Connected); // the link comes up
+            link_state.set(HidLinkState::Connected.into()); // the link comes up
             nav.dispatch(NavIntent::Activate); // retry "Type username"
 
             assert_eq!(nav.take_output(), vec![OutputRequest { body: OutputRequestBody::TypeText("GitHub-user".to_string()) }]);
@@ -1793,8 +1797,8 @@ mod tests {
             }
             assert_eq!(
                 view.autofill_feedback.get(),
-                Some(AutofillFeedback::Sent),
-                "a dispatched Autofill must latch the 'Typed \u{2713}' feedback"
+                Some(AutofillFeedback::Sent(OutputTransport::Ble)),
+                "a dispatched Autofill must latch the Typed-via-Bluetooth feedback"
             );
         }
 
@@ -1803,7 +1807,7 @@ mod tests {
             let full = full_item("GitHub");
             let id = full.id;
             let store = store_with(vec![full]);
-            let link_state = Rc::new(Cell::new(HidLinkState::Disconnected));
+            let link_state = Rc::new(Cell::new(HidLinkState::Disconnected.into()));
             let mut view = CredentialDetailView::new(store, link_state, id);
             view.on_focus(FocusEvent::Gained);
 
@@ -1820,6 +1824,40 @@ mod tests {
         }
 
         #[test]
+        fn autofill_latch_pins_the_transport_chosen_at_press_time() {
+            for transport in [OutputTransport::Usb, OutputTransport::Ble] {
+                let full = full_item("GitHub");
+                let id = full.id;
+                let link = Rc::new(Cell::new(KeyboardIndicator { state: HidLinkState::Connected, transport }));
+                let view = CredentialDetailView::new(store_with(vec![full]), Rc::clone(&link), id);
+                view.activate_autofill();
+                // The link flips afterwards: the latch keeps what was pinned.
+                link.set(KeyboardIndicator { state: HidLinkState::Connected, transport: OutputTransport::Ble });
+                assert_eq!(view.autofill_feedback.get(), Some(AutofillFeedback::Sent(transport)));
+            }
+        }
+
+        #[test]
+        fn autofill_row_wording_per_state_and_transport() {
+            let full = full_item("GitHub");
+            let id = full.id;
+            let link = Rc::new(Cell::new(HidLinkState::Disconnected.into()));
+            let view = CredentialDetailView::new(store_with(vec![full]), Rc::clone(&link), id);
+            let label = |v: &CredentialDetailView| match v.autofill_feedback.get() {
+                Some(AutofillFeedback::Sent(OutputTransport::Usb)) => "Typed via USB",
+                Some(AutofillFeedback::Sent(OutputTransport::Ble)) => "Typed via Bluetooth",
+                Some(AutofillFeedback::Failed) => "Couldn't autofill",
+                None if v.link_state.get().connected() => "Autofill",
+                None => "Connect to autofill",
+            };
+            assert_eq!(label(&view), "Connect to autofill");
+            link.set(KeyboardIndicator::usb());
+            assert_eq!(label(&view), "Autofill");
+            view.activate_autofill();
+            assert_eq!(label(&view), "Typed via USB");
+        }
+
+        #[test]
         fn autofill_feedback_clears_on_the_next_rotate() {
             let full = full_item("GitHub");
             let id = full.id;
@@ -1827,7 +1865,7 @@ mod tests {
             let mut view = CredentialDetailView::new(store, stub_link_state(), id);
             view.on_focus(FocusEvent::Gained);
             view.on_focus(FocusEvent::Activated);
-            assert_eq!(view.autofill_feedback.get(), Some(AutofillFeedback::Sent));
+            assert_eq!(view.autofill_feedback.get(), Some(AutofillFeedback::Sent(OutputTransport::Ble)));
 
             view.on_intent(NavIntent::Next); // Autofill -> Username: any input clears the latch
             assert_eq!(view.autofill_feedback.get(), None, "input-latched feedback must clear on the next input");
@@ -1841,7 +1879,7 @@ mod tests {
             let mut view = CredentialDetailView::new(store, stub_link_state(), id);
             view.on_focus(FocusEvent::Gained);
             view.on_focus(FocusEvent::Activated); // Autofill: sets Sent
-            assert_eq!(view.autofill_feedback.get(), Some(AutofillFeedback::Sent));
+            assert_eq!(view.autofill_feedback.get(), Some(AutofillFeedback::Sent(OutputTransport::Ble)));
 
             view.on_intent(NavIntent::Next); // Username
             view.on_focus(FocusEvent::Activated); // opens Username's menu -- unrelated to Autofill
@@ -1881,7 +1919,7 @@ mod tests {
             let full = full_item("GitHub");
             let id = full.id;
             let store = store_with(vec![full]);
-            let link_state = Rc::new(Cell::new(HidLinkState::Disconnected));
+            let link_state = Rc::new(Cell::new(HidLinkState::Disconnected.into()));
             let view = CredentialDetailView::new(store, link_state, id);
             let screen = Screen::new("Credential", vec![Box::new(view)]);
             let mut nav = Navigator::new(screen);

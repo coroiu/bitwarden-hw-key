@@ -44,7 +44,7 @@ use crate::fido::{FidoError, FidoLink, FidoStatus, PendingPrompt, PinRequest, Pr
 use crate::home_menu::HomeMenu;
 use crate::input::NavIntent;
 use crate::passkeys_view::{passkey_list_screen, Passkeys};
-use crate::platform::{HidLinkState, OutputRequest, Storage};
+use crate::platform::{HidLinkState, KeyboardIndicator, OutputRequest, Storage};
 use crate::power::IdlePowerSetting;
 use crate::render::theme::palette;
 use crate::render::screen::union;
@@ -66,7 +66,7 @@ use crate::vault_store::{SyncStatus, VaultStore};
 /// auto-entering it on boot.
 fn home_screen(
     store: Rc<RefCell<VaultStore>>,
-    link_state: Rc<Cell<HidLinkState>>,
+    link_state: Rc<Cell<KeyboardIndicator>>,
     idle_power: Rc<Cell<IdlePowerSetting>>,
     settings_dirty: Rc<Cell<bool>>,
     vault_clear_requested: Rc<Cell<bool>>,
@@ -260,7 +260,7 @@ fn placeholder_screen(title: &str, message: &str) -> Screen {
 /// practice (see `Screen::render`) — kept non-empty anyway so a screen
 /// somehow rendered before its widget is focused still shows sane control
 /// legend text instead of a blank hint bar.
-fn credential_list_screen(store: Rc<RefCell<VaultStore>>, link_state: Rc<Cell<HidLinkState>>) -> Screen {
+fn credential_list_screen(store: Rc<RefCell<VaultStore>>, link_state: Rc<Cell<KeyboardIndicator>>) -> Screen {
     let store_for_activate = Rc::clone(&store);
     let link_state_for_activate = Rc::clone(&link_state);
     let list = CredentialListView::new(store, link_state).on_activate(move |id| {
@@ -282,7 +282,7 @@ fn credential_list_screen(store: Rc<RefCell<VaultStore>>, link_state: Rc<Cell<Hi
 /// gone-state design. The `.with_hint(...)` fallback follows the same
 /// rationale as `credential_list_screen`'s: `CredentialDetailView`'s own
 /// `ChromeContribution::hint` overrides this in practice.
-fn credential_detail_screen(store: Rc<RefCell<VaultStore>>, link_state: Rc<Cell<HidLinkState>>, id: uuid::Uuid) -> Screen {
+fn credential_detail_screen(store: Rc<RefCell<VaultStore>>, link_state: Rc<Cell<KeyboardIndicator>>, id: uuid::Uuid) -> Screen {
     let detail = CredentialDetailView::new(store, link_state, id);
     Screen::new("Credential", vec![Box::new(detail)]).with_hint("Hold to go back")
 }
@@ -302,7 +302,7 @@ pub struct App {
     /// ever read it (via their own `Rc` clone, e.g. for
     /// `ChromeContribution::ble`, or to gate a "Type X" row on
     /// `HidLinkState::Connected` — bead `ai-bitwarden-hw-key-gty.7`).
-    link_state: Rc<Cell<HidLinkState>>,
+    link_state: Rc<Cell<KeyboardIndicator>>,
     /// The live idle-power setting (bead `ai-bitwarden-hw-key-gty.15`,
     /// Settings screen's "Screen sleep" toggle), shared with
     /// [`SettingsView`] the same "own it in `App`, hand out `Rc` clones"
@@ -377,7 +377,7 @@ impl App {
         // `set_link_state` with whatever `Platform::keyboard().link_state()`
         // actually reports — a conservative "no signal yet" default rather
         // than assuming any particular capability exists.
-        let link_state = Rc::new(Cell::new(HidLinkState::Unavailable));
+        let link_state = Rc::new(Cell::new(KeyboardIndicator::ble(HidLinkState::Unavailable)));
 
         // Defaults to `IdlePowerSetting::default()` (`enabled: true`) --
         // matching every build before this setting existed, and matching
@@ -446,10 +446,17 @@ impl App {
     /// [`App::set_link_state`] — `HidLinkState::Unavailable` if `run` has
     /// never called it yet. Exposed for tests/diagnostics (mirrors
     /// `sync_status`); widgets don't call this accessor themselves — they
-    /// read the same value live from their own `Rc<Cell<HidLinkState>>`
+    /// read the same value live from their own `Rc<Cell<KeyboardIndicator>>`
     /// clone (see the `link_state` field's doc comment).
     #[must_use]
     pub fn link_state(&self) -> HidLinkState {
+        self.link_state.get().state
+    }
+
+    /// The full typing-target indicator (state plus chosen transport) as
+    /// last published by [`App::set_keyboard_indicator`].
+    #[must_use]
+    pub fn keyboard_indicator(&self) -> KeyboardIndicator {
         self.link_state.get()
     }
 
@@ -461,8 +468,15 @@ impl App {
     /// iteration, asleep or not (mirrors `step`'s own "always runs"
     /// contract) — see that module's doc comment.
     pub fn set_link_state(&mut self, state: HidLinkState) {
-        if self.link_state.get() != state {
-            self.link_state.set(state);
+        self.set_keyboard_indicator(KeyboardIndicator::ble(state));
+    }
+
+    /// Like [`App::set_link_state`] but also carries which transport the
+    /// state belongs to (USB vs BLE), for the title-bar glyph and the
+    /// "Typed via ..." latch.
+    pub fn set_keyboard_indicator(&mut self, indicator: KeyboardIndicator) {
+        if self.link_state.get() != indicator {
+            self.link_state.set(indicator);
             self.dirty = true;
         }
     }

@@ -29,7 +29,7 @@ use std::time::Instant;
 
 use crate::fido::{FidoError, FidoStatus, PendingPrompt, PinRequest, PromptAnswer};
 use crate::input::NavIntent;
-use crate::platform::{HidLinkState, OutputRequest};
+use crate::platform::{KeyboardIndicator, OutputRequest};
 
 use super::framebuffer::FrameBuffer565;
 use super::screen::Screen;
@@ -150,7 +150,7 @@ pub struct ChromeContribution {
     /// to read differently on screen at the same time (e.g. synced *and*
     /// disconnected). `None` omits the glyph, same as
     /// `Some(HidLinkState::Unavailable)` — see `Screen::render`'s handling.
-    pub ble: Option<HidLinkState>,
+    pub keyboard: Option<KeyboardIndicator>,
 }
 
 /// A retained-mode UI element. Implementors own their own state (selection

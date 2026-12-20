@@ -59,7 +59,7 @@ pub use clock::HostClock;
 pub use headless_surface::{HeadlessSurface, SharedHeadlessSurface};
 pub use host_platform::HostPlatform;
 pub use input::{HttpInput, NoopInput, WindowedInput};
-pub use keyboard::{CapturingKeyboard, SharedCapturingKeyboard, TypedStep};
+pub use keyboard::{BleLink, CapturingKeyboard, KeyboardLinks, SharedCapturingKeyboard, TypedStep};
 pub use minifb_surface::MinifbSurface;
 pub use power::RecordingPowerControl;
 pub use remote_verify_png::{framebuffer_bytes_to_png, FramebufferPngError};
