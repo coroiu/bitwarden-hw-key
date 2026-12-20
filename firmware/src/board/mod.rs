@@ -55,6 +55,10 @@ pub mod reboot;
 pub mod remote_verify;
 pub mod rotary_input;
 pub mod st7789_surface;
+// Composite USB shim declarations (bead ai-bitwarden-hw-key-qqo.6), only
+// under the off-by-default `usb-otg` feature.
+#[cfg(all(feature = "usb-otg", not(feature = "usb-link-echo")))]
+pub mod usb_otg_ffi;
 pub mod usb_serial_link;
 // The dedicated large-capacity `VaultStorage` capability (epic
 // ai-bitwarden-hw-key-46o, bead 46o.3) -- see the module's own doc

@@ -1,0 +1,5 @@
+# Raw TinyUSB, deliberately not espressif/esp_tinyusb: esp-idf-sys's
+# bindings.h auto-includes the esp_tinyusb headers when that component is
+# present, and bindgen then fails (esp-rs/esp-idf-sys#377).
+dependencies:
+  espressif/tinyusb: "==0.19.0~3"
