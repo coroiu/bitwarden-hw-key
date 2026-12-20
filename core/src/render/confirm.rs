@@ -70,7 +70,7 @@ fn line_height(font: &FontRenderer) -> i32 {
 /// [`MenuList`] rather than composing a `Screen` of two widgets.
 pub struct ConfirmView {
     headline: String,
-    subline: Option<String>,
+    sublines: Vec<String>,
     list: MenuList,
 }
 
@@ -81,12 +81,13 @@ impl ConfirmView {
     /// [`palette::STATUS_ERROR`]).
     #[must_use]
     pub fn new(headline: impl Into<String>, rows: Vec<MenuItem>) -> Self {
-        Self { headline: headline.into(), subline: None, list: MenuList::new(rows) }
+        Self { headline: headline.into(), sublines: Vec::new(), list: MenuList::new(rows) }
     }
 
+    /// Adds a line below the headline; call again for a further one.
     #[must_use]
     pub fn with_subline(mut self, subline: impl Into<String>) -> Self {
-        self.subline = Some(subline.into());
+        self.sublines.push(subline.into());
         self
     }
 
@@ -100,10 +101,10 @@ impl ConfirmView {
 
     /// The vertical footprint (px) the headline block occupies before the
     /// first row starts — top padding, the headline's own line, the
-    /// subline's line (if present), and the bottom gap.
+    /// sublines (if any), and the bottom gap.
     fn headline_height(&self) -> i32 {
         let mut height = HEADLINE_TOP_PADDING + line_height(&font::name());
-        if self.subline.is_some() {
+        for _ in &self.sublines {
             height += HEADLINE_LINE_GAP + line_height(&font::username());
         }
         height + HEADLINE_BOTTOM_GAP
@@ -147,7 +148,7 @@ impl Widget for ConfirmView {
         );
         y += line_height(&font::name());
 
-        if let Some(subline) = &self.subline {
+        for subline in &self.sublines {
             y += HEADLINE_LINE_GAP;
             let _ = font::username().render_aligned(
                 subline.as_str(),
@@ -157,6 +158,7 @@ impl Widget for ConfirmView {
                 FontColor::Transparent(palette::TEXT_SECONDARY),
                 &mut clipped,
             );
+            y += line_height(&font::username());
         }
 
         let rows_top = area.top_left.y + self.headline_height();

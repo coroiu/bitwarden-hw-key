@@ -17,6 +17,7 @@
 //! remove device passkeys.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::{MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -305,9 +306,12 @@ impl FidoLink for NoFido {
     fn set_vault_passkeys(&mut self, _items: &[VaultItem]) {}
 }
 
-/// The authenticator records of every passkey in `items`.
+/// The authenticator records of every passkey in `items`. The same passkey in
+/// a second item (a cloned login) is left out: the first is the one that would
+/// be used anyway.
 #[must_use]
 pub fn vault_records(items: &[VaultItem]) -> Vec<CredentialRecord> {
+    let mut seen = HashSet::new();
     items
         .iter()
         .flat_map(|item| {
@@ -330,6 +334,7 @@ pub fn vault_records(items: &[VaultItem]) -> Vec<CredentialRecord> {
                 creation_date: passkey.creation_date,
             })
         })
+        .filter(|record| seen.insert((record.rp_id_hash, record.credential_id.clone())))
         .collect()
 }
 

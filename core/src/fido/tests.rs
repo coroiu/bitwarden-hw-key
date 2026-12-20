@@ -570,3 +570,16 @@ fn the_revision_follows_registration_vault_pushes_and_a_delete_request() {
     assert_ne!(before, link.credentials_revision());
     assert_eq!(link.list_credentials().len(), 1);
 }
+
+#[test]
+fn a_cloned_login_offers_its_passkey_once() {
+    let original = item("original", Some("vault.example"));
+    let mut clone = original.clone();
+    clone.id = Uuid::new_v4();
+    let records = vault_records(&[original.clone(), clone]);
+    assert_eq!(records.len(), 1);
+    assert!(matches!(
+        &records[0].source,
+        fido_core::credential::Source::Vault { item_id: Some(id) } if *id == original.id.to_string()
+    ));
+}
