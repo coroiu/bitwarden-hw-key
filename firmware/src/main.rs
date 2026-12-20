@@ -47,14 +47,8 @@ mod board;
 #[cfg(all(feature = "nfc", not(feature = "usb-link-echo")))]
 mod nfc_task;
 
-// `SyncSource`: needed whenever `usb-link-echo` is off (the default
-// `main`'s call to `SerialSyncSource::sync()` -- the trait must be in
-// scope to call its method), OR whenever `demo-seed` is on regardless of
-// `usb-link-echo` (`DemoSeedSyncSource`'s `impl SyncSource`; though
-// combining `demo-seed` with `usb-link-echo` is not a meaningful
-// configuration in practice, since `usb-link-echo` replaces `main`
-// wholesale and never looks at any `SyncSource`).
-#[cfg(any(not(feature = "usb-link-echo"), feature = "demo-seed"))]
+// Only the `demo-seed` hardware-test aid below names the `SyncSource` trait.
+#[cfg(feature = "demo-seed")]
 use bhk_core::SyncSource;
 // Named by the `demo-seed` hardware-test aid below (`demo_vault_items`'s
 // return type, `DemoSeedSyncSource`'s field) AND, as of bead
@@ -86,6 +80,9 @@ use bhk_core::{run, App, IdlePowerSetting};
 // methods without it in scope.
 #[cfg(not(feature = "usb-link-echo"))]
 use bhk_core::platform::Storage;
+// For `vault_storage()`, to load the vault once the platform owns it.
+#[cfg(not(any(feature = "usb-link-echo", feature = "demo-seed")))]
+use bhk_core::platform::Platform;
 #[cfg(not(feature = "usb-link-echo"))]
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::sys::EspError;
@@ -478,6 +475,29 @@ fn serial_sync_rx_loop(
     }
 }
 
+/// Spawns [`serial_sync_rx_loop`]. A failure is logged, not a panic: it would
+/// repeat on every boot.
+#[cfg(not(feature = "usb-link-echo"))]
+fn spawn_serial_sync_rx(
+    receiver: SerialSyncReceiver,
+    link: framed_log::SharedUsbLink,
+    #[cfg(feature = "remote-verify")] injected: Arc<Mutex<VecDeque<NavIntent>>>,
+) -> bool {
+    // Generous stack (bead ai-bitwarden-hw-key-1k8): CBOR decode is deep.
+    let spawned = std::thread::Builder::new().name("serial-sync-rx".into()).stack_size(48 * 1024).spawn(move || {
+        serial_sync_rx_loop(
+            receiver,
+            link,
+            #[cfg(feature = "remote-verify")]
+            injected,
+        )
+    });
+    if let Err(e) = &spawned {
+        log::error!("failed to spawn the serial-sync RX thread: {e} -- serial vault sync and reboot are off this boot");
+    }
+    spawned.is_ok()
+}
+
 /// What `Pong` reports about this firmware.
 #[cfg(not(feature = "usb-link-echo"))]
 fn device_descriptor(boot: BootReport, usb_mode: &str) -> DeviceDescriptor {
@@ -553,8 +573,8 @@ fn main() -> Result<(), EspError> {
     mem_report::stage("start");
     boot_guard::clear_crash_count_when_stable();
     let optional = ::boot_guard::optional_subsystems(boot_report.crash_count, safe_requested);
-    if !(optional.ble && optional.nfc) {
-        log::warn!("safe mode: ble={} nfc={}", optional.ble, optional.nfc);
+    if !(optional.ble && optional.nfc && optional.vault) {
+        log::warn!("safe mode: ble={} nfc={} vault={}", optional.ble, optional.nfc, optional.vault);
     }
 
     // Decided here so that `Pong` reports it from the first reply. Composite
@@ -615,21 +635,6 @@ fn main() -> Result<(), EspError> {
     // existed) if never explicitly saved.
     let idle_power = IdlePowerSetting::load(&storage);
 
-    // Bead ai-bitwarden-hw-key-dh9 (reads from `vault_storage`, not
-    // `storage`/NVS, since 46o.3): the persisted vault, loaded once here
-    // (before `vault_storage` moves) so the real (non-`demo-seed`) sync
-    // wiring below can seed `SerialSyncReceiver` with it before the very
-    // first `sync.sync()` call -- see `bhk_core::vault_persistence`'s
-    // module doc ("Boot-seeding, not just `App::new`'s `initial_items`")
-    // for why seeding the receiver, not just passing this to `App::new`,
-    // is required. Empty if nothing was ever persisted. Gated off under
-    // `demo-seed`, which always shows fixed placeholder credentials
-    // regardless of what's persisted (see `DemoSeedSyncSource`'s doc).
-    #[cfg(not(feature = "demo-seed"))]
-    let persisted_vault_items = bhk_core::vault_persistence::load(&vault_storage);
-    #[cfg(not(feature = "demo-seed"))]
-    log::info!("loaded {} persisted vault item(s) from the vault partition", persisted_vault_items.len());
-
     // `BoardPowerControl::on_external_power` reads USB connection state off
     // the same shared link the framed logger and RX thread hold. Without a
     // link it assumes "connected" (fail-safe, see its doc comment).
@@ -638,21 +643,30 @@ fn main() -> Result<(), EspError> {
     // The RX thread owns the receiver. Under `demo-seed` nothing reads the
     // vault it fills; the thread is there for `Ping` and `Reboot`.
     let descriptor = device_descriptor(boot_report, usb_mode);
-    #[cfg_attr(feature = "demo-seed", allow(unused_mut))]
-    let mut receiver = SerialSyncReceiver::new(descriptor);
-    // Bead ai-bitwarden-hw-key-dh9: seed the receiver's shared vault BEFORE
-    // anything reads from it -- see `persisted_vault_items`'s comment above
-    // and `bhk_core::vault_persistence`'s module doc for why this can't just
-    // be `App::new`'s `initial_items` instead.
+    let receiver = SerialSyncReceiver::new(descriptor);
+    // The RX thread is spawned before the vault is loaded: vault items are
+    // small allocations in internal RAM, and a large vault would leave no 48K
+    // block for its stack. The vault stays locked until it is seeded, so a
+    // sync that completes meanwhile waits and then replaces the stored items
+    // rather than being overwritten by them.
     #[cfg(not(feature = "demo-seed"))]
-    receiver.seed_vault(persisted_vault_items.iter().map(vault_item_to_credential).collect());
+    let vault = receiver.vault_ref();
+    #[cfg(not(feature = "demo-seed"))]
+    let mut vault_seed = vault.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    // `initial_items` is pulled from `sync.sync()` up front (matching
-    // exactly how `emulator/src/main.rs` seeds `App::new` from its
-    // `PushSyncSource`), not handed to `App::new` independently of
-    // `sync` -- see `DemoSeedSyncSource`'s doc comment for why that
-    // distinction matters: `App::new`'s constructor argument alone does
-    // NOT survive the run loop's first `app.step(sync)` call.
+    // `Some` only if something is reading the link.
+    #[cfg_attr(not(feature = "usb-otg"), allow(unused_variables))]
+    let served_link = shared_usb_link.filter(|link| {
+        spawn_serial_sync_rx(
+            receiver,
+            Arc::clone(link),
+            #[cfg(feature = "remote-verify")]
+            injected,
+        )
+    });
+    mem_report::stage("serial RX thread");
+
+    // The next `demo-seed` boot seeds the placeholders again.
     #[cfg(feature = "demo-seed")]
     let (mut sync, initial_items) = {
         log::warn!("demo-seed feature ENABLED: vault seeded with placeholder credentials, not real synced data -- this build is a hardware-test aid only, never ship it as default");
@@ -661,53 +675,37 @@ fn main() -> Result<(), EspError> {
         log::info!("demo-seed: sync produced {} placeholder item(s)", initial_items.len());
         (sync, initial_items)
     };
-    // WS3b (bead ai-bitwarden-hw-key-2ox.3): the real vault-sync transport,
-    // replacing the always-empty `NoSyncSource` placeholder this branch
-    // used to construct. `SerialSyncReceiver` (WS3a, host-unit-tested) is
-    // a pure byte-fed state machine that never touches the wire itself --
-    // `serial_sync_rx_loop` above, run on its own dedicated thread, is what
-    // feeds it real bytes off `UsbSerialJtagLink` and writes its replies
-    // back. `SerialSyncSource`, built from the same shared vault handle
-    // (`receiver.vault_ref()`), is what `bhk_core::run` below actually
-    // polls each frame -- exactly the `SyncServer`/`PushSyncSource` split
-    // `emulator` already uses, just with the receiver playing the
-    // `SyncServer` role.
-    #[cfg(not(feature = "demo-seed"))]
-    let (mut sync, initial_items) = {
-        let mut sync = SerialSyncSource::new(receiver.vault_ref());
-        let initial_items = sync.sync().expect("SerialSyncSource::sync is Infallible");
-        (sync, initial_items)
-    };
-
-    mem_report::stage("vault loaded");
-
-    #[cfg(feature = "usb-otg")]
-    let composite_link = shared_usb_link.clone().filter(|_| composite);
-
-    if let Some(link) = shared_usb_link {
-        // Generous stack (recall bead ai-bitwarden-hw-key-1k8's main-task
-        // stack overflow): this is a separate FreeRTOS task from the main
-        // one, and SRAM is plentiful.
-        std::thread::Builder::new()
-            .name("serial-sync-rx".into())
-            .stack_size(48 * 1024)
-            .spawn(move || {
-                serial_sync_rx_loop(
-                    receiver,
-                    link,
-                    #[cfg(feature = "remote-verify")]
-                    injected,
-                )
-            })
-            .expect("failed to spawn the serial-sync RX thread");
-    } else {
-        log::warn!("no USB-Serial-JTAG link available -- serial vault sync and reboot are off this boot");
-    }
-
-    mem_report::stage("serial RX thread");
 
     let mut platform = BoardPlatform::new(display, input, storage, vault_storage, BoardPowerControl::new(power_usb_link), optional.ble);
     mem_report::stage("BLE");
+
+    // After the RX thread, which must exist whatever happens here. The
+    // display has raised GPIO15 (peripheral power) by now.
+    #[cfg(feature = "nfc")]
+    if optional.nfc {
+        nfc_task::spawn(peripherals.nfc, nfc_task::standalone_authenticator());
+    }
+    mem_report::stage("NFC");
+
+    // Loaded last, after every task and BLE have their internal RAM; see
+    // `bhk_core::vault_persistence` ("Boot-seeding") for why the receiver is
+    // seeded and not only `App::new`. `initial_items` is what storage holds,
+    // not `sync.sync()`: a sync that just landed must reach the run loop as a
+    // change, or it is never persisted.
+    #[cfg(not(feature = "demo-seed"))]
+    let (mut sync, initial_items) = {
+        let items = if optional.vault {
+            bhk_core::vault_persistence::load(platform.vault_storage())
+        } else {
+            log::warn!("crash loop: the stored vault is not loaded this boot (it stays in storage)");
+            Vec::new()
+        };
+        log::info!("loaded {} persisted vault item(s) from the vault partition", items.len());
+        *vault_seed = items.iter().map(vault_item_to_credential).collect();
+        drop(vault_seed);
+        (SerialSyncSource::new(vault), items)
+    };
+    mem_report::stage("vault loaded");
 
     // PSRAM placement diagnostic (bead ai-bitwarden-hw-key-gty.9 PSRAM
     // follow-up): `App::new` allocates `bhk_core`'s `FrameBuffer565` (a
@@ -720,7 +718,7 @@ fn main() -> Result<(), EspError> {
     // touched), so this checks PSRAM free-size before/after the
     // allocation instead of a direct `esp_ptr_external_ram` pointer
     // check like `board::st7789_surface::DmaBuffer::new` does for
-    // `frame_bytes` -- an indirect but equally decisive signal: nothing
+    // `band_bytes` -- an indirect but equally decisive signal: nothing
     // else `App::new` constructs comes close to 100KB, so a PSRAM
     // free-size drop of that size can only be this allocation.
     let psram_free_before = unsafe { esp_idf_svc::sys::heap_caps_get_free_size(esp_idf_svc::sys::MALLOC_CAP_SPIRAM) };
@@ -745,20 +743,15 @@ fn main() -> Result<(), EspError> {
     // live from here on (see that module's doc comment).
     app.set_idle_power(idle_power);
 
-    // After the RX thread, which must exist whatever happens here. The
-    // display has raised GPIO15 (peripheral power) by now.
-    #[cfg(feature = "nfc")]
-    if optional.nfc {
-        nfc_task::spawn(peripherals.nfc, nfc_task::standalone_authenticator());
-    }
-    mem_report::stage("NFC");
-
     // The PHY switch is the last init step: everything above (NFC included)
     // allocates as it does in a build without composite USB, and can still be
     // reached over USB-Serial-JTAG if it fails.
     #[cfg(feature = "usb-otg")]
     {
-        app.set_safe_usb(!composite);
+        // Without the RX thread nothing could reboot a composite device.
+        let composite_link = served_link.filter(|_| composite);
+        let usb_mode = if composite && composite_link.is_none() { "safe" } else { usb_mode };
+        app.set_safe_usb(composite_link.is_none());
         if let Some(link) = composite_link {
             usb_composite::start(&link);
         }
