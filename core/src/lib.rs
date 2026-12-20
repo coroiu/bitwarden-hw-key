@@ -77,7 +77,7 @@ pub mod fido;
 pub mod fido_request_view;
 pub mod home_menu;
 pub mod input;
-pub mod legacy_nvs;
+pub mod nvs_word;
 pub mod passkeys_view;
 pub mod pin_entry;
 pub mod platform;

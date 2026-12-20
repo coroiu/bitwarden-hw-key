@@ -6,16 +6,14 @@
 //! doesn't know or care that the underlying store is NVS. This adapter
 //! is the thing that does.
 //!
-//! Every value is written with `nvs_set_blob`, which keeps the old value until
-//! the new one is stored. It calls ESP-IDF directly because `EspNvs::set_raw`
-//! and `set_blob` erase the key first. Older builds wrote with `set_raw`, so
-//! a value shorter than 8 bytes may still be a `u64` entry; see
-//! [`bhk_core::legacy_nvs`].
-//!
-//! **Untested on hardware.** NVS is one of the more mature, heavily used
-//! parts of ESP-IDF, so functional risk here is lower than the display
-//! or encoder adapters, but this has not been flashed or run against a
-//! real NVS partition — only compiled.
+//! A key has one entry: a `u64` for a value shorter than 8 bytes (see
+//! [`bhk_core::nvs_word`]), else a blob. Writing one over the same type keeps
+//! the old value until the new one is stored; `EspNvs::set_raw` and `set_blob`
+//! erase the key first, so this calls ESP-IDF directly. A value that changes
+//! type is the exception: the old entry is erased first. `nvs_set_*` does not
+//! replace an entry of another type (a blob written over a `u64` leaves both),
+//! and `nvs_erase_key` takes whichever it finds first, so the old one could not
+//! safely be erased afterwards. No stored value changes type.
 
 use std::ffi::CStr;
 
@@ -79,13 +77,23 @@ impl NvsStorage {
         esp!(unsafe { sys::nvs_commit(self.handle) })
     }
 
-    fn read_legacy(&self, key: &[u8; 16]) -> Option<Vec<u8>> {
-        let mut value = 0;
-        // SAFETY: `handle` is open, `key` is NUL-terminated and `value` is
+    fn read_word(&self, key: &[u8; 16]) -> Option<u64> {
+        let mut word = 0;
+        // SAFETY: `handle` is open, `key` is NUL-terminated and `word` is
         // writable.
-        let found = unsafe { sys::nvs_get_u64(self.handle, key.as_ptr().cast(), &mut value) };
+        let found = unsafe { sys::nvs_get_u64(self.handle, key.as_ptr().cast(), &mut word) };
         esp!(found).ok()?;
-        bhk_core::legacy_nvs::decode_small_value(value)
+        Some(word)
+    }
+
+    /// Removes the key's entry, if it has one.
+    fn erase(&self, key: &[u8; 16]) -> Result<(), EspError> {
+        // SAFETY: `handle` is open and `key` is NUL-terminated.
+        let erased = unsafe { sys::nvs_erase_key(self.handle, key.as_ptr().cast()) };
+        if erased == ESP_ERR_NVS_NOT_FOUND {
+            return Ok(());
+        }
+        esp!(erased)
     }
 }
 
@@ -104,11 +112,11 @@ impl Storage for NvsStorage {
             log::warn!("NvsStorage::get: key {key:?} exceeds NVS's 15-byte limit, treating as absent");
             return None;
         };
-        // A blob shadows a legacy entry of the same key.
+        let word = || self.read_word(&c_key).and_then(bhk_core::nvs_word::decode);
         match read(self.handle, &c_key) {
             Ok(Some(value)) => Some(value),
-            Ok(None) => self.read_legacy(&c_key),
-            Err(e) if e.code() == ESP_ERR_NVS_TYPE_MISMATCH => self.read_legacy(&c_key),
+            Ok(None) => word(),
+            Err(e) if e.code() == ESP_ERR_NVS_TYPE_MISMATCH => word(),
             Err(e) => {
                 log::warn!("NvsStorage::get({key:?}): NVS read failed: {e:?}");
                 None
@@ -118,9 +126,20 @@ impl Storage for NvsStorage {
 
     fn set(&mut self, key: &str, value: Vec<u8>) -> Result<(), Self::Error> {
         let key = c_key(key).ok_or(NvsStorageError::KeyTooLong)?;
-        // SAFETY: `handle` is open, `key` is NUL-terminated and `value` is
-        // valid for `value.len()` bytes.
-        esp!(unsafe { sys::nvs_set_blob(self.handle, key.as_ptr().cast(), value.as_ptr().cast(), value.len()) })?;
+        if let Some(word) = bhk_core::nvs_word::encode(&value) {
+            if matches!(read(self.handle, &key), Ok(Some(_))) {
+                self.erase(&key)?;
+            }
+            // SAFETY: `handle` is open and `key` is NUL-terminated.
+            esp!(unsafe { sys::nvs_set_u64(self.handle, key.as_ptr().cast(), word) })?;
+        } else {
+            if self.read_word(&key).is_some() {
+                self.erase(&key)?;
+            }
+            // SAFETY: `handle` is open, `key` is NUL-terminated and `value` is
+            // valid for `value.len()` bytes.
+            esp!(unsafe { sys::nvs_set_blob(self.handle, key.as_ptr().cast(), value.as_ptr().cast(), value.len()) })?;
+        }
         self.commit()?;
         Ok(())
     }
@@ -131,16 +150,7 @@ impl Storage for NvsStorage {
     /// `partitions.csv`).
     fn remove(&mut self, key: &str) -> Result<(), Self::Error> {
         let key = c_key(key).ok_or(NvsStorageError::KeyTooLong)?;
-        // One erase removes one entry, and a key may have a blob and a legacy
-        // entry.
-        loop {
-            // SAFETY: `handle` is open and `key` is NUL-terminated.
-            let erased = unsafe { sys::nvs_erase_key(self.handle, key.as_ptr().cast()) };
-            if erased == ESP_ERR_NVS_NOT_FOUND {
-                break;
-            }
-            esp!(erased)?;
-        }
+        self.erase(&key)?;
         self.commit()?;
         Ok(())
     }
