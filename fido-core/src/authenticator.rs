@@ -227,6 +227,11 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         &self.pin
     }
 
+    /// Random bytes from the authenticator's RNG, for its UI.
+    pub fn fill_random(&mut self, dest: &mut [u8]) {
+        self.rng.fill_bytes(dest);
+    }
+
     /// See [`DevicePin::set`].
     ///
     /// # Errors

@@ -23,6 +23,11 @@ pub(crate) struct FakeState {
     pub vault_pushes: Vec<Vec<String>>,
     pub destructive_calls: u32,
     pub pin_locks: u32,
+    pub status: FidoStatus,
+    /// Every PIN operation, in order.
+    pub pin_requests: Vec<PinRequest>,
+    /// Outcomes for the next PIN operations and approvals; then success.
+    pub refusals: std::collections::VecDeque<FidoError>,
 }
 
 #[derive(Clone, Default)]
@@ -62,12 +67,26 @@ impl FidoLink for FakeFido {
         if state.prompt.as_ref().map(|p| p.prompt.id) != Some(prompt_id) {
             return Err(FidoError::NoSuchPrompt);
         }
-        state.prompt = None;
+        let approving = matches!(answer, PromptAnswer::Approve { .. });
         state.answers.push((prompt_id, answer));
+        if approving {
+            if let Some(refusal) = state.refusals.pop_front() {
+                return Err(refusal);
+            }
+        }
+        state.prompt = None;
         Ok(())
     }
     fn status(&mut self) -> FidoStatus {
-        FidoStatus::default()
+        self.0.borrow().status
+    }
+    fn apply_pin(&mut self, request: &PinRequest) -> Result<(), FidoError> {
+        let mut state = self.0.borrow_mut();
+        state.pin_requests.push(request.clone());
+        state.refusals.pop_front().map_or(Ok(()), Err)
+    }
+    fn pin_rng(&mut self) -> Option<PinRng> {
+        None
     }
     fn list_credentials(&mut self) -> Vec<PasskeyInfo> {
         self.0.borrow().device.clone()

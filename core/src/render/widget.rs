@@ -27,7 +27,7 @@ use embedded_graphics::primitives::Rectangle;
 
 use std::time::Instant;
 
-use crate::fido::PromptAnswer;
+use crate::fido::{FidoError, FidoStatus, PendingPrompt, PinRequest, PromptAnswer};
 use crate::input::NavIntent;
 use crate::platform::{HidLinkState, OutputRequest};
 
@@ -80,6 +80,9 @@ pub enum Action {
     /// The user answered a security key prompt. Accumulated like `Emit` and
     /// forwarded by `crate::run::run` to `Platform::fido`.
     Answer { prompt_id: u32, answer: PromptAnswer },
+    /// A PIN operation for `Platform::fido`. Accumulated like `Answer`; the
+    /// outcome goes to [`Widget::on_fido_result`].
+    Pin(PinRequest),
     /// No navigation-stack action.
     #[default]
     None,
@@ -196,13 +199,6 @@ pub trait Widget {
         Action::None
     }
 
-    /// This widget's contribution to the chrome (title bar + hint bar) for
-    /// the current frame, if any. Only ever consulted for the *focused*
-    /// widget on a screen (see `Screen::chrome_contribution`) — an
-    /// unfocused widget has no business overriding chrome that isn't
-    /// "its" right now. Defaults to `None` (no override): static labels,
-    /// dividers, and any widget with nothing dynamic to report don't need
-    /// to implement this.
     /// Time passed. Returns whether the widget now renders differently. Only
     /// the screen on top is ticked, once per frame.
     fn tick(&mut self, _now: Instant) -> bool {
@@ -215,6 +211,38 @@ pub trait Widget {
         false
     }
 
+    /// Whether this widget needs [`Widget::on_fido_status`] every frame. Only
+    /// the focused widget of the screen on top is asked.
+    fn wants_fido_status(&self) -> bool {
+        false
+    }
+
+    /// The security key's current state. Returns whether the widget now
+    /// renders differently.
+    fn on_fido_status(&mut self, _status: &FidoStatus, _now: Instant) -> bool {
+        false
+    }
+
+    /// The outcome of the [`Action::Pin`] or approving [`Action::Answer`] that
+    /// was just carried out, for the focused widget on top.
+    fn on_fido_result(&mut self, _result: Result<(), &FidoError>) -> Action {
+        Action::None
+    }
+
+    /// The request behind an interrupt screen, as of this frame, for the
+    /// interrupt and every screen pushed above it. Returns whether the widget
+    /// now renders differently.
+    fn on_prompt(&mut self, _pending: &PendingPrompt) -> bool {
+        false
+    }
+
+    /// This widget's contribution to the chrome (title bar + hint bar) for
+    /// the current frame, if any. Only ever consulted for the *focused*
+    /// widget on a screen (see `Screen::chrome_contribution`) — an
+    /// unfocused widget has no business overriding chrome that isn't
+    /// "its" right now. Defaults to `None` (no override): static labels,
+    /// dividers, and any widget with nothing dynamic to report don't need
+    /// to implement this.
     fn chrome_contribution(&self) -> Option<ChromeContribution> {
         None
     }

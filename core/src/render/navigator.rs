@@ -21,7 +21,7 @@ use super::framebuffer::FrameBuffer565;
 use super::screen::{Redraw, Screen};
 use super::theme::palette;
 use super::widget::Action;
-use crate::fido::PromptAnswer;
+use crate::fido::{FidoError, FidoStatus, PendingPrompt, PinRequest, PromptAnswer};
 use crate::input::NavIntent;
 use crate::platform::OutputRequest;
 
@@ -34,6 +34,7 @@ pub struct Navigator {
     /// that does so, folding this into its own pending-output buffer.
     pending_output: Vec<OutputRequest>,
     pending_answers: Vec<(u32, PromptAnswer)>,
+    pending_pin: Vec<PinRequest>,
     /// The stack depth below the interrupt screen, while one is shown.
     interrupt_floor: Option<usize>,
     test_build: bool,
@@ -49,6 +50,7 @@ impl Navigator {
             stack: vec![root],
             pending_output: Vec::new(),
             pending_answers: Vec::new(),
+            pending_pin: Vec::new(),
             interrupt_floor: None,
             test_build: false,
         }
@@ -83,8 +85,6 @@ impl Navigator {
         self.stack.push(screen);
     }
 
-    /// Pops the current screen, unless it's the root. Returns whether a
-    /// pop happened.
     /// Pushes `screen` above everything as an interrupt, replacing one that is
     /// already shown. Only [`Navigator::dismiss_interrupt`] removes it:
     /// neither `Back` nor `Action::PopView` can.
@@ -104,6 +104,8 @@ impl Navigator {
         true
     }
 
+    /// Pops the current screen, unless it's the root or the interrupt.
+    /// Returns whether a pop happened.
     pub fn pop(&mut self) -> bool {
         let floor = self.interrupt_floor.map_or(1, |floor| floor + 1);
         if self.stack.len() > floor {
@@ -124,6 +126,7 @@ impl Navigator {
             // consumed as navigation. See `Navigator::take_output`.
             Action::Emit(request) => self.pending_output.push(request),
             Action::Answer { prompt_id, answer } => self.pending_answers.push((prompt_id, answer)),
+            Action::Pin(request) => self.pending_pin.push(request),
             Action::None => {}
         }
     }
@@ -137,6 +140,45 @@ impl Navigator {
     /// intents).
     pub fn take_output(&mut self) -> Vec<OutputRequest> {
         std::mem::take(&mut self.pending_output)
+    }
+
+    /// Drains the security key answers the user gave since the last call.
+    pub fn take_answers(&mut self) -> Vec<(u32, PromptAnswer)> {
+        std::mem::take(&mut self.pending_answers)
+    }
+
+    /// Drains the PIN operations widgets asked for since the last call.
+    pub fn take_pin_requests(&mut self) -> Vec<PinRequest> {
+        std::mem::take(&mut self.pending_pin)
+    }
+
+    /// Whether the screen on top wants [`Navigator::fido_status`].
+    #[must_use]
+    pub fn wants_fido_status(&self) -> bool {
+        self.current().wants_fido_status()
+    }
+
+    /// See [`Widget::on_fido_status`](super::widget::Widget::on_fido_status).
+    pub fn fido_status(&mut self, status: &FidoStatus, now: Instant) -> bool {
+        self.current_mut().fido_status(status, now)
+    }
+
+    /// See [`Widget::on_fido_result`](super::widget::Widget::on_fido_result).
+    pub fn fido_result(&mut self, result: Result<(), &FidoError>) {
+        let action = self.current_mut().fido_result(result);
+        self.apply_action(action);
+    }
+
+    /// Passes `pending` to the interrupt screen and whatever it pushed.
+    pub fn prompt(&mut self, pending: &PendingPrompt) -> bool {
+        let Some(floor) = self.interrupt_floor else {
+            return false;
+        };
+        let mut changed = false;
+        for screen in &mut self.stack[floor..] {
+            changed |= screen.prompt(pending);
+        }
+        changed
     }
 
     /// Dispatches a semantic navigation intent to the current screen.
@@ -155,10 +197,6 @@ impl Navigator {
     /// widget to say "I consumed that, don't also refocus." Fixing that
     /// needs a "consumed" signal `Widget::on_intent` doesn't have today.
     /// Deferred — flagged here rather than silently shipped as correct.
-    pub fn take_answers(&mut self) -> Vec<(u32, PromptAnswer)> {
-        std::mem::take(&mut self.pending_answers)
-    }
-
     /// See `Screen::tick`; `size` is the render target's.
     pub fn tick(&mut self, now: Instant, size: Size) -> Redraw {
         let chrome = compute_chrome(size);

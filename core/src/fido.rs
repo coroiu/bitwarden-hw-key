@@ -16,17 +16,22 @@
 //! and [`FidoLink::factory_reset`], both started by the user on the device,
 //! remove device passkeys.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::{MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use fido_core::authenticator::{Authenticator, Decision, ResolveError};
 use fido_core::credential::{rp_id_hash, Algorithm, CredentialRecord, PrivateKey};
-use fido_core::pin::PinError;
 use fido_core::store::{FidoStore, StoreError};
-use rand_core::CryptoRngCore;
+use rand_core::{CryptoRngCore, RngCore};
 
 pub use fido_core::authenticator::{Account, Prompt, PromptKind, Transport};
 pub use fido_core::credential::Source;
+pub use fido_core::pin::{PinError, MAX_PIN_LEN, MIN_PIN_LEN};
+
+/// Randomness for the UI (where a PIN digit wheel starts).
+pub type PinRng = Rc<RefCell<dyn RngCore>>;
 
 use crate::vault_item::VaultItem;
 
@@ -90,6 +95,26 @@ impl std::fmt::Debug for PromptAnswer {
             Self::Deny => f.write_str("Deny"),
             Self::Timeout => f.write_str("Timeout"),
         }
+    }
+}
+
+/// A PIN operation a widget asks the run loop for; the outcome comes back
+/// through [`crate::render::Widget::on_fido_result`]. `Debug` never prints a
+/// PIN.
+#[derive(Clone, PartialEq, Eq)]
+pub enum PinRequest {
+    Verify(String),
+    Set(String),
+    Change { current: String, new: String },
+}
+
+impl std::fmt::Debug for PinRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Verify(_) => "Verify(<redacted>)",
+            Self::Set(_) => "Set(<redacted>)",
+            Self::Change { .. } => "Change(<redacted>)",
+        })
     }
 }
 
@@ -181,6 +206,22 @@ pub trait FidoLink {
     /// Ends the unlock window (and drops a waiting NFC approval).
     fn lock_pin(&mut self);
 
+    /// Carries out what a widget asked for.
+    ///
+    /// # Errors
+    ///
+    /// [`FidoError`].
+    fn apply_pin(&mut self, request: &PinRequest) -> Result<(), FidoError> {
+        match request {
+            PinRequest::Verify(pin) => self.verify_pin(pin),
+            PinRequest::Set(pin) => self.set_pin(pin),
+            PinRequest::Change { current, new } => self.change_pin(current, new),
+        }
+    }
+
+    /// The platform's randomness, if it has a security key.
+    fn pin_rng(&mut self) -> Option<PinRng>;
+
     /// Wipes device passkeys and the PIN. Never vault items.
     ///
     /// # Errors
@@ -227,6 +268,9 @@ impl FidoLink for NoFido {
         Err(FidoError::Unavailable)
     }
     fn lock_pin(&mut self) {}
+    fn pin_rng(&mut self) -> Option<PinRng> {
+        None
+    }
     fn factory_reset(&mut self) -> Result<(), FidoError> {
         Err(FidoError::Unavailable)
     }
@@ -322,7 +366,30 @@ fn poll_at<S: FidoStore, R: CryptoRngCore>(
     })
 }
 
-impl<S: FidoStore, R: CryptoRngCore> FidoLink for fido_core::Shared<S, R> {
+/// The authenticator's own RNG, for the UI.
+struct LinkRng<S, R>(fido_core::Shared<S, R>);
+
+impl<S: FidoStore, R: CryptoRngCore> RngCore for LinkRng<S, R> {
+    fn next_u32(&mut self) -> u32 {
+        let mut bytes = [0; 4];
+        self.fill_bytes(&mut bytes);
+        u32::from_le_bytes(bytes)
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut bytes = [0; 8];
+        self.fill_bytes(&mut bytes);
+        u64::from_le_bytes(bytes)
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        lock(&self.0).fill_random(dest);
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+impl<S: FidoStore + 'static, R: CryptoRngCore + 'static> FidoLink for fido_core::Shared<S, R> {
     fn pending_prompt(&mut self) -> Option<PendingPrompt> {
         poll_at(self, now_ms())
     }
@@ -405,6 +472,10 @@ impl<S: FidoStore, R: CryptoRngCore> FidoLink for fido_core::Shared<S, R> {
 
     fn lock_pin(&mut self) {
         lock(self).lock_pin();
+    }
+
+    fn pin_rng(&mut self) -> Option<PinRng> {
+        Some(Rc::new(RefCell::new(LinkRng(self.clone()))))
     }
 
     fn factory_reset(&mut self) -> Result<(), FidoError> {

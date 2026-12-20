@@ -117,7 +117,7 @@
 use std::time::Duration;
 
 use crate::app::App;
-use crate::fido::{FidoLink, PendingPrompt};
+use crate::fido::{FidoLink, PendingPrompt, PromptAnswer};
 use crate::fido_request_view::fido_request_screen;
 use crate::platform::{Clock, DisplayPower, DisplaySurface, HidLinkState, InputSource, KeyboardOutput, Platform, PowerControl, Storage};
 use crate::sync_source::SyncSource;
@@ -263,6 +263,9 @@ impl FrameTiming {
 fn show_prompt(app: &mut App, pending: Option<&PendingPrompt>, shown: &mut Option<u32>) -> bool {
     let id = pending.map(|p| p.prompt.id);
     if id == *shown {
+        if let Some(pending) = pending {
+            app.update_prompt(pending);
+        }
         return false;
     }
     match pending {
@@ -271,6 +274,32 @@ fn show_prompt(app: &mut App, pending: Option<&PendingPrompt>, shown: &mut Optio
     }
     *shown = id;
     true
+}
+
+/// Carries out what widgets asked of the security key and hands each outcome
+/// back to the widget on top. An outcome may lead to another request.
+pub(crate) fn serve_security_key(fido: &mut impl FidoLink, app: &mut App) {
+    loop {
+        let requests = app.take_pin_requests();
+        let answers = app.take_answers();
+        if requests.is_empty() && answers.is_empty() {
+            return;
+        }
+        for request in requests {
+            let result = fido.apply_pin(&request);
+            app.deliver_fido_result(result.as_ref().map(|&()| ()));
+        }
+        for (prompt_id, answer) in answers {
+            let approving = matches!(answer, PromptAnswer::Approve { .. });
+            let result = fido.resolve(prompt_id, answer);
+            if let Err(error) = &result {
+                log::warn!("security key answer not applied: {error}");
+            }
+            if approving {
+                app.deliver_fido_result(result.as_ref().map(|&()| ()));
+            }
+        }
+    }
 }
 
 /// Runs the app loop against `platform` until `should_continue` returns
@@ -528,11 +557,7 @@ pub fn run<P: Platform, S: SyncSource>(
                     // above): the wake-triggering intent is never forwarded
                     // to `app.handle_input`, so it can never itself produce
                     // output.
-                    for (prompt_id, answer) in app.take_answers() {
-                        if let Err(error) = platform.fido().resolve(prompt_id, answer) {
-                            log::warn!("security key answer not applied: {error}");
-                        }
-                    }
+                    serve_security_key(platform.fido(), app);
 
                     for request in app.take_output() {
                         if platform.keyboard().type_text(request) {
@@ -587,6 +612,12 @@ pub fn run<P: Platform, S: SyncSource>(
             // Vault passkeys go with the vault; device passkeys stay (see the
             // isolation rule in `crate::fido`).
             platform.fido().set_vault_passkeys(&app.vault_items());
+        }
+
+        // After input, so that a screen just pushed starts from the truth.
+        if app.wants_fido_status() {
+            let status = platform.fido().status();
+            app.deliver_fido_status(&status, frame_start);
         }
 
         app.tick(frame_start);
