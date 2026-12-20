@@ -30,6 +30,9 @@ struct Board {
     /// Mode after `espflash flash` succeeds.
     after_flash: Mode,
     espflash_fails: bool,
+    /// Ports whose force-download bit was cleared, in order.
+    cleared: Vec<String>,
+    clear_fails: bool,
     clock: Duration,
 }
 
@@ -43,6 +46,8 @@ impl Board {
             espflash_runs: Vec::new(),
             after_flash: app("new"),
             espflash_fails: false,
+            cleared: Vec::new(),
+            clear_fails: false,
             clock: Duration::ZERO,
         }))
     }
@@ -94,6 +99,17 @@ impl Devices for FakeDevices {
             board.mode = Mode::Download;
         }
         Ok(())
+    }
+
+    fn clear_download_bit(&mut self, port: &str) -> Result<u32, String> {
+        let mut board = self.0.borrow_mut();
+        assert_eq!(board.mode, Mode::Download);
+        assert!(board.espflash_runs.is_empty(), "cleared before flashing");
+        if board.clear_fails {
+            return Err("no reply from the ROM loader".to_string());
+        }
+        board.cleared.push(port.to_string());
+        Ok(1)
     }
 
     fn now(&mut self) -> Duration {
@@ -186,6 +202,46 @@ fn a_composite_device_is_flashed_on_the_usj_port_it_turns_into() {
     };
     run(&board, &options).unwrap();
     assert_eq!(board.borrow().espflash_runs[0][5], "usj0");
+    assert_eq!(board.borrow().cleared, ["usj0"]);
+}
+
+fn composite() -> Mode {
+    Mode::App {
+        build: "old".to_string(),
+        port: "cdc0",
+        pid: COMPOSITE_PID,
+    }
+}
+
+#[test]
+fn a_composite_device_is_rebooted_even_without_the_reboot_option() {
+    let board = Board::new(composite());
+    let options = FlashOptions {
+        reboot: false,
+        before: "usb-reset".to_string(),
+        ..options()
+    };
+    run(&board, &options).unwrap();
+    let board = board.borrow();
+    assert_eq!(board.reboots, [RebootTarget::Download]);
+    assert_eq!(board.cleared, ["usj0"]);
+    assert_eq!(board.espflash_runs[0][7], "no-reset");
+}
+
+#[test]
+fn a_composite_device_that_does_not_acknowledge_is_not_flashed() {
+    let board = Board::new(composite());
+    board.borrow_mut().acks_reboot = false;
+    assert!(run(&board, &options()).is_err());
+    assert!(board.borrow().espflash_runs.is_empty());
+}
+
+#[test]
+fn a_failure_to_clear_the_download_bit_stops_before_flashing() {
+    let board = Board::new(app("old"));
+    board.borrow_mut().clear_fails = true;
+    assert!(run(&board, &options()).is_err());
+    assert!(board.borrow().espflash_runs.is_empty());
 }
 
 #[test]

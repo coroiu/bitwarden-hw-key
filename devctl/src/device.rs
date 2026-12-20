@@ -8,6 +8,8 @@ use device_link::usb::{COMPOSITE_PID, ESPRESSIF_VID, USJ_PID};
 use device_link::{encode_frame, from_cbor, to_cbor, Decoder, DeviceDescriptor, Frame, MessageType, RebootTarget};
 use serialport::{SerialPort, SerialPortType};
 
+use crate::rom;
+
 /// How long a `Ping` or `Reboot` waits for its reply.
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 /// USB serial ignores the rate; the API requires one.
@@ -37,6 +39,9 @@ pub trait Devices {
     fn ping(&mut self, port: &str) -> Option<DeviceDescriptor>;
     /// Sends `Reboot` and waits for the `RebootAck`.
     fn reboot(&mut self, port: &str, target: RebootTarget) -> Result<(), String>;
+    /// Clears the force-download bit of a chip in download mode and returns
+    /// the register's previous value.
+    fn clear_download_bit(&mut self, port: &str) -> Result<u32, String>;
     /// Time since an arbitrary fixed point.
     fn now(&mut self) -> Duration;
     fn sleep(&mut self, duration: Duration);
@@ -121,6 +126,11 @@ impl Devices for SerialDevices {
     fn reboot(&mut self, port: &str, target: RebootTarget) -> Result<(), String> {
         let payload = to_cbor(&target).map_err(|e| e.to_string())?;
         exchange(port, MessageType::Reboot, &payload, MessageType::RebootAck).map(drop)
+    }
+
+    fn clear_download_bit(&mut self, port: &str) -> Result<u32, String> {
+        let mut serial = open(port)?;
+        rom::clear_download_bit(&mut serial)
     }
 
     fn now(&mut self) -> Duration {

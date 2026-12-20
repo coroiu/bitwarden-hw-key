@@ -95,8 +95,12 @@ usb-link-echo = []
 remote-verify = []
 # Composite USB (CDC-ACM + FIDO HID) over USB-OTG, OFF by default: links the
 # `components/bhk_usb` C shim and declares it in `board::usb_otg_ffi`.
-# Nothing calls it yet.
+# Without `usb-otg-spike` nothing starts it.
 usb-otg = []
+# SPIKE (bead ai-bitwarden-hw-key-qqo.7): starts composite USB after board init
+# and runs device-link over its CDC interface. Falls back to USB-Serial-JTAG if
+# no host frame arrives. Never part of `default`.
+usb-otg-spike = ["usb-otg"]
 
 # The C shim for composite USB. esp-idf-sys reads this only with
 # ESP_IDF_SYS_ROOT_CRATE=firmware (.cargo/config.toml), and it cannot make a

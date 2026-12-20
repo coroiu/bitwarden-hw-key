@@ -65,9 +65,23 @@ pub fn flash(
     log: &mut impl FnMut(&str),
 ) -> Result<DeviceDescriptor, String> {
     let mut port = select_port(&devices.ports()?, options.port.as_deref())?;
+    let mut before = options.before.clone();
 
-    if options.reboot {
-        port = enter_download_mode(devices, port, options, log)?;
+    // espflash cannot reset the composite device: only the app can leave it.
+    let composite = !port.is_usj();
+    if options.reboot || composite {
+        let (next, rebooted) = enter_download_mode(devices, port, options, log)?;
+        port = next;
+        if rebooted {
+            // The ROM never clears the force-download bit, so without this the
+            // reset after flashing lands in download mode again.
+            let was = devices.clear_download_bit(&port.name)?;
+            log(&format!("cleared force-download bit (RTC_CNTL_OPTION1_REG was {was:#010x})"));
+            // The ROM loader is already listening.
+            before = "no-reset".to_string();
+        } else if composite {
+            return Err("the composite device can only be flashed after it reboots into download mode".to_string());
+        }
     }
 
     let mut args: Vec<OsString> = ["flash", "--chip", "esp32s3", "--non-interactive", "--port"]
@@ -76,7 +90,7 @@ pub fn flash(
     args.push(port.name.clone().into());
     args.extend([
         "--before".into(),
-        options.before.clone().into(),
+        before.into(),
         "--after".into(),
         options.after.clone().into(),
     ]);
@@ -108,17 +122,17 @@ pub fn flash(
 }
 
 /// If the app on `port` answers, reboots it into download mode and returns the
-/// port it then appears as. A silent port, or firmware too old to acknowledge,
-/// is left for `espflash` to reset.
+/// port it then appears as, and `true`. A silent port, or firmware too old to
+/// acknowledge, is left for `espflash` to reset.
 fn enter_download_mode(
     devices: &mut impl Devices,
     port: Port,
     options: &FlashOptions,
     log: &mut impl FnMut(&str),
-) -> Result<Port, String> {
+) -> Result<(Port, bool), String> {
     let Some(app) = devices.ping(&port.name) else {
         log("no app answering (download mode already?); leaving the reset to espflash");
-        return Ok(port);
+        return Ok((port, false));
     };
     log(&format!(
         "app {:?} is running; rebooting into download mode",
@@ -126,7 +140,7 @@ fn enter_download_mode(
     ));
     if let Err(e) = devices.reboot(&port.name, RebootTarget::Download) {
         log(&format!("{e}; leaving the reset to espflash"));
-        return Ok(port);
+        return Ok((port, false));
     }
 
     let deadline = devices.now() + options.timeout;
@@ -138,7 +152,7 @@ fn enter_download_mode(
         let candidate = select_port(&usj, Some(&port.name)).or_else(|_| select_port(&usj, None));
         if let Ok(candidate) = candidate {
             if devices.ping(&candidate.name).is_none() {
-                return Ok(candidate);
+                return Ok((candidate, true));
             }
         }
         if devices.now() >= deadline {

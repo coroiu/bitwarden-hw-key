@@ -4,8 +4,8 @@
 //! bindgen never sees a `TinyUSB` header (esp-rs/esp-idf-sys#377). Keep in
 //! step with `bhk_usb.h`; nothing checks the signatures.
 //!
-//! Nothing calls the shim yet: [`keep_linked`] only makes the linker resolve
-//! it, so that a `usb-otg` build proves the component links.
+//! Only `usb-otg-spike` starts the device; [`keep_linked`] makes the linker
+//! resolve the rest, so that a `usb-otg` build proves the component links.
 
 extern "C" {
     fn bhk_usb_start() -> bool;
@@ -33,4 +33,36 @@ pub fn keep_linked() {
         bhk_usb_hid_recv as unsafe extern "C" fn(*mut u8, u32) -> bool,
         bhk_usb_hid_send as unsafe extern "C" fn(*const u8, u32) -> bool,
     ));
+}
+
+/// Hands the pins back to USB-Serial-JTAG, stopping the composite device first
+/// if it runs. No other shim call may be in flight.
+pub fn stop_to_jtag() {
+    // SAFETY: the caller keeps other shim calls out; see `bhk_usb.h`.
+    unsafe { bhk_usb_stop_to_jtag() };
+}
+
+#[cfg(feature = "usb-otg-spike")]
+pub fn start() -> bool {
+    // SAFETY: no preconditions; refuses a second start.
+    unsafe { bhk_usb_start() }
+}
+
+#[cfg(feature = "usb-otg-spike")]
+pub fn mounted() -> bool {
+    // SAFETY: no preconditions.
+    unsafe { bhk_usb_mounted() }
+}
+
+#[cfg(feature = "usb-otg-spike")]
+pub fn cdc_read(buf: &mut [u8]) -> usize {
+    // SAFETY: the shim writes at most `buf.len()` bytes into `buf`.
+    unsafe { bhk_usb_cdc_read(buf.as_mut_ptr(), buf.len()) }
+}
+
+/// One writer at a time.
+#[cfg(feature = "usb-otg-spike")]
+pub fn cdc_write(bytes: &[u8], timeout_ms: u32) -> usize {
+    // SAFETY: the shim only reads `bytes.len()` bytes from `bytes`.
+    unsafe { bhk_usb_cdc_write(bytes.as_ptr(), bytes.len(), timeout_ms) }
 }

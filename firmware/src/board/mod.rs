@@ -59,6 +59,8 @@ pub mod st7789_surface;
 // under the off-by-default `usb-otg` feature.
 #[cfg(all(feature = "usb-otg", not(feature = "usb-link-echo")))]
 pub mod usb_otg_ffi;
+#[cfg(all(feature = "usb-otg-spike", not(feature = "usb-link-echo")))]
+pub mod usb_otg_spike;
 pub mod usb_serial_link;
 // The dedicated large-capacity `VaultStorage` capability (epic
 // ai-bitwarden-hw-key-46o, bead 46o.3) -- see the module's own doc
