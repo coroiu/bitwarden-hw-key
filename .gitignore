@@ -1,7 +1,6 @@
 /.vscode
 /.embuild
 /target
-/Cargo.lock
 /data
 # SyncServer-backed tests (and a locally run `cargo run -p emulator --bin
 # desktop` from that directory) write credential storage here too -- the
