@@ -461,6 +461,20 @@ impl VerticalList {
         self
     }
 
+    /// Carries the scroll position over, like [`Self::with_selected`] does the
+    /// selection.
+    #[must_use]
+    pub fn with_top_index(self, top_index: usize) -> Self {
+        self.top_index.set(top_index);
+        self
+    }
+
+    /// The row at the top of the viewport, as of the last render.
+    #[must_use]
+    pub fn top_index(&self) -> usize {
+        self.top_index.get()
+    }
+
     /// Sets the initial focus-highlight state. Same rationale as
     /// `with_selected`: a caller that rebuilds this widget fresh per render
     /// still needs to carry forward focus state it tracks itself.

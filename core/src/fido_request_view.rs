@@ -95,7 +95,7 @@ impl InputGuard {
 /// The relying party ID as it may be shown: anything but printable ASCII
 /// becomes `?`, so no character can be dropped or pass for another (an
 /// internationalized domain arrives in its ASCII form).
-fn visible_rp_id(rp_id: &str) -> String {
+pub(crate) fn visible_rp_id(rp_id: &str) -> String {
     rp_id
         .chars()
         .map(|c| if c.is_ascii_graphic() { c } else { '?' })
@@ -103,7 +103,7 @@ fn visible_rp_id(rp_id: &str) -> String {
 }
 
 /// A host-chosen account name, with what the fonts cannot draw made visible.
-fn visible_name(name: &str) -> String {
+pub(crate) fn visible_name(name: &str) -> String {
     name.chars()
         .map(|c| match c {
             c if c.is_control() => ' ',
@@ -132,7 +132,7 @@ fn width_of(renderer: &FontRenderer, text: &str) -> u32 {
 
 /// `text` shortened from the left until it fits, so its end (the registrable
 /// domain) stays visible.
-fn truncate_left(renderer: &FontRenderer, text: &str, max_width: u32) -> String {
+pub(crate) fn truncate_left(renderer: &FontRenderer, text: &str, max_width: u32) -> String {
     if width_of(renderer, text) <= max_width {
         return text.to_owned();
     }
@@ -143,7 +143,7 @@ fn truncate_left(renderer: &FontRenderer, text: &str, max_width: u32) -> String 
 }
 
 /// `text` shortened from the right until it fits.
-fn truncate_right(renderer: &FontRenderer, text: &str, max_width: u32) -> String {
+pub(crate) fn truncate_right(renderer: &FontRenderer, text: &str, max_width: u32) -> String {
     if width_of(renderer, text) <= max_width {
         return text.to_owned();
     }
@@ -154,7 +154,7 @@ fn truncate_right(renderer: &FontRenderer, text: &str, max_width: u32) -> String
         .unwrap_or_else(|| ELLIPSIS.to_owned())
 }
 
-fn draw_text<D>(
+pub(crate) fn draw_text<D>(
     renderer: &FontRenderer,
     text: &str,
     at: Point,
@@ -174,12 +174,12 @@ fn draw_text<D>(
     );
 }
 
-fn site_font() -> FontRenderer {
+pub(crate) fn site_font() -> FontRenderer {
     FontRenderer::new::<fonts::u8g2_font_helvB14_tf>().with_ignore_unknown_chars(true)
 }
 
 /// The "Device" / "Vault" badge, centered on `center`.
-fn draw_badge<D>(source: &Source, center: Point, target: &mut D) -> Result<(), Infallible>
+pub(crate) fn draw_badge<D>(source: &Source, center: Point, target: &mut D) -> Result<(), Infallible>
 where
     D: DrawTarget<Color = Rgb565, Error = Infallible>,
 {

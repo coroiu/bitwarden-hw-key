@@ -655,6 +655,7 @@ pub fn run<P: Platform, S: SyncSource>(
             app.deliver_fido_status(&status, frame_start);
         }
 
+        app.refresh_passkeys(platform.fido());
         app.tick(frame_start);
         // Time alone can answer a request.
         serve_security_key(platform.fido(), app);
@@ -1990,7 +1991,7 @@ mod tests {
     fn run_live_reads_the_idle_power_setting_and_disables_the_screensaver_the_moment_its_toggled_off() {
         let idle_timeout = Duration::from_secs(120);
         let RecordingSetup { mut platform, clock, power_calls, flush_count: _, keyboard_calls: _, power: _ } = recording_platform(vec![
-            vec![NavIntent::Next, NavIntent::Next], // Home: Vault -> Pair device -> Settings
+            vec![NavIntent::Next; 3],                // Home -> Settings
             vec![NavIntent::Activate],              // push Settings (Screen sleep default-focused)
             vec![NavIntent::Activate],              // toggle Screen sleep OFF
             Vec::new(),
@@ -2025,7 +2026,7 @@ mod tests {
         let mut platform = RecordingStoragePlatform {
             display: StubDisplay { flush_count: Rc::new(RefCell::new(0)) },
             input: QueuedInput(vec![
-                vec![NavIntent::Next, NavIntent::Next], // Home -> Settings
+                vec![NavIntent::Next; 3],                // Home -> Settings
                 vec![NavIntent::Activate],              // push Settings
                 vec![NavIntent::Activate],              // toggle Screen sleep (row 0, default-focused)
             ]),
@@ -2086,7 +2087,7 @@ mod tests {
         let mut platform = RecordingStoragePlatform {
             display: StubDisplay { flush_count: Rc::new(RefCell::new(0)) },
             input: QueuedInput(vec![
-                vec![NavIntent::Next, NavIntent::Next], // Home -> Settings
+                vec![NavIntent::Next; 3],                // Home -> Settings
                 vec![NavIntent::Activate],              // push Settings
                 vec![NavIntent::Next],                  // Screen sleep -> Clear all items
                 vec![NavIntent::Activate],              // push confirm (Cancel default-focused)
@@ -2122,7 +2123,7 @@ mod tests {
         let mut platform = RecordingStoragePlatform {
             display: StubDisplay { flush_count: Rc::new(RefCell::new(0)) },
             input: QueuedInput(vec![
-                vec![NavIntent::Next, NavIntent::Next], // Home -> Settings
+                vec![NavIntent::Next; 3],                // Home -> Settings
                 vec![NavIntent::Activate],              // push Settings
                 vec![NavIntent::Next],                  // Screen sleep -> Clear all items
                 vec![NavIntent::Activate],              // push confirm (Cancel default-focused)

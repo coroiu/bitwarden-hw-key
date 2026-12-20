@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import zlib
 from pathlib import Path
 
 from fido2 import cbor
@@ -63,6 +64,22 @@ def pin_record(pin):
         "locked": False,
     }
     return {"pin": list(cbor.encode({"version": 1, "data": record}))}
+
+
+def _title_bar(png):
+    """The filtered scanlines of the top 16 rows. A PNG row's filtered bytes
+    depend only on it and the rows above, so equal tops give equal bytes."""
+    data, at = b"", 8
+    while at < len(png):
+        length = int.from_bytes(png[at:at + 4], "big")
+        kind = png[at + 4:at + 8]
+        if kind == b"IHDR":
+            width = int.from_bytes(png[at + 8:at + 12], "big")
+            channels = {2: 3, 6: 4}[png[at + 17]]
+        elif kind == b"IDAT":
+            data += png[at + 8:at + 8 + length]
+        at += 12 + length
+    return zlib.decompress(data)[: 16 * (1 + width * channels)]
 
 
 class Emulator:
@@ -194,8 +211,14 @@ class Emulator:
         return png
 
     def shot_home(self, label):
-        self._wait(lambda: self._png() == self.home, f"the home screen after {label}")
-        self.shot(label)
+        """Waits for Home, saves it and takes it as the new `home`: its counts
+        change with the passkeys, so only the title bar is compared."""
+        title = _title_bar(self.home)
+        self.home = self._wait(
+            lambda: (p := self._png()) and _title_bar(p) == title and p,
+            f"the home screen after {label}",
+        )
+        self.shot(label, self.home)
 
     # Transports
 

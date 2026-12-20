@@ -1,7 +1,7 @@
 //! `HomeMenu`: the app-root menu widget (bead `ai-bitwarden-hw-key-mwg`,
-//! the Home/main-menu information architecture) — three fixed rows (Vault,
-//! Pair device, Settings), with a live "N credentials" (or sync-state)
-//! sublabel on the Vault row.
+//! the Home/main-menu information architecture) — four fixed rows (Vault,
+//! Passkeys, Pair device, Settings), with a live "N credentials" (or
+//! sync-state) sublabel on the Vault row and "N passkeys" on Passkeys.
 //!
 //! Per Fern's design (`.planning/decisions/2026-08-18-home-menu-information-architecture.md`):
 //! "Home content = reuse the salvaged `VerticalList` menu; unchanged
@@ -25,8 +25,8 @@
 //! Activation routes through [`VerticalList::on_activate_index`] (the
 //! index-keyed seam this same bead adds), not `on_activate`'s
 //! label-matching — the caller-supplied `on_activate_index` callback this
-//! widget is constructed with decides what each row (0 = Vault, 1 = Pair
-//! device, 2 = Settings) does; see `crate::app::home_screen`.
+//! widget is constructed with decides what each row (0 = Vault, 1 =
+//! Passkeys, 2 = Pair device, 3 = Settings) does; see `crate::app::home_screen`.
 
 use std::cell::{Cell, RefCell};
 use std::convert::Infallible;
@@ -36,16 +36,20 @@ use embedded_graphics::prelude::Size;
 use embedded_graphics::primitives::Rectangle;
 
 use crate::input::NavIntent;
+use crate::passkeys_view::Passkeys;
 use crate::render::theme::icon;
 use crate::render::{Action, FocusEvent, FrameBuffer565, ListItem, VerticalList, Widget};
 use crate::vault_store::{SyncStatus, VaultStore};
 
-/// The Home menu widget: fixed Vault/Pair device/Settings rows, a live
+/// The Home menu widget: fixed Vault/Passkeys/Pair device/Settings rows, a live
 /// Vault-count sublabel, and index-keyed activation. See the module doc
 /// for the "rebuild a fresh `VerticalList` every call" design.
 pub struct HomeMenu {
     store: Rc<RefCell<VaultStore>>,
+    passkeys: Rc<RefCell<Passkeys>>,
     selected: Cell<usize>,
+    /// Four rows do not all fit, so the scroll position persists too.
+    top: Cell<usize>,
     focused: Cell<bool>,
     /// Shared (not owned outright) so [`Self::build_list`] can hand a
     /// fresh closure that clones this `Rc` to a freshly-built
@@ -59,10 +63,16 @@ pub struct HomeMenu {
 
 impl HomeMenu {
     #[must_use]
-    pub fn new(store: Rc<RefCell<VaultStore>>, on_activate_index: impl Fn(usize) -> Action + 'static) -> Self {
+    pub fn new(
+        store: Rc<RefCell<VaultStore>>,
+        passkeys: Rc<RefCell<Passkeys>>,
+        on_activate_index: impl Fn(usize) -> Action + 'static,
+    ) -> Self {
         Self {
             store,
+            passkeys,
             selected: Cell::new(0),
+            top: Cell::new(0),
             focused: Cell::new(false),
             on_activate_index: Rc::new(on_activate_index),
         }
@@ -86,7 +96,12 @@ impl HomeMenu {
         }
     }
 
-    /// The three fixed rows, with the Vault row's sublabel resolved live.
+    fn passkeys_sublabel(&self) -> String {
+        let count = self.passkeys.borrow().len();
+        format!("{count} passkey{}", if count == 1 { "" } else { "s" })
+    }
+
+    /// The four fixed rows, with the Vault row's sublabel resolved live.
     ///
     /// Icon chips (shield/Bluetooth/cog, `ListItem::with_icon`), not the
     /// letter chips (V/P/S) `CredentialListView` uses: bead
@@ -101,6 +116,7 @@ impl HomeMenu {
     fn items(&self) -> Vec<ListItem> {
         vec![
             ListItem::new("Vault").with_sublabel(self.vault_sublabel()).with_icon(icon::SHIELD),
+            ListItem::new("Passkeys").with_sublabel(self.passkeys_sublabel()).with_icon(icon::LOCK_LOCKED),
             ListItem::new("Pair device").with_sublabel("coming soon").with_icon(icon::BLUETOOTH),
             ListItem::new("Settings").with_icon(icon::COG),
         ]
@@ -117,6 +133,7 @@ impl HomeMenu {
         VerticalList::new(self.items())
             .with_selected(self.selected.get())
             .with_focused(self.focused.get())
+            .with_top_index(self.top.get())
             .on_activate_index(move |index| callback(index))
     }
 }
@@ -126,7 +143,7 @@ impl Widget for HomeMenu {
         constraints
     }
 
-    /// Always `true`: the Home menu's three rows are fixed and never
+    /// Always `true`: the Home menu's four rows are fixed and never
     /// empty, unlike `CredentialListView`'s store-dependent content.
     fn is_focusable(&self) -> bool {
         true
@@ -154,13 +171,20 @@ impl Widget for HomeMenu {
     }
 
     fn render(&self, area: Rectangle, target: &mut FrameBuffer565) -> Result<(), Infallible> {
-        self.build_list().render(area, target)
+        let list = self.build_list();
+        list.render(area, target)?;
+        self.top.set(list.top_index());
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn no_passkeys() -> Rc<RefCell<Passkeys>> {
+        Rc::default()
+    }
 
     fn store_with_status(apply: impl FnOnce(&mut VaultStore)) -> Rc<RefCell<VaultStore>> {
         let store = Rc::new(RefCell::new(VaultStore::new()));
@@ -171,14 +195,14 @@ mod tests {
     #[test]
     fn is_always_focusable() {
         let store = Rc::new(RefCell::new(VaultStore::new()));
-        let menu = HomeMenu::new(store, |_| Action::None);
+        let menu = HomeMenu::new(store, no_passkeys(), |_| Action::None);
         assert!(menu.is_focusable());
     }
 
     #[test]
-    fn next_and_prev_move_selection_and_clamp_across_the_three_fixed_rows() {
+    fn next_and_prev_move_selection_and_clamp_across_the_four_fixed_rows() {
         let store = Rc::new(RefCell::new(VaultStore::new()));
-        let mut menu = HomeMenu::new(store, |_| Action::None);
+        let mut menu = HomeMenu::new(store, no_passkeys(), |_| Action::None);
 
         menu.on_intent(NavIntent::Prev); // clamp below zero
         assert_eq!(menu.selected.get(), 0);
@@ -187,18 +211,20 @@ mod tests {
         assert_eq!(menu.selected.get(), 1);
         menu.on_intent(NavIntent::Next);
         assert_eq!(menu.selected.get(), 2);
+        menu.on_intent(NavIntent::Next);
+        assert_eq!(menu.selected.get(), 3);
         menu.on_intent(NavIntent::Next); // clamp at the end
-        assert_eq!(menu.selected.get(), 2);
+        assert_eq!(menu.selected.get(), 3);
     }
 
     #[test]
     fn activating_the_selected_row_invokes_the_callback_with_its_index_not_its_label() {
         let store = Rc::new(RefCell::new(VaultStore::new()));
-        let mut menu = HomeMenu::new(store, |index| {
+        let mut menu = HomeMenu::new(store, no_passkeys(), |index| {
             assert_eq!(index, 1, "activation must route on index, not row label text");
             Action::PopView
         });
-        menu.on_intent(NavIntent::Next); // select "Pair device" (index 1)
+        menu.on_intent(NavIntent::Next); // select "Passkeys" (index 1)
         let action = menu.on_focus(FocusEvent::Activated);
         assert!(matches!(action, Action::PopView));
     }
@@ -209,7 +235,7 @@ mod tests {
         use uuid::Uuid;
 
         let store = store_with_status(|_| {}); // no sync yet
-        let menu = HomeMenu::new(Rc::clone(&store), |_| Action::None);
+        let menu = HomeMenu::new(Rc::clone(&store), no_passkeys(), |_| Action::None);
         assert_eq!(menu.vault_sublabel(), "Waiting for sync...");
 
         store.borrow_mut().apply_sync_ok(vec![]);
@@ -228,5 +254,30 @@ mod tests {
 
         store.borrow_mut().apply_sync_err("boom".to_string());
         assert_eq!(menu.vault_sublabel(), "Sync error");
+    }
+
+    #[test]
+    fn passkeys_sublabel_counts_the_passkeys_live() {
+        use crate::fido::test_support::FakeFido;
+        use crate::fido::{PasskeyInfo, Source};
+
+        let passkeys = no_passkeys();
+        let menu = HomeMenu::new(Rc::new(RefCell::new(VaultStore::new())), Rc::clone(&passkeys), |_| Action::None);
+        assert_eq!(menu.passkeys_sublabel(), "0 passkeys");
+
+        let mut fido = FakeFido::default();
+        for (count, label) in [(1, "1 passkey"), (2, "2 passkeys")] {
+            fido.0.borrow_mut().device.push(PasskeyInfo {
+                credential_id: vec![count],
+                rp_id: "example.com".to_string(),
+                user_name: None,
+                user_display_name: None,
+                source: Source::Device,
+                created_seq: u64::from(count),
+            });
+            fido.0.borrow_mut().revision += 1;
+            passkeys.borrow_mut().refresh(&mut fido);
+            assert_eq!(menu.passkeys_sublabel(), label);
+        }
     }
 }

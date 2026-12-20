@@ -796,7 +796,7 @@ def press(emu, label, *intents):
 
 def back_home(emu, depth):
     """Out of `depth` screens, then back up to Home's first row."""
-    press(emu, "back-home", *["Back"] * depth, "Prev", "Prev")
+    press(emu, "back-home", *["Back"] * depth, "Prev", "Prev", "Prev")
 
 
 # The device ignores input for 750 ms after a request screen goes away
@@ -806,7 +806,7 @@ INPUT_GUARD_SECONDS = 0.9
 
 def open_clear_all(emu, label):
     time.sleep(INPUT_GUARD_SECONDS)
-    press(emu, f"{label}-settings", "Next", "Next", "Activate")
+    press(emu, f"{label}-settings", "Next", "Next", "Next", "Activate")
     return press(emu, f"{label}-clear-confirm", "Next", "Activate")
 
 
