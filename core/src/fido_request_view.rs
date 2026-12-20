@@ -3,8 +3,9 @@
 //!
 //! - press approves (opening PIN entry first for a `needs_pin` prompt),
 //!   long-press denies, rotating picks an account;
-//! - both are ignored for [`INPUT_DELAY`] after the screen first appears, so
-//!   a press aimed at whatever was there before approves nothing;
+//! - all input is ignored for [`INPUT_DELAY`] after the screen first reaches
+//!   the display, and again after the interrupt is gone, so a press aimed at
+//!   the other screen does nothing ([`InputGuard`]);
 //! - a bar along the bottom drains; at zero the request times out.
 //!
 //! The relying party is named by its ID only. A [`Prompt`] does not even carry
@@ -38,8 +39,10 @@ use crate::pin_entry::{pin_entry_screen, PinEntryView};
 use crate::render::theme::{self, font, palette};
 use crate::render::{Action, ChromeContribution, FocusEvent, FrameBuffer565, Screen, Widget};
 
-/// How long input is ignored after a request screen first appears.
-pub const INPUT_DELAY: Duration = Duration::from_millis(600);
+/// How long input is ignored after the screen changes under the user: 600 ms to
+/// see it, plus the 150 ms release window after which `button-driver` reports a
+/// click, so no click begun before the change gets through.
+pub const INPUT_DELAY: Duration = Duration::from_millis(750);
 
 /// The full length of a countdown bar: the time a prompt, or an NFC approval
 /// waiting for its tap, lives.
@@ -53,6 +56,41 @@ const PICKER_ROW: i32 = 34;
 const PICKER_TOP: i32 = 28;
 const PICKER_ROWS: usize = 3;
 const ELLIPSIS: &str = "...";
+
+/// Ignores input from the moment an interrupt screen appears, changes or goes
+/// away until [`INPUT_DELAY`] after the new screen was flushed to the display.
+#[derive(Debug, Default)]
+pub(crate) enum InputGuard {
+    #[default]
+    Open,
+    AwaitingFlush,
+    Until(Instant),
+}
+
+impl InputGuard {
+    pub(crate) fn arm(&mut self) {
+        *self = Self::AwaitingFlush;
+    }
+
+    pub(crate) fn awaits_flush(&self) -> bool {
+        matches!(self, Self::AwaitingFlush)
+    }
+
+    /// A frame reached the display.
+    pub(crate) fn flushed(&mut self, now: Instant) {
+        if self.awaits_flush() {
+            *self = Self::Until(now + INPUT_DELAY);
+        }
+    }
+
+    pub(crate) fn blocks(&self, now: Instant) -> bool {
+        match self {
+            Self::Open => false,
+            Self::AwaitingFlush => true,
+            Self::Until(until) => now < *until,
+        }
+    }
+}
 
 /// The relying party ID as it may be shown: anything but printable ASCII
 /// becomes `?`, so no character can be dropped or pass for another (an
@@ -249,8 +287,6 @@ struct RequestView {
     selected: usize,
     /// First account row shown.
     top: usize,
-    first_shown: Option<Instant>,
-    accepts_input: bool,
     /// An approval is on its way.
     waiting: bool,
 }
@@ -262,8 +298,6 @@ impl RequestView {
             rng,
             selected: 0,
             top: 0,
-            first_shown: None,
-            accepts_input: false,
             waiting: false,
         }
     }
@@ -287,7 +321,7 @@ impl RequestView {
     }
 
     fn press(&mut self) -> Action {
-        if !self.accepts_input || self.waiting {
+        if self.waiting {
             return Action::None;
         }
         if self.prompt.needs_pin {
@@ -546,21 +580,15 @@ impl Widget for RequestView {
             NavIntent::Next => self.move_selection(true, 1),
             NavIntent::Prev => self.move_selection(false, 1),
             NavIntent::NextN(n) => self.move_selection(true, n),
-            NavIntent::Back if self.accepts_input => {
+            NavIntent::Back => {
                 return Action::Answer {
                     prompt_id: self.prompt.id,
                     answer: PromptAnswer::Deny,
                 };
             }
-            NavIntent::Back | NavIntent::Activate => {}
+            NavIntent::Activate => {}
         }
         Action::None
-    }
-
-    fn tick(&mut self, now: Instant) -> bool {
-        let first_shown = *self.first_shown.get_or_insert(now);
-        self.accepts_input = now.saturating_duration_since(first_shown) >= INPUT_DELAY;
-        false
     }
 
     fn on_fido_result(&mut self, result: Result<(), &FidoError>) -> Action {
