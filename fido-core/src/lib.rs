@@ -21,6 +21,7 @@ pub mod authenticator;
 pub mod cbor;
 pub mod credential;
 pub mod credential_set;
+pub mod ctaphid;
 mod get_assertion;
 pub mod info;
 mod make_credential;
