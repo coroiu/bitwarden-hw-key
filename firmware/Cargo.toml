@@ -93,11 +93,10 @@ usb-link-echo = []
 # `usb-link-echo` is not a meaningful configuration (mirrors those two
 # features' own "not meaningful together" notes elsewhere in this file).
 remote-verify = []
-# M3-08 spike (bead ai-bitwarden-hw-key-qqo.8), OFF by default: runs the PN532
-# as an ISO14443-4A card on its own thread, answers the FIDO SELECT and a canned
-# getInfo, logs every APDU and ramps the response delay to measure the reader's
-# per-command budget. See `src/nfc_spike.rs`.
-nfc-spike = ["dep:pn532-frame"]
+# NFC FIDO (M3-40), OFF by default until M3-43: the PN532 as an ISO14443-4A
+# card on its own thread, answering CTAP2 through `fido-core`. ISO-DEP is done
+# in firmware. See `src/nfc_task.rs`.
+nfc = ["dep:pn532-frame", "dep:iso-dep", "dep:fido-core", "dep:rand_core"]
 # Composite USB (CDC-ACM + FIDO HID) over USB-OTG, OFF by default: links the
 # `components/bhk_usb` C shim and declares it in `board::usb_otg_ffi`.
 # Nothing calls it yet.
@@ -201,8 +200,12 @@ hid-keymap = { path = "../hid-keymap" }
 # (bead ai-bitwarden-hw-key-46o.3), factored out so it's host-unit-tested
 # without a board -- see that crate's own Cargo.toml doc comment.
 vault-blob-framing = { path = "../vault-blob-framing" }
-# PN532 frame codec for `nfc-spike`.
+# For `nfc`: the PN532 frame codec, the ISO-DEP card side and the
+# authenticator (`rand_core` is its RNG seam).
 pn532-frame = { path = "../pn532-frame", optional = true }
+iso-dep = { path = "../iso-dep", optional = true }
+fido-core = { path = "../fido-core", optional = true }
+rand_core = { version = "0.6", default-features = false, optional = true }
 
 [build-dependencies]
 embuild = { version = "0.33", features = ["espidf"] }
