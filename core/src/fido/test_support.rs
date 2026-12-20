@@ -136,6 +136,8 @@ pub(crate) struct Shown {
     pub full_flushes: u32,
     pub regions: Vec<Rectangle>,
     pub power: Vec<DisplayPower>,
+    /// Every flush fails while set.
+    pub broken: bool,
 }
 
 #[derive(Clone, Default)]
@@ -148,20 +150,26 @@ fn bytes(framebuffer: &FrameBuffer565) -> Vec<u8> {
 }
 
 impl DisplaySurface for Display {
-    type Error = Infallible;
-    fn flush(&mut self, framebuffer: &FrameBuffer565) -> Result<(), Infallible> {
+    type Error = &'static str;
+    fn flush(&mut self, framebuffer: &FrameBuffer565) -> Result<(), &'static str> {
         let mut shown = self.0.borrow_mut();
+        if shown.broken {
+            return Err("broken");
+        }
         shown.full_flushes += 1;
         shown.frame = bytes(framebuffer);
         Ok(())
     }
-    fn flush_region(&mut self, framebuffer: &FrameBuffer565, region: Rectangle) -> Result<(), Infallible> {
+    fn flush_region(&mut self, framebuffer: &FrameBuffer565, region: Rectangle) -> Result<(), &'static str> {
         let mut shown = self.0.borrow_mut();
+        if shown.broken {
+            return Err("broken");
+        }
         shown.regions.push(region);
         shown.frame = bytes(framebuffer);
         Ok(())
     }
-    fn set_power(&mut self, power: DisplayPower) -> Result<(), Infallible> {
+    fn set_power(&mut self, power: DisplayPower) -> Result<(), &'static str> {
         self.0.borrow_mut().power.push(power);
         Ok(())
     }

@@ -118,7 +118,7 @@ use std::time::Duration;
 
 use crate::app::App;
 use crate::fido::{FidoLink, PendingPrompt, PromptAnswer};
-use crate::fido_request_view::{fido_request_screen, tap_again_screen};
+use crate::fido_request_view::{fido_request_screen, tap_again_screen, InputGuard};
 use crate::platform::{Clock, DisplayPower, DisplaySurface, HidLinkState, InputSource, KeyboardOutput, Platform, PowerControl, Storage};
 use crate::sync_source::SyncSource;
 use crate::vault_persistence;
@@ -473,6 +473,7 @@ pub fn run<P: Platform, S: SyncSource>(
     // the module doc's "Deep sleep" section.
     let mut deep_sleep_triggered = false;
     let mut shown: Option<Interrupt> = None;
+    let mut input_guard = InputGuard::default();
 
     platform.fido().set_vault_passkeys(&app.vault_items());
 
@@ -486,6 +487,9 @@ pub fn run<P: Platform, S: SyncSource>(
         let pending = platform.fido().pending_prompt();
         let was_shown = shown;
         if show_interrupt(app, platform.fido(), pending.as_ref(), &mut shown) {
+            input_guard.arm();
+        }
+        if input_guard.blocks(frame_start) {
             intents.clear();
         }
         if shown.is_some() || was_shown.is_some() {
@@ -525,9 +529,12 @@ pub fn run<P: Platform, S: SyncSource>(
         let deep_sleep_timeout = if idle_power_enabled { deep_sleep_timeout } else { None };
 
         if intents.is_empty() {
-            // Never sleeps while a request is waiting.
-            let idle_timeout = idle_timeout.filter(|_| shown.is_none());
-            let deep_sleep_timeout = deep_sleep_timeout.filter(|_| shown.is_none());
+            // Never sleeps while a request is waiting, nor before a changed
+            // screen is flushed: asleep, nothing flushes, and the input guard
+            // would drop the input that wakes the display.
+            let may_sleep = shown.is_none() && !input_guard.awaits_flush();
+            let idle_timeout = idle_timeout.filter(|_| may_sleep);
+            let deep_sleep_timeout = deep_sleep_timeout.filter(|_| may_sleep);
             if let Some(idle_timeout) = idle_timeout {
                 if power_state == PowerState::Active && frame_start.saturating_duration_since(last_input) >= idle_timeout {
                     match platform.display().set_power(DisplayPower::Off) {
@@ -577,9 +584,6 @@ pub fn run<P: Platform, S: SyncSource>(
                     app.mark_dirty();
                 }
                 PowerState::Active => {
-                    // Widgets that wait before accepting input learn the
-                    // time of this input, not of the previous frame.
-                    app.tick(frame_start);
                     app.handle_input(intents);
 
                     // Drain any `Action::Emit`s the just-dispatched intents
@@ -684,11 +688,15 @@ pub fn run<P: Platform, S: SyncSource>(
                 None => platform.display().flush(framebuffer),
             };
             match result {
-                Ok(()) => flush_errors.on_ok(),
+                Ok(()) => {
+                    flush_errors.on_ok();
+                    input_guard.flushed(platform.clock().now());
+                }
                 Err(error) => {
                     flush_errors.on_err(&error);
                     // A lost region would stay stale: send everything next.
-                    if region.is_some() {
+                    // So would a new screen that input still waits for.
+                    if region.is_some() || input_guard.awaits_flush() {
                         app.mark_dirty();
                     }
                 }
