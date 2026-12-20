@@ -48,7 +48,8 @@
 //! the write completing leaves the partition either fully erased (reads
 //! back as `0xFF`, `vault_blob_framing::BlobHeader::decode` correctly
 //! rejects it) or partially written (the CRC check in `get` catches it).
-//! Either way `get` returns `None`, and `bhk_core::vault_persistence::
+//! Either way [`VaultBlobStorage::scrub_if_invalid`] erases the remains at
+//! the next boot, `get` returns `None`, and `bhk_core::vault_persistence::
 //! load`'s existing graceful fallback (start empty, re-sync) takes over
 //! -- exactly the behavior Ada's design calls out as acceptable for this
 //! `PoC`, at the cost of losing whatever was persisted before the
@@ -67,11 +68,12 @@
 //! real hardware (see this bead's dispatch).
 
 use std::cell::RefCell;
+use std::time::Instant;
 
 use bhk_core::platform::Storage;
 use esp_idf_svc::partition::EspPartition;
 use esp_idf_svc::sys::EspError;
-use vault_blob_framing::{encode_blob, erase_for_rewrite, validate_payload, BlobHeader, Flash, HEADER_LEN};
+use vault_blob_framing::{encode_blob, erase_for_rewrite, read_blob, scrub_if_invalid, Flash, Scrub, HEADER_LEN};
 
 /// Errors from [`VaultBlobStorage::new`]/[`VaultBlobStorage::set`]/
 /// [`VaultBlobStorage::remove`]. `Storage::get` can't report errors (the
@@ -162,9 +164,22 @@ impl VaultBlobStorage {
     fn usable_capacity(&self) -> usize {
         self.capacity.saturating_sub(HEADER_LEN)
     }
+
+    /// Erases whatever an interrupted save or removal left in the partition
+    /// if it holds no valid blob (see [`scrub_if_invalid`]). Meant to run
+    /// once at boot. With no valid blob this reads the whole partition.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultBlobStorageError::Esp`] if a read or erase fails. A
+    /// failure to read the blob itself erases nothing.
+    pub fn scrub_if_invalid(&mut self) -> Result<Scrub, VaultBlobStorageError> {
+        let partition = self.partition.get_mut();
+        Ok(scrub_if_invalid(&mut PartitionFlash { partition, capacity: self.capacity })?)
+    }
 }
 
-/// [`Flash`] over the `vault` partition, for [`erase_for_rewrite`].
+/// [`Flash`] over the `vault` partition.
 struct PartitionFlash<'a> {
     partition: &'a mut EspPartition,
     capacity: usize,
@@ -204,37 +219,13 @@ impl Storage for VaultBlobStorage {
         let _ = key;
         let mut partition = self.partition.borrow_mut();
 
-        let mut header_bytes = [0u8; HEADER_LEN];
-        if let Err(e) = partition.read(0, &mut header_bytes) {
-            log::warn!("VaultBlobStorage::get: header read failed: {e:?}");
-            return None;
+        match read_blob(&mut PartitionFlash { partition: &mut partition, capacity: self.capacity }) {
+            Ok(payload) => payload,
+            Err(e) => {
+                log::warn!("VaultBlobStorage::get: read failed: {e:?}");
+                None
+            }
         }
-
-        let header = BlobHeader::decode(&header_bytes)?;
-
-        let len = header.len as usize;
-        if len > self.usable_capacity() {
-            log::warn!(
-                "VaultBlobStorage::get: header claims a {len}-byte payload, exceeding the partition's {}-byte usable capacity -- treating as corrupt",
-                self.usable_capacity()
-            );
-            return None;
-        }
-
-        let mut payload = vec![0u8; len];
-        if let Err(e) = partition.read(HEADER_LEN, &mut payload) {
-            log::warn!("VaultBlobStorage::get: payload read failed: {e:?}");
-            return None;
-        }
-
-        if !validate_payload(&header, &payload) {
-            log::warn!(
-                "VaultBlobStorage::get: payload failed length/CRC validation (corrupt or partial write) -- treating as absent"
-            );
-            return None;
-        }
-
-        Some(payload)
     }
 
     /// Ignores `key` -- see this module's doc comment ("Single-blob
@@ -270,8 +261,10 @@ impl Storage for VaultBlobStorage {
 
         let mut partition = self.partition.borrow_mut();
 
+        let started = Instant::now();
         erase_for_rewrite(&mut PartitionFlash { partition: &mut partition, capacity: self.capacity }, framed.len())?;
         partition.write(0, &framed)?;
+        log::info!("VaultBlobStorage::set: wrote {} bytes in {} ms", framed.len(), started.elapsed().as_millis());
 
         Ok(())
     }
