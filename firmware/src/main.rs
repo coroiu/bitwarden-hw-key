@@ -44,6 +44,8 @@
 //! per-adapter unverified assumptions.
 
 mod board;
+#[cfg(all(feature = "nfc-spike", not(feature = "usb-link-echo")))]
+mod nfc_spike;
 
 // `SyncSource`: needed whenever `usb-link-echo` is off (the default
 // `main`'s call to `SerialSyncSource::sync()` -- the trait must be in
@@ -478,6 +480,8 @@ fn main() -> Result<(), EspError> {
     let (boot_report, safe_requested) = boot_guard::init();
 
     let peripherals = BoardPeripherals::take()?;
+    #[cfg(feature = "nfc-spike")]
+    let mut peripherals = peripherals;
 
     // Before the first `log::` call: see `install_framed_log`.
     let shared_usb_link = install_framed_log(peripherals.usb_serial, peripherals.usb_d_minus, peripherals.usb_d_plus);
@@ -490,6 +494,11 @@ fn main() -> Result<(), EspError> {
     );
     boot_guard::clear_crash_count_when_stable();
 
+    // Probes the PN532 with GPIO15 still low, so it has to run before the
+    // display takes that pin and raises it.
+    #[cfg(feature = "nfc-spike")]
+    let nfc = nfc_spike::prepare(peripherals.nfc, &mut peripherals.peripheral_power_on);
+
     let display = St7789Surface::new(
         peripherals.lcd_spi,
         peripherals.lcd_sclk,
@@ -500,6 +509,9 @@ fn main() -> Result<(), EspError> {
         peripherals.peripheral_power_on,
     )
     .expect("failed to initialize the ST7789 display");
+
+    #[cfg(feature = "nfc-spike")]
+    nfc_spike::spawn(nfc);
 
     let input = RotaryEncoderInput::new(peripherals.encoder_pin_a, peripherals.encoder_pin_b, peripherals.encoder_button)?;
 

@@ -1,0 +1,437 @@
+//! M3-08 spike (bead ai-bitwarden-hw-key-qqo.8, feature `nfc-spike`): the
+//! PN532 as an ISO14443-4A card. Answers the FIDO SELECT and a canned getInfo,
+//! logs every APDU, and delays the FIDO responses in growing 100 ms steps to
+//! find how long the reader waits for one.
+//!
+//! Throwaway: M3-40 replaces it with `board::nfc_pn532`.
+
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use esp_idf_hal::delay::{Ets, FreeRtos, TickType};
+use esp_idf_hal::gpio::{AnyIOPin, AnyOutputPin, Input, Output, PinDriver, Pull};
+use esp_idf_hal::i2c::{I2cConfig, I2cDriver};
+use esp_idf_hal::units::Hertz;
+
+use crate::board::board_config::NfcPeripherals;
+
+const ADDRESS: u8 = 0x24;
+const I2C_TIMEOUT_MS: u64 = 100;
+const READY: u8 = 0x01;
+
+/// Longest response read: an extended `TgGetData` frame plus the ready byte.
+const READ_BUF: usize = 1 + pn532_frame::MAX_PAYLOAD + pn532_frame::OVERHEAD;
+
+const DELAY_STEP_MS: u64 = 100;
+const DELAY_MAX_MS: u64 = 3000;
+
+const FIDO_AID: [u8; 8] = [0xA0, 0x00, 0x00, 0x06, 0x47, 0x2F, 0x00, 0x01];
+
+/// CTAP2 status OK plus `fido_core::info::get_info(true)`.
+const GET_INFO: &[u8] = b"\x00\xA6\x01\x81\x68FIDO_2_0\
+\x03\x50\x4f\xba\x3e\x7d\x23\xee\x47\x7f\xb6\x3e\x3e\xbd\xd4\xbf\x11\x28\
+\x04\xA4\x62rk\xF5\x62up\xF5\x62uv\xF5\x64plat\xF4\
+\x05\x19\x04\xB0\x09\x82\x63usb\x63nfc\x0A\x81\xA2\x63alg\x26\x64type\x6Apublic-key";
+
+pub struct Nfc {
+    pn532: Pn532,
+    /// What the probe with GPIO15 low saw.
+    unpowered_probe: String,
+}
+
+struct Pn532 {
+    /// Behind a mutex from the start: BQ27220 and BQ25896 share the bus.
+    bus: Arc<Mutex<I2cDriver<'static>>>,
+    reset: PinDriver<'static, AnyOutputPin, Output>,
+    irq: PinDriver<'static, AnyIOPin, Input>,
+    /// How often IRQ was low / high when the status byte said "ready".
+    irq_low: u32,
+    irq_high: u32,
+}
+
+/// Sets up the bus and probes the PN532 while GPIO15 (peripheral power) is
+/// driven low. The pin is released again on return.
+pub fn prepare(p: NfcPeripherals, power: &mut AnyOutputPin) -> Nfc {
+    let config = I2cConfig::new()
+        .baudrate(Hertz(100_000))
+        .sda_enable_pullup(true)
+        .scl_enable_pullup(true);
+    let bus = I2cDriver::new(p.i2c, p.sda, p.scl, &config).expect("nfc: I2C0 init failed");
+    let mut irq = PinDriver::input(AnyIOPin::from(p.irq)).expect("nfc: IRQ pin");
+    irq.set_pull(Pull::Up).expect("nfc: IRQ pull-up");
+    let mut pn532 = Pn532 {
+        bus: Arc::new(Mutex::new(bus)),
+        reset: PinDriver::output(AnyOutputPin::from(p.reset)).expect("nfc: reset pin"),
+        irq,
+        irq_low: 0,
+        irq_high: 0,
+    };
+
+    let mut gpio15 = PinDriver::output(power).expect("nfc: GPIO15");
+    gpio15.set_low().expect("nfc: GPIO15 low");
+    FreeRtos::delay_ms(1000);
+    pn532.reset();
+    let unpowered_probe = format!("{:x?}", pn532.firmware_version());
+    drop(gpio15);
+
+    Nfc { pn532, unpowered_probe }
+}
+
+/// Runs the card loop on its own thread. Call once GPIO15 is high.
+pub fn spawn(nfc: Nfc) {
+    std::thread::Builder::new()
+        .name("nfc-spike".into())
+        .stack_size(16 * 1024)
+        .spawn(move || Card::new(nfc).run())
+        .expect("nfc: failed to spawn the thread");
+}
+
+impl Pn532 {
+    fn reset(&mut self) {
+        let _ = self.reset.set_low();
+        FreeRtos::delay_ms(100);
+        let _ = self.reset.set_high();
+        FreeRtos::delay_ms(100);
+    }
+
+    fn write(&self, bytes: &[u8]) -> Result<(), String> {
+        let mut bus = self.bus.lock().unwrap_or_else(PoisonError::into_inner);
+        bus.write(ADDRESS, bytes, TickType::new_millis(I2C_TIMEOUT_MS).ticks())
+            .map_err(|e| format!("I2C write: {e}"))
+    }
+
+    fn read(&self, buf: &mut [u8]) -> Result<(), String> {
+        let mut bus = self.bus.lock().unwrap_or_else(PoisonError::into_inner);
+        bus.read(ADDRESS, buf, TickType::new_millis(I2C_TIMEOUT_MS).ticks())
+            .map_err(|e| format!("I2C read: {e}"))
+    }
+
+    /// Polls the ready byte. `None` waits forever.
+    fn wait_ready(&mut self, timeout: Option<Duration>) -> Result<(), String> {
+        let start = Instant::now();
+        loop {
+            let mut status = [0];
+            let irq_low = self.irq.is_low();
+            // The PN532 may NAK while it is busy.
+            if self.read(&mut status).is_ok() && status[0] == READY {
+                if irq_low {
+                    self.irq_low += 1;
+                } else {
+                    self.irq_high += 1;
+                }
+                return Ok(());
+            }
+            let waited = start.elapsed();
+            if timeout.is_some_and(|limit| waited > limit) {
+                return Err("not ready in time".into());
+            }
+            if waited < Duration::from_millis(100) {
+                Ets::delay_ms(1);
+            } else {
+                FreeRtos::delay_ms(10);
+            }
+        }
+    }
+
+    /// Sends `command`, waits for the ACK and the response, and returns the
+    /// response data (without the response code).
+    fn command(&mut self, command: &[u8], reply_len: usize, timeout: Option<Duration>) -> Result<Vec<u8>, String> {
+        let frame = pn532_frame::encode(command).map_err(|e| format!("encode: {e:?}"))?;
+        self.write(&frame)?;
+        self.wait_ready(Some(Duration::from_millis(100)))?;
+        let mut ack = [0; 1 + pn532_frame::ACK.len()];
+        self.read(&mut ack)?;
+        if ack[1..] != pn532_frame::ACK {
+            return Err(format!("bad ACK {ack:02x?}"));
+        }
+        if let Err(e) = self.wait_ready(timeout) {
+            // Abort, so the next command is not ignored.
+            let _ = self.write(&pn532_frame::ACK);
+            return Err(e);
+        }
+        let mut buf = [0; READ_BUF];
+        let len = (1 + reply_len + pn532_frame::OVERHEAD).min(READ_BUF);
+        self.read(&mut buf[..len])?;
+        let reply = pn532_frame::decode(&buf[1..len]).map_err(|e| format!("decode: {e:?}"))?;
+        match reply.split_first() {
+            Some((&code, data)) if code == command[0] + 1 => Ok(data.to_vec()),
+            _ => Err(format!("unexpected response {reply:02x?}")),
+        }
+    }
+
+    /// `[IC, Ver, Rev, Support]`; retried because the first command after a
+    /// reset may only wake the chip.
+    fn firmware_version(&mut self) -> Result<Vec<u8>, String> {
+        let mut last = Err(String::new());
+        for _ in 0..3 {
+            last = self.command(&[0x02], 8, Some(Duration::from_millis(200)));
+            if last.is_ok() {
+                break;
+            }
+        }
+        last
+    }
+
+    fn init(&mut self) -> Result<Vec<u8>, String> {
+        self.reset();
+        let version = self.firmware_version()?;
+        let short = Some(Duration::from_millis(200));
+        // SAMConfiguration: normal mode, 1 s virtual-card timeout, drive IRQ.
+        self.command(&[0x14, 0x01, 0x14, 0x01], 2, short)?;
+        // SetParameters: automatic ATR_RES and ISO14443-4 PICC emulation.
+        self.command(&[0x12, 0x24], 2, short)?;
+        Ok(version)
+    }
+
+    /// `TgInitAsTarget`, passive and PICC only. Blocks until a reader selects us.
+    fn target_init(&mut self) -> Result<Vec<u8>, String> {
+        let mut command = vec![0x8C, 0x05];
+        command.extend_from_slice(&[0x04, 0x00, 0x12, 0x34, 0x56, 0x20]); // SENS_RES, NFCID1t, SEL_RES
+        command.extend_from_slice(&[0; 18]); // FeliCa parameters
+        command.extend_from_slice(&[0; 10]); // NFCID3t
+        command.extend_from_slice(&[0, 0]); // no general or historical bytes
+        self.command(&command, 64, None)
+    }
+}
+
+/// Delay ramp: every FIDO response is held for `delay_ms`; a further command
+/// from the reader proves the previous one arrived in time.
+#[derive(Default)]
+struct Ramp {
+    delay_ms: u64,
+    fails_here: u32,
+    last_ok_ms: Option<u64>,
+    done: bool,
+}
+
+struct Card {
+    nfc: Nfc,
+    ramp: Ramp,
+    start: Instant,
+    activations: u32,
+    /// Lines held back until the response is on its way.
+    lines: Vec<String>,
+}
+
+/// One activation: from `TgInitAsTarget` returning until release.
+#[derive(Default)]
+struct Session {
+    /// FIDO command awaiting proof that its response arrived.
+    unconfirmed: Option<&'static str>,
+    /// Command chaining buffer (CLA bit 0x10).
+    chain: Vec<u8>,
+    saw_get_info: bool,
+    confirmed_after_get_info: bool,
+}
+
+impl Card {
+    fn new(nfc: Nfc) -> Self {
+        Self { nfc, ramp: Ramp::default(), start: Instant::now(), activations: 0, lines: Vec::new() }
+    }
+
+    fn note(&mut self, line: String) {
+        self.lines.push(format!("t={}ms {line}", self.start.elapsed().as_millis()));
+    }
+
+    fn note_bytes(&mut self, label: &str, bytes: &[u8]) {
+        self.note(format!("{label} len={}", bytes.len()));
+        for (i, chunk) in bytes.chunks(32).enumerate() {
+            let hex: String = chunk.iter().map(|b| format!("{b:02x}")).collect();
+            self.lines.push(format!("  {:04x} {hex}", i * 32));
+        }
+    }
+
+    fn flush(&mut self) {
+        for line in self.lines.drain(..) {
+            log::info!("nfc: {line}");
+        }
+    }
+
+    fn run(mut self) -> ! {
+        let mut version = loop {
+            match self.nfc.pn532.init() {
+                Ok(version) => break version,
+                Err(e) => {
+                    log::error!("nfc: init failed: {e} (GPIO15-low probe: {})", self.nfc.unpowered_probe);
+                    FreeRtos::delay_ms(2000);
+                }
+            }
+        };
+
+        loop {
+            log::info!(
+                "nfc: waiting for a reader; PN532 IC=0x{:02x} fw={}.{} support=0x{:02x}; GPIO15-low probe: {}; IRQ at ready low={} high={}; delay={}ms",
+                version[0],
+                version[1],
+                version[2],
+                version[3],
+                self.nfc.unpowered_probe,
+                self.nfc.pn532.irq_low,
+                self.nfc.pn532.irq_high,
+                self.ramp.delay_ms,
+            );
+            match self.nfc.pn532.target_init() {
+                Ok(activation) => {
+                    self.activations += 1;
+                    self.note_bytes(&format!("ACTIVATED #{} mode+initiator", self.activations), &activation);
+                    self.session();
+                }
+                Err(e) => {
+                    log::error!("nfc: TgInitAsTarget: {e}");
+                    loop {
+                        FreeRtos::delay_ms(500);
+                        match self.nfc.pn532.init() {
+                            Ok(v) => {
+                                version = v;
+                                break;
+                            }
+                            Err(e) => log::error!("nfc: re-init failed: {e}"),
+                        }
+                    }
+                }
+            }
+            self.flush();
+        }
+    }
+
+    fn session(&mut self) {
+        let mut session = Session::default();
+        let end = loop {
+            self.flush();
+            let (apdu, received) = match self.receive() {
+                Ok(apdu) => apdu,
+                Err(e) => break e,
+            };
+            if let Some(previous) = session.unconfirmed.take() {
+                session.confirmed_after_get_info |= session.saw_get_info;
+                self.note(format!("CONFIRMED response to {previous} at delay={}ms", self.ramp.delay_ms));
+            }
+            self.note_bytes("C-APDU", &apdu);
+
+            let (response, fido) = answer(&mut session, &apdu);
+            let delay = if fido.is_some() { self.ramp.delay_ms } else { 0 };
+            if delay > 0 {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            let sent = self.send(&response);
+            self.note_bytes(
+                &format!("R-APDU delay={delay}ms get-data-to-set-data={}ms", received.elapsed().as_millis()),
+                &response,
+            );
+            session.unconfirmed = fido;
+            if let Err(e) = sent {
+                break e;
+            }
+        };
+        self.note(format!("session end: {end}"));
+        self.judge(&session);
+    }
+
+    /// Updates the ramp once a session is over.
+    fn judge(&mut self, session: &Session) {
+        if self.ramp.done {
+            return;
+        }
+        let delay = self.ramp.delay_ms;
+        if let Some(command) = session.unconfirmed {
+            self.ramp.fails_here += 1;
+            self.note(format!("TRIAL delay={delay}ms DROP after {command} (fail {} at this delay)", self.ramp.fails_here));
+            if self.ramp.fails_here >= 3 {
+                self.ramp.done = true;
+                self.ramp.delay_ms = 0;
+                self.note(format!("TIMING RESULT last_ok={:?}ms first_fail={delay}ms", self.ramp.last_ok_ms));
+            }
+        } else if session.confirmed_after_get_info {
+            self.note(format!("TRIAL delay={delay}ms OK"));
+            self.ramp.fails_here = 0;
+            self.ramp.last_ok_ms = Some(delay);
+            if delay >= DELAY_MAX_MS {
+                self.ramp.done = true;
+                self.ramp.delay_ms = 0;
+                self.note(format!("TIMING RESULT last_ok={delay}ms first_fail=none"));
+            } else {
+                self.ramp.delay_ms += DELAY_STEP_MS;
+            }
+        }
+    }
+
+    /// The next command APDU (joining PN532 "more information" pieces) and when
+    /// the last `TgGetData` returned.
+    fn receive(&mut self) -> Result<(Vec<u8>, Instant), String> {
+        let mut apdu = Vec::new();
+        loop {
+            let data = self
+                .nfc
+                .pn532
+                .command(&[0x86], pn532_frame::MAX_PAYLOAD, Some(Duration::from_secs(5)))?;
+            let received = Instant::now();
+            let Some((&status, rest)) = data.split_first() else {
+                return Err("empty TgGetData".into());
+            };
+            if status & 0x3F != 0 {
+                return Err(format!("TgGetData status 0x{status:02x}"));
+            }
+            apdu.extend_from_slice(rest);
+            if status & 0x40 == 0 {
+                return Ok((apdu, received));
+            }
+        }
+    }
+
+    fn send(&mut self, response: &[u8]) -> Result<(), String> {
+        let mut command = vec![0x8E];
+        command.extend_from_slice(response);
+        let data = self.nfc.pn532.command(&command, 2, Some(Duration::from_secs(2)))?;
+        match data.first() {
+            Some(0) => Ok(()),
+            other => Err(format!("TgSetData status {other:02x?}")),
+        }
+    }
+}
+
+/// The data field of a short or extended command APDU.
+fn apdu_data(apdu: &[u8]) -> &[u8] {
+    match apdu.get(4..) {
+        Some([0, high, low, rest @ ..]) if !rest.is_empty() => {
+            let len = usize::from(u16::from_be_bytes([*high, *low]));
+            &rest[..len.min(rest.len())]
+        }
+        Some([len, rest @ ..]) => &rest[..usize::from(*len).min(rest.len())],
+        _ => &[],
+    }
+}
+
+fn status(data: &[u8], sw: u16) -> Vec<u8> {
+    let mut response = data.to_vec();
+    response.extend_from_slice(&sw.to_be_bytes());
+    response
+}
+
+/// The response APDU, plus the command's name if the response is a FIDO one.
+fn answer(session: &mut Session, apdu: &[u8]) -> (Vec<u8>, Option<&'static str>) {
+    let &[cla, ins, p1, ..] = apdu else {
+        return (status(&[], 0x6700), None);
+    };
+    match (cla & !0x10, ins) {
+        (0x00, 0xA4) if p1 == 0x04 && apdu_data(apdu) == FIDO_AID => (status(b"FIDO_2_0", 0x9000), Some("SELECT")),
+        (0x00, 0xA4) => (status(&[], 0x6A82), None),
+        (0x80, 0x10) => {
+            session.chain.extend_from_slice(apdu_data(apdu));
+            if cla & 0x10 != 0 {
+                return (status(&[], 0x9000), None);
+            }
+            let message = std::mem::take(&mut session.chain);
+            match message.first() {
+                Some(0x04) => {
+                    session.saw_get_info = true;
+                    (status(GET_INFO, 0x9000), Some("getInfo"))
+                }
+                // makeCredential / getAssertion: CTAP2_ERR_OPERATION_DENIED, the
+                // two-tap "not approved" candidate.
+                Some(0x01 | 0x02) => (status(&[0x27], 0x9000), None),
+                _ => (status(&[0x01], 0x9000), None),
+            }
+        }
+        _ => (status(&[], 0x6D00), None),
+    }
+}

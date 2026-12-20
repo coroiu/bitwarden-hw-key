@@ -93,6 +93,11 @@ usb-link-echo = []
 # `usb-link-echo` is not a meaningful configuration (mirrors those two
 # features' own "not meaningful together" notes elsewhere in this file).
 remote-verify = []
+# M3-08 spike (bead ai-bitwarden-hw-key-qqo.8), OFF by default: runs the PN532
+# as an ISO14443-4A card on its own thread, answers the FIDO SELECT and a canned
+# getInfo, logs every APDU and ramps the response delay to measure the reader's
+# per-command budget. See `src/nfc_spike.rs`.
+nfc-spike = ["dep:pn532-frame"]
 
 [dependencies]
 bhk-core = { path = "../core" }
@@ -184,6 +189,8 @@ hid-keymap = { path = "../hid-keymap" }
 # (bead ai-bitwarden-hw-key-46o.3), factored out so it's host-unit-tested
 # without a board -- see that crate's own Cargo.toml doc comment.
 vault-blob-framing = { path = "../vault-blob-framing" }
+# PN532 frame codec for `nfc-spike`.
+pn532-frame = { path = "../pn532-frame", optional = true }
 
 [build-dependencies]
 embuild = { version = "0.33", features = ["espidf"] }
