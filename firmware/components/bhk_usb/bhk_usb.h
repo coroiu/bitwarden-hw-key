@@ -29,6 +29,18 @@ bool bhk_usb_suspended(void);
 // Number of USB bus resets seen since bhk_usb_start.
 uint32_t bhk_usb_bus_reset_count(void);
 
+// Asks the TinyUSB task for a sign of life, at most once a second and with at
+// most one question outstanding. Call from one thread only. It can block if
+// that task is stuck and its event queue full.
+void bhk_usb_task_ping(void);
+
+// Number of pings the TinyUSB task has answered since bhk_usb_start.
+uint32_t bhk_usb_task_beats(void);
+
+// True once the host has set the CDC port to 1200 baud, the request to restart
+// in safe mode.
+bool bhk_usb_safe_mode_touched(void);
+
 // Non-blocking read from the CDC interface. Returns the number of bytes read.
 size_t bhk_usb_cdc_read(uint8_t *buf, size_t len);
 

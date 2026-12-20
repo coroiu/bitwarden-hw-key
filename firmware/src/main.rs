@@ -19,7 +19,9 @@
 //! handle) is what `bhk_core::run` polls each frame -- see this module's
 //! `main` for the wiring. The same RX thread also answers `Reboot` (see
 //! `board::reboot`), so `devctl` can reflash every build but the
-//! `usb-link-echo` harness. Until a sync actually lands, the vault is
+//! `usb-link-echo` harness. With `usb-otg` (on by default) the same link moves
+//! from USB-Serial-JTAG to the composite device's CDC interface once board
+//! init is done, see `board::usb_composite`. Until a sync actually lands, the vault is
 //! honestly empty (the render pipeline stays real, the M0
 //! "empty-but-real" shell), not fake placeholder data.
 //!
@@ -582,17 +584,18 @@ fn main() -> Result<(), EspError> {
     // implemented by esp-idf-sys might not link properly. See https://github.com/esp-rs/esp-idf-template/issues/71
     esp_idf_svc::sys::link_patches();
 
+    // First: the OTG pin routing survives panics and `esp_restart`. Hand the PHY
+    // back before anything can fail, so the console and espflash work during
+    // init.
+    #[cfg(feature = "usb-otg")]
+    board::usb_otg_ffi::stop_to_jtag();
+
     // Before anything installs the GPIO interrupt service.
     board::board_config::disable_stale_interrupts();
 
     // Before anything that can panic, so a crash during init is counted and
     // its message kept.
     let (boot_report, safe_requested) = boot_guard::init();
-
-    // The OTG pin routing survives panics and `esp_restart`: hand the PHY back
-    // before anything can fail, so the console and espflash work during init.
-    #[cfg(feature = "usb-otg")]
-    board::usb_otg_ffi::stop_to_jtag();
 
     let peripherals = BoardPeripherals::take()?;
     // Before the first `log::` call: see `install_framed_log`.

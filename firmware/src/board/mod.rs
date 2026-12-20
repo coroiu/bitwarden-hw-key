@@ -69,7 +69,7 @@ pub mod remote_verify;
 pub mod rotary_input;
 pub mod st7789_surface;
 // Composite USB shim declarations (bead ai-bitwarden-hw-key-qqo.6), only
-// under the off-by-default `usb-otg` feature.
+// with the `usb-otg` feature (on by default).
 #[cfg(all(feature = "usb-otg", not(feature = "usb-link-echo")))]
 pub mod usb_otg_ffi;
 #[cfg(all(feature = "usb-otg", not(feature = "usb-link-echo")))]
