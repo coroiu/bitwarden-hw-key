@@ -206,20 +206,23 @@ impl Pn532 {
         Ok(version)
     }
 
-    /// Coupling diagnostic: acts as the reader for one poll and lists an
-    /// ISO14443A card (a phone with card emulation answers), then drops the
-    /// field again.
-    fn probe_as_reader(&mut self) -> String {
+    /// Reader check from a clean reset, the way `LilyGo`'s `test_pn532` does
+    /// it (`SAMConfiguration`, then `InListPassiveTarget`; no `SetParameters`):
+    /// lists an ISO14443A card held to the antenna.
+    fn card_check(&mut self) -> String {
         let short = Some(Duration::from_millis(500));
-        // MaxRetries: ATR_RES default, PSL default, passive activation retried until the timeout.
-        let _ = self.command(&[0x32, 0x05, 0xFF, 0x01, 0xFF], 2, short);
-        let found = self.command(&[0x4A, 0x01, 0x00], 64, Some(Duration::from_secs(2)));
+        self.reset();
+        let ready = self
+            .firmware_version()
+            .and_then(|_| self.command(&[0x14, 0x01, 0x14, 0x01], 2, short));
+        if let Err(e) = ready {
+            return format!("setup failed: {e}");
+        }
+        let found = self.command(&[0x4A, 0x01, 0x00], 64, Some(Duration::from_secs(3)));
         // NbTg, Tg, SENS_RES, SEL_RES: the card's id stays out of the log.
         let found = found.map(|data| data[..data.len().min(5)].to_vec());
         // Err is 0x2D after an over-current switched the field off.
         let general = self.command(&[0x04], 16, short);
-        // RFConfiguration: field off.
-        let _ = self.command(&[0x32, 0x01, 0x00], 2, short);
         format!("{found:02x?}, GetGeneralStatus: {general:02x?}")
     }
 
@@ -250,26 +253,6 @@ impl Pn532 {
         }
         let _ = self.command(&[0x32, 0x01, 0x00], 2, short);
         report
-    }
-
-    /// Coupling diagnostic: how often the CIU detects an external field
-    /// (`CIU_Status1.RFOn`) while we are silent, over three seconds.
-    fn watch_field(&mut self) -> String {
-        let start = Instant::now();
-        let (mut samples, mut on, mut bursts, mut was_on) = (0u32, 0u32, 0u32, false);
-        while start.elapsed() < Duration::from_secs(3) {
-            match self.command(&[0x06, 0x63, 0x37], 8, Some(Duration::from_millis(200))) {
-                Ok(value) => {
-                    let detected = value.first().is_some_and(|status| status & 0x04 != 0);
-                    samples += 1;
-                    on += u32::from(detected);
-                    bursts += u32::from(detected && !was_on);
-                    was_on = detected;
-                }
-                Err(e) => return format!("ReadRegister failed: {e}"),
-            }
-        }
-        format!("external field in {on}/{samples} samples, {bursts} burst(s)")
     }
 
     /// `TgInitAsTarget`, passive and PICC only. Waits [`TARGET_WAIT`] for a reader.
@@ -351,6 +334,12 @@ impl Card {
             }
         };
 
+        log::info!("nfc: antenna self test:{}", self.nfc.pn532.antenna_test());
+        log::info!("nfc: card check, InListPassiveTarget: {}", self.nfc.pn532.card_check());
+        if let Err(e) = self.nfc.pn532.init() {
+            log::error!("nfc: re-init failed: {e}");
+        }
+
         loop {
             log::info!(
                 "nfc: waiting for a reader; stack headroom={}; PN532 IC=0x{:02x} fw={}.{} support=0x{:02x}; GPIO15-low probe: {}; IRQ at ready low={} high={}; delay={}ms",
@@ -372,11 +361,12 @@ impl Card {
                     self.session();
                 }
                 Err(e) if e == NOT_READY => {
-                    let probe = self.nfc.pn532.probe_as_reader();
-                    log::info!("nfc: no reader in {TARGET_WAIT:?}; probing as reader, InListPassiveTarget: {probe}");
-                    let field = self.nfc.pn532.watch_field();
-                    log::info!("nfc: {field}");
-                    log::info!("nfc: antenna self test:{}", self.nfc.pn532.antenna_test());
+                    log::info!("nfc: no reader in {TARGET_WAIT:?}");
+                    let card = self.nfc.pn532.card_check();
+                    log::info!("nfc: card check, InListPassiveTarget: {card}");
+                    if let Err(e) = self.nfc.pn532.init() {
+                        log::error!("nfc: re-init failed: {e}");
+                    }
                 }
                 Err(e) => {
                     log::error!("nfc: TgInitAsTarget: {e}");
