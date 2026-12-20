@@ -3,7 +3,8 @@
 //! `ai-bitwarden-hw-key-46o.3`). No `esp` dependency, no I/O of its own
 //! (flash is reached only through the [`Flash`] trait) -- this crate
 //! decides what to erase so no earlier blob survives
-//! ([`erase_for_rewrite`]), turns a payload `&[u8]` into the bytes that belong at the front of
+//! ([`erase_for_rewrite`], and [`scrub_if_invalid`] for what an interrupted
+//! save or clear left behind), turns a payload `&[u8]` into the bytes that belong at the front of
 //! the `vault` partition, and validates what a caller read back off real
 //! (possibly corrupt, possibly partially-written) flash. See the crate's
 //! `Cargo.toml` doc comment for why this split exists (host-testability).
@@ -190,6 +191,59 @@ pub trait Flash {
     fn erase(&mut self, offset: usize, len: usize) -> Result<(), Self::Error>;
 }
 
+/// Reads the blob at the start of `flash`. `Ok(None)` means the region was
+/// read successfully and holds no valid blob (blank, unknown magic or
+/// [`VERSION`], impossible length, or CRC mismatch).
+///
+/// # Errors
+///
+/// Returns the first error reported by `flash`. That says nothing about
+/// whether the blob is valid.
+pub fn read_blob<F: Flash>(flash: &mut F) -> Result<Option<Vec<u8>>, F::Error> {
+    let mut header_bytes = [0u8; HEADER_LEN];
+    flash.read(0, &mut header_bytes)?;
+    let Some(header) = BlobHeader::decode(&header_bytes) else {
+        return Ok(None);
+    };
+
+    let len = header.len as usize;
+    if len > flash.capacity().saturating_sub(HEADER_LEN) {
+        return Ok(None);
+    }
+
+    let mut payload = vec![0u8; len];
+    flash.read(HEADER_LEN, &mut payload)?;
+    Ok(validate_payload(&header, &payload).then_some(payload))
+}
+
+/// What [`scrub_if_invalid`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scrub {
+    /// A valid blob is stored; nothing was erased.
+    Kept,
+    /// There is no valid blob; the whole region is now blank.
+    Blank,
+}
+
+/// Erases every non-blank block if `flash` holds no valid blob (as judged by
+/// [`read_blob`]), so that plaintext left by an interrupted save or removal
+/// does not stay in flash while the store reads as empty.
+///
+/// A blob of an unknown [`VERSION`] counts as invalid. A future format bump
+/// must take that into account.
+///
+/// # Errors
+///
+/// Returns the first error reported by `flash`. If it came from reading the
+/// blob, nothing has been erased: an unreadable blob may well be valid.
+pub fn scrub_if_invalid<F: Flash>(flash: &mut F) -> Result<Scrub, F::Error> {
+    if read_blob(flash)?.is_some() {
+        return Ok(Scrub::Kept);
+    }
+    erase_for_rewrite(flash, 0)?;
+    Ok(Scrub::Blank)
+}
+
 /// Prepares `flash` for a blob of `write_len` bytes at offset 0 (`0` to
 /// just remove the current blob), so that once those bytes are written no
 /// byte of any earlier blob remains anywhere in the region.
@@ -235,7 +289,10 @@ pub fn erase_for_rewrite<F: Flash>(flash: &mut F, write_len: usize) -> Result<()
 
 #[cfg(test)]
 mod tests {
-    use super::{crc32, encode_blob, erase_for_rewrite, validate_payload, BlobHeader, Flash, HEADER_LEN, MAGIC, VERSION};
+    use super::{
+        crc32, encode_blob, erase_for_rewrite, read_blob, scrub_if_invalid, validate_payload, BlobHeader, Flash, Scrub, HEADER_LEN, MAGIC,
+        VERSION,
+    };
 
     #[test]
     fn crc32_matches_known_vector() {
@@ -345,11 +402,16 @@ mod tests {
     struct FakeFlash {
         bytes: Vec<u8>,
         erases: Vec<(usize, usize)>,
+        /// Any read touching this offset fails.
+        bad_offset: Option<usize>,
     }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct ReadError;
 
     impl FakeFlash {
         fn blank() -> Self {
-            Self { bytes: vec![0xFF; BLOCK * BLOCKS], erases: Vec::new() }
+            Self { bytes: vec![0xFF; BLOCK * BLOCKS], erases: Vec::new(), bad_offset: None }
         }
 
         /// Erase-then-write, as the firmware adapter does.
@@ -378,7 +440,7 @@ mod tests {
     }
 
     impl Flash for FakeFlash {
-        type Error = std::convert::Infallible;
+        type Error = ReadError;
 
         fn capacity(&self) -> usize {
             self.bytes.len()
@@ -389,6 +451,9 @@ mod tests {
         }
 
         fn read(&mut self, offset: usize, buf: &mut [u8]) -> Result<(), Self::Error> {
+            if self.bad_offset.is_some_and(|bad| (offset..offset + buf.len()).contains(&bad)) {
+                return Err(ReadError);
+            }
             buf.copy_from_slice(&self.bytes[offset..offset + buf.len()]);
             Ok(())
         }
@@ -466,5 +531,81 @@ mod tests {
         assert!(flash.holds_only(&full));
         flash.remove();
         assert!(flash.is_blank());
+    }
+
+    /// A flash holding a three-block blob, with the erase log cleared.
+    fn saved() -> (FakeFlash, Vec<u8>) {
+        let payload = vec![0x5A; BLOCK * 3];
+        let mut flash = FakeFlash::blank();
+        flash.set(&payload);
+        flash.erases.clear();
+        (flash, payload)
+    }
+
+    #[test]
+    fn scrub_keeps_a_valid_blob() {
+        let (mut flash, payload) = saved();
+        assert_eq!(scrub_if_invalid(&mut flash), Ok(Scrub::Kept));
+        assert!(flash.erases.is_empty());
+        assert_eq!(read_blob(&mut flash), Ok(Some(payload)));
+    }
+
+    #[test]
+    fn scrub_keeps_valid_empty_and_region_filling_blobs() {
+        for payload in [Vec::new(), vec![0x5A; BLOCK * BLOCKS - HEADER_LEN]] {
+            let mut flash = FakeFlash::blank();
+            flash.set(&payload);
+            flash.erases.clear();
+            assert_eq!(scrub_if_invalid(&mut flash), Ok(Scrub::Kept));
+            assert!(flash.erases.is_empty());
+        }
+    }
+
+    #[test]
+    fn scrub_of_blank_flash_erases_nothing() {
+        let mut flash = FakeFlash::blank();
+        assert_eq!(scrub_if_invalid(&mut flash), Ok(Scrub::Blank));
+        assert!(flash.erases.is_empty());
+    }
+
+    #[test]
+    fn scrub_erases_a_tail_left_behind_a_blank_header() {
+        let (mut flash, _) = saved();
+        flash.erase(0, BLOCK).unwrap();
+        assert_eq!(scrub_if_invalid(&mut flash), Ok(Scrub::Blank));
+        assert!(flash.is_blank());
+    }
+
+    #[test]
+    fn scrub_erases_an_interrupted_write() {
+        let (mut flash, payload) = saved();
+        flash.bytes[HEADER_LEN + payload.len() - 1] = 0xFF; // last byte never programmed
+        assert_eq!(scrub_if_invalid(&mut flash), Ok(Scrub::Blank));
+        assert!(flash.is_blank());
+    }
+
+    #[test]
+    fn scrub_erases_bad_header_fields() {
+        // magic, version, and a length that cannot fit in the region
+        for offset in [0, 4, 11] {
+            let (mut flash, _) = saved();
+            flash.bytes[offset] ^= 0x80;
+            assert_eq!(scrub_if_invalid(&mut flash), Ok(Scrub::Blank), "header byte {offset}");
+            assert!(flash.is_blank());
+        }
+    }
+
+    #[test]
+    fn scrub_erases_nothing_when_the_blob_cannot_be_read() {
+        // header, then payload
+        for bad in [0, HEADER_LEN + BLOCK] {
+            let (mut flash, payload) = saved();
+            flash.bad_offset = Some(bad);
+            assert_eq!(scrub_if_invalid(&mut flash), Err(ReadError), "bad offset {bad}");
+            assert!(flash.erases.is_empty());
+
+            flash.bad_offset = None;
+            assert_eq!(read_blob(&mut flash), Ok(Some(payload)));
+        }
     }
 }
