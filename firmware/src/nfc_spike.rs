@@ -28,7 +28,7 @@ const DELAY_STEP_MS: u64 = 100;
 const DELAY_MAX_MS: u64 = 3000;
 
 /// How long to wait for a reader before probing as one ourselves.
-const TARGET_WAIT: Duration = Duration::from_secs(10);
+const TARGET_WAIT: Duration = Duration::from_secs(30);
 
 const FIDO_AID: [u8; 8] = [0xA0, 0x00, 0x00, 0x06, 0x47, 0x2F, 0x00, 0x01];
 
@@ -52,6 +52,8 @@ struct Pn532 {
     /// How often IRQ was low / high when the status byte said "ready".
     irq_low: u32,
     irq_high: u32,
+    /// Writes that had to be repeated.
+    write_retries: u32,
 }
 
 /// Sets up the bus and probes the PN532 while GPIO15 (peripheral power) is
@@ -70,6 +72,7 @@ pub fn prepare(p: NfcPeripherals, power: &mut AnyOutputPin) -> Nfc {
         irq,
         irq_low: 0,
         irq_high: 0,
+        write_retries: 0,
     };
 
     let mut gpio15 = PinDriver::output(power).expect("nfc: GPIO15");
@@ -116,10 +119,26 @@ impl Pn532 {
         FreeRtos::delay_ms(100);
     }
 
-    fn write(&self, bytes: &[u8]) -> Result<(), String> {
-        let mut bus = self.bus.lock().unwrap_or_else(PoisonError::into_inner);
-        bus.write(ADDRESS, bytes, TickType::new_millis(I2C_TIMEOUT_MS).ticks())
-            .map_err(|e| format!("I2C write: {e}"))
+    /// Retried: the PN532 NAKs its address for a moment after some responses.
+    fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let mut attempt = 0;
+        loop {
+            let result = {
+                let mut bus = self.bus.lock().unwrap_or_else(PoisonError::into_inner);
+                bus.write(ADDRESS, bytes, TickType::new_millis(I2C_TIMEOUT_MS).ticks())
+            };
+            match result {
+                Ok(()) => {
+                    self.write_retries += attempt;
+                    return Ok(());
+                }
+                Err(e) if attempt >= 20 => return Err(format!("I2C write: {e}")),
+                Err(_) => {
+                    attempt += 1;
+                    Ets::delay_ms(1);
+                }
+            }
+        }
     }
 
     fn read(&self, buf: &mut [u8]) -> Result<(), String> {
@@ -362,6 +381,11 @@ impl Card {
                 }
                 Err(e) if e == NOT_READY => {
                     log::info!("nfc: no reader in {TARGET_WAIT:?}");
+                    // Acting as a reader could disturb a phone that has
+                    // already found us, so only until the first activation.
+                    if self.activations > 0 {
+                        continue;
+                    }
                     let card = self.nfc.pn532.card_check();
                     log::info!("nfc: card check, InListPassiveTarget: {card}");
                     if let Err(e) = self.nfc.pn532.init() {
@@ -415,7 +439,7 @@ impl Card {
                 break e;
             }
         };
-        self.note(&format!("session end: {end}"));
+        self.note(&format!("session end: {end}; write retries so far {}", self.nfc.pn532.write_retries));
         self.judge(&session);
     }
 
