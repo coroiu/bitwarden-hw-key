@@ -697,7 +697,7 @@ fn main() -> Result<(), EspError> {
     // display has raised GPIO15 (peripheral power) by now.
     #[cfg(feature = "nfc")]
     if optional.nfc {
-        nfc_task::spawn(peripherals.nfc, nfc_task::standalone_authenticator());
+        nfc_task::spawn(peripherals.nfc, Arc::clone(&fido));
     }
     mem_report::stage("NFC");
     // Spawned here, ahead of the vault load, though it idles until composite
