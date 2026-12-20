@@ -429,16 +429,16 @@ mod tests {
     }
 
     /// Encrypts `views` onto one login item and runs the export on it.
-    fn export(views: Vec<Fido2CredentialFullView>) -> (Credential, usize) {
+    fn export(views: &[Fido2CredentialFullView]) -> (Credential, usize) {
         let key_store = test_key_store();
-        let view = view_with_passkeys(encrypt(&key_store, &views));
+        let view = view_with_passkeys(encrypt(&key_store, views));
         let (credential, skipped) = credential_with_passkeys(&key_store, view);
         (credential.expect("login item should map"), skipped)
     }
 
     #[test]
     fn exports_every_field_of_a_passkey_with_a_guid_id() {
-        let (credential, skipped) = export(vec![full_view(GUID_ID)]);
+        let (credential, skipped) = export(&[full_view(GUID_ID)]);
 
         assert_eq!(skipped, 0);
         assert_eq!(credential.password, "hunter2");
@@ -462,7 +462,7 @@ mod tests {
     #[test]
     fn a_b64_prefixed_id_is_decoded_at_any_length() {
         let id = [0xfbu8; 33];
-        let (credential, skipped) = export(vec![full_view(&format!("b64.{}", b64url(&id)))]);
+        let (credential, skipped) = export(&[full_view(&format!("b64.{}", b64url(&id)))]);
 
         assert_eq!(skipped, 0);
         assert_eq!(credential.passkeys[0].credential_id, id.to_vec());
@@ -470,7 +470,7 @@ mod tests {
 
     #[test]
     fn optional_fields_and_false_discoverable_are_mapped() {
-        let (credential, skipped) = export(vec![Fido2CredentialFullView {
+        let (credential, skipped) = export(&[Fido2CredentialFullView {
             user_handle: None,
             user_name: None,
             user_display_name: None,
@@ -492,7 +492,7 @@ mod tests {
 
     #[test]
     fn a_key_that_is_not_ecdsa_p256_is_skipped() {
-        let (credential, skipped) = export(vec![
+        let (credential, skipped) = export(&[
             Fido2CredentialFullView {
                 key_curve: "P-384".to_string(),
                 ..full_view(GUID_ID)
@@ -510,7 +510,7 @@ mod tests {
 
     #[test]
     fn undecodable_values_are_skipped_and_the_rest_kept() {
-        let (credential, skipped) = export(vec![
+        let (credential, skipped) = export(&[
             Fido2CredentialFullView {
                 key_value: "not base64url !!".to_string(),
                 ..full_view(GUID_ID)
@@ -539,7 +539,7 @@ mod tests {
 
     #[test]
     fn two_passkeys_on_one_item_are_both_kept_in_order() {
-        let (credential, skipped) = export(vec![
+        let (credential, skipped) = export(&[
             full_view(GUID_ID),
             Fido2CredentialFullView {
                 rp_id: "example.com".to_string(),
@@ -591,7 +591,7 @@ mod tests {
 
     #[test]
     fn debug_output_redacts_the_private_key() {
-        let (credential, _) = export(vec![full_view(GUID_ID)]);
+        let (credential, _) = export(&[full_view(GUID_ID)]);
         let printed = format!("{credential:?}");
 
         assert!(printed.contains("[redacted]"));
