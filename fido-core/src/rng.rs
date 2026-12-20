@@ -26,7 +26,7 @@ pub(crate) mod tests {
     use sha2::{Digest, Sha256};
 
     /// Deterministic SHA-256 counter stream. Tests only.
-    pub(crate) struct TestRng(u64);
+    pub(crate) struct TestRng(pub(crate) u64);
 
     impl RngCore for TestRng {
         fn next_u32(&mut self) -> u32 {

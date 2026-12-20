@@ -21,6 +21,7 @@ pub mod cbor;
 pub mod credential;
 pub mod credential_set;
 pub mod info;
+pub mod pin;
 pub mod rng;
 pub mod status;
 pub mod store;
