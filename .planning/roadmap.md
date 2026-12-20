@@ -95,11 +95,11 @@ becomes a fallback/dev aid rather than the product path.
 - Fixed: Bitwarden API client-version header requirement (eml.11)
 
 **Phase 2 (Next, overlaps M2, unblocked as of 2026-08-17):**
-- **Device transport decided**: USB-Serial-JTAG (Phase 2), defer TinyUSB to M2. TinyUSB blocked by `esp-idf-sys#377` and requires irreversible USB_PHY_SEL eFuse burn; USB-Serial-JTAG is immediately viable and preserves dev loop. (See [2026-08-17-phase2-usb-transport-jtag-first.md](./decisions/2026-08-17-phase2-usb-transport-jtag-first.md).)
+- **Device transport decided**: USB-Serial-JTAG (Phase 2), TinyUSB deferred. The `esp-idf-sys#377` block and the assumed eFuse burn drove this; M3 supersedes it in part with a composite CDC + FIDO HID device. (See [2026-08-17-phase2-usb-transport-jtag-first.md](./decisions/2026-08-17-phase2-usb-transport-jtag-first.md) and [2026-12-20-m3-fido2-architecture.md](./decisions/2026-12-20-m3-fido2-architecture.md).)
 - **Wire protocol decided**: device-link crate (binary framing, 11-message multiplex for sync/verify/logs, CBOR payloads reusing push_protocol types). (See [2026-08-17-device-link-serial-framing-protocol.md](./decisions/2026-08-17-device-link-serial-framing-protocol.md).)
 - Firmware gains a sync handler (device-link message receiver, state machine, on-device storage)
 - Web UI and server logic unchanged
-- **M2 Implication (note for later)**: USB HID typing requires TinyUSB and the same irreversible eFuse burn; this is a strong argument to prefer BLE HID for M2, or to accept a dedicated typing unit. No decision pre-determined; M2 will re-evaluate all paths (TinyUSB if unblocked, BLE HID, dedicated unit)
+- **M2 Implication (resolved)**: M2 chose BLE HID for typing, partly because USB HID was then believed to need an irreversible eFuse burn. Research for M3 says software can select the USB PHY without an eFuse; not yet proven on hardware (spike `ai-bitwarden-hw-key-qqo.7`).
 
 **Security Posture (Accepted PoC):**
 - Bind server to 127.0.0.1 only
@@ -143,7 +143,7 @@ All workstreams delivering the core goal are MERGED and hardware-confirmed on th
 - **Autofill action** (PROVEN 2026-08-19): Default-focused button emits atomic `Sequence([Type(username), Tab, Type(password)])`. Verified on hardware. Merged: gty.13 (detail-page UX redesign + new menu.rs component).
 
 **Architecture & Transport (DECIDED 2026-08-17):**
-- **Credential output over BLE HID** (DECIDED). Rationale: USB HID requires TinyUSB and the irreversible USB_PHY_SEL eFuse burn, losing the normal flash/monitor development path on the board (see [2026-08-17-phase2-usb-transport-jtag-first.md](./decisions/2026-08-17-phase2-usb-transport-jtag-first.md)). BLE HID avoids this entirely. Important consequence: Phase 2 USB-Serial-JTAG sync transport is now durable (vault sync over USB-serial and typing over BLE are independent transports with no shared-PHY conflict), rather than a temporary bridge to a TinyUSB composite. Note: for historical context, earlier drafts considered USB HID the primary demo path; that was before the eFuse irreversibility became clear.
+- **Credential output over BLE HID** (DECIDED). Original rationale: USB HID was believed to require TinyUSB and an irreversible USB_PHY_SEL eFuse burn (see [2026-08-17-phase2-usb-transport-jtag-first.md](./decisions/2026-08-17-phase2-usb-transport-jtag-first.md)), which BLE HID avoids. Typing stays on BLE HID. The eFuse premise is superseded by a software PHY switch, not yet proven on hardware (spike `ai-bitwarden-hw-key-qqo.7`), and M3 moves vault sync to the CDC interface of a composite USB device, with USB-Serial-JTAG kept as the safe mode (see [2026-12-20-m3-fido2-architecture.md](./decisions/2026-12-20-m3-fido2-architecture.md)).
 - **Pairing and bonding** are part of M2 (hard prerequisite for typing to work end-to-end). Basic unhardened pairing and NimBLE LTK persistence via NVS are in-scope. Only hardening (flash-encrypted bond store, polished reconnection UX, security audit) is deferred to M4. See [2026-08-18-m2-ble-hid-output-seam.md](./decisions/2026-08-18-m2-ble-hid-output-seam.md).
 - Companion app continues to push fresh vault data as needed.
 - Desktop simulation of typing for the emulated run modes.
@@ -181,8 +181,12 @@ All workstreams delivering the core goal are MERGED and hardware-confirmed on th
 **Unblocks M3** once this sequence completes.
 
 ### M3: FIDO2 / passkeys (second capability)
-- CTAP2 over the chosen transport; PIN / user-verification UX reimagined for color + encoder.
+- CTAP2 over USB (composite CDC + FIDO HID) and NFC (PN532). No BLE FIDO.
+- User verification is an encoder press plus an on-device PIN.
+- Passkeys are both device-created and vault-sourced (synced from Bitwarden, read-only on the device). No write-back to the vault.
+- Depends on hardware spikes; in particular the no-eFuse USB PHY switch is not yet proven (`ai-bitwarden-hw-key-qqo.7`).
 - *Done when:* register and authenticate with a passkey on a test site.
+- **Decision**: [2026-12-20-m3-fido2-architecture.md](./decisions/2026-12-20-m3-fido2-architecture.md)
 
 ### M4: Security & product-readiness (forward-looking)
 - Encryption at rest, auto-lock, session-key unlock optimization, pairing/bonding hardening (flash-encrypted bond store, polished reconnection UX, security audit).

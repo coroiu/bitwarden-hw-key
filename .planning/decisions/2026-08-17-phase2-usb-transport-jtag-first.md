@@ -1,7 +1,14 @@
 # Phase 2 Device USB Transport: USB-Serial-JTAG First, Defer TinyUSB to M2
 
 **Date**: 2026-08-17
-**Status**: Accepted
+**Status**: Superseded-in-part by [2026-12-20-m3-fido2-architecture.md](2026-12-20-m3-fido2-architecture.md)
+
+> **Superseded in part (2026-12-20).**
+> - **Replaced:** the premise that TinyUSB requires burning the USB_PHY_SEL eFuse. The PHY is instead selected in software. This is not yet proven on hardware (spike `ai-bitwarden-hw-key-qqo.7`).
+> - **Replaced:** the deferral of TinyUSB. A composite CDC + FIDO HID device is adopted, using the raw `espressif/tinyusb` component to avoid the `esp-idf-sys#377` block.
+> - **Still applies:** the transport-agnostic device-link design, USB-Serial-JTAG as the current and safe-mode transport, and BLE HID for credential typing.
+>
+> The text below is kept as the historical record.
 
 ## Context
 
