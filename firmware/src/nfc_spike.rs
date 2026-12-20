@@ -18,12 +18,16 @@ use crate::board::board_config::NfcPeripherals;
 const ADDRESS: u8 = 0x24;
 const I2C_TIMEOUT_MS: u64 = 100;
 const READY: u8 = 0x01;
+const NOT_READY: &str = "not ready in time";
 
 /// Longest response read: an extended `TgGetData` frame plus the ready byte.
 const READ_BUF: usize = 1 + pn532_frame::MAX_PAYLOAD + pn532_frame::OVERHEAD;
 
 const DELAY_STEP_MS: u64 = 100;
 const DELAY_MAX_MS: u64 = 3000;
+
+/// How long to wait for a reader before probing as one ourselves.
+const TARGET_WAIT: Duration = Duration::from_secs(20);
 
 const FIDO_AID: [u8; 8] = [0xA0, 0x00, 0x00, 0x06, 0x47, 0x2F, 0x00, 0x01];
 
@@ -133,7 +137,7 @@ impl Pn532 {
             }
             let waited = start.elapsed();
             if timeout.is_some_and(|limit| waited > limit) {
-                return Err("not ready in time".into());
+                return Err(NOT_READY.into());
             }
             if waited < Duration::from_millis(100) {
                 Ets::delay_ms(1);
@@ -193,14 +197,27 @@ impl Pn532 {
         Ok(version)
     }
 
-    /// `TgInitAsTarget`, passive and PICC only. Blocks until a reader selects us.
+    /// Coupling diagnostic: acts as the reader for one poll and lists an
+    /// ISO14443A card (a phone with card emulation answers), then drops the
+    /// field again.
+    fn probe_as_reader(&mut self) -> String {
+        let short = Some(Duration::from_millis(500));
+        // MaxRetries: ATR_RES default, PSL default, 5 passive activation tries.
+        let _ = self.command(&[0x32, 0x05, 0xFF, 0x01, 0x05], 2, short);
+        let found = self.command(&[0x4A, 0x01, 0x00], 64, Some(Duration::from_secs(2)));
+        // RFConfiguration: field off.
+        let _ = self.command(&[0x32, 0x01, 0x00], 2, short);
+        format!("{found:02x?}")
+    }
+
+    /// `TgInitAsTarget`, passive and PICC only. Waits [`TARGET_WAIT`] for a reader.
     fn target_init(&mut self) -> Result<Vec<u8>, String> {
         let mut command = vec![0x8C, 0x05];
         command.extend_from_slice(&[0x04, 0x00, 0x12, 0x34, 0x56, 0x20]); // SENS_RES, NFCID1t, SEL_RES
         command.extend_from_slice(&[0; 18]); // FeliCa parameters
         command.extend_from_slice(&[0; 10]); // NFCID3t
         command.extend_from_slice(&[0, 0]); // no general or historical bytes
-        self.command(&command, 64, None)
+        self.command(&command, 64, Some(TARGET_WAIT))
     }
 }
 
@@ -288,6 +305,10 @@ impl Card {
                     self.activations += 1;
                     self.note_bytes(&format!("ACTIVATED #{} mode+initiator", self.activations), &activation);
                     self.session();
+                }
+                Err(e) if e == NOT_READY => {
+                    let probe = self.nfc.pn532.probe_as_reader();
+                    log::info!("nfc: no reader in {TARGET_WAIT:?}; probing as reader, InListPassiveTarget: {probe}");
                 }
                 Err(e) => {
                     log::error!("nfc: TgInitAsTarget: {e}");
