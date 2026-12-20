@@ -49,6 +49,7 @@ use crate::power::IdlePowerSetting;
 use crate::render::theme::palette;
 use crate::render::screen::union;
 use crate::render::{Action, ConfirmView, FrameBuffer565, MenuItem, MessageView, Navigator, Redraw, Screen};
+use crate::security_view::security_screen;
 use crate::settings_view::SettingsView;
 use crate::sync_source::SyncSource;
 use crate::vault_item::VaultItem;
@@ -70,10 +71,12 @@ fn home_screen(
     settings_dirty: Rc<Cell<bool>>,
     vault_clear_requested: Rc<Cell<bool>>,
     passkeys: Rc<RefCell<Passkeys>>,
+    button_held: Rc<Cell<Option<bool>>>,
 ) -> Screen {
     let store_for_activate = Rc::clone(&store);
     let store_for_settings = Rc::clone(&store);
     let passkeys_for_activate = Rc::clone(&passkeys);
+    let passkeys_for_settings = Rc::clone(&passkeys);
     let menu = HomeMenu::new(store, passkeys, move |index| match index {
         0 => {
             let store = Rc::clone(&store_for_activate);
@@ -90,7 +93,11 @@ fn home_screen(
             let idle_power = Rc::clone(&idle_power);
             let settings_dirty = Rc::clone(&settings_dirty);
             let vault_clear_requested = Rc::clone(&vault_clear_requested);
-            Action::PushView(Box::new(move || settings_screen(store, idle_power, settings_dirty, vault_clear_requested)))
+            let passkeys = Rc::clone(&passkeys_for_settings);
+            let button_held = Rc::clone(&button_held);
+            Action::PushView(Box::new(move || {
+                settings_screen(store, idle_power, settings_dirty, vault_clear_requested, passkeys, button_held)
+            }))
         }
         // Unreachable in practice: `HomeMenu` always clamps `selected`
         // to its fixed 4-row range (see its `on_intent`/`move_selection`
@@ -105,15 +112,18 @@ fn home_screen(
 }
 
 /// Builds the Settings screen (bead `ai-bitwarden-hw-key-gty.15`, Uma's
-/// design): a [`SettingsView`] with two fixed rows — "Screen sleep" (index
-/// 0, a live toggle) and "Clear all items" (index 1, a destructive action
-/// pushing [`confirm_clear_screen`]). Reached from [`home_screen`]'s
+/// design): a [`SettingsView`] with three fixed rows — "Screen sleep" (index
+/// 0, a live toggle), "Clear all items" (index 1, a destructive action
+/// pushing [`confirm_clear_screen`]) and "Security key" (index 2, see
+/// `crate::security_view`). Reached from [`home_screen`]'s
 /// Settings row, replacing the old stub [`placeholder_screen`].
 fn settings_screen(
     store: Rc<RefCell<VaultStore>>,
     idle_power: Rc<Cell<IdlePowerSetting>>,
     settings_dirty: Rc<Cell<bool>>,
     vault_clear_requested: Rc<Cell<bool>>,
+    passkeys: Rc<RefCell<Passkeys>>,
+    button_held: Rc<Cell<Option<bool>>>,
 ) -> Screen {
     let idle_power_for_view = Rc::clone(&idle_power);
     let settings = SettingsView::new(idle_power_for_view, move |index| match index {
@@ -136,7 +146,12 @@ fn settings_screen(
             let vault_clear_requested = Rc::clone(&vault_clear_requested);
             Action::PushView(Box::new(move || confirm_clear_screen(store, vault_clear_requested)))
         }
-        // Unreachable in practice: `SettingsView` always has exactly two
+        2 => {
+            let passkeys = Rc::clone(&passkeys);
+            let button_held = Rc::clone(&button_held);
+            Action::PushView(Box::new(move || security_screen(&passkeys, button_held)))
+        }
+        // Unreachable in practice: `SettingsView` always has exactly three
         // fixed rows -- see `home_screen`'s identical `_ => Action::None`
         // choice above.
         _ => Action::None,
@@ -317,6 +332,8 @@ pub struct App {
     vault_clear_requested: Rc<Cell<bool>>,
     /// The security key's passkeys, shared with the screens that show them.
     passkeys: Rc<RefCell<Passkeys>>,
+    /// Whether the select button is down, for hold-to-confirm screens.
+    button_held: Rc<Cell<Option<bool>>>,
     navigator: Navigator,
     framebuffer: FrameBuffer565,
     /// Whether the current screen state has changed since the last
@@ -375,6 +392,7 @@ impl App {
         let vault_clear_requested = Rc::new(Cell::new(false));
 
         let passkeys = Rc::new(RefCell::new(Passkeys::default()));
+        let button_held = Rc::new(Cell::new(None));
 
         let navigator = Navigator::new(home_screen(
             Rc::clone(&store),
@@ -383,6 +401,7 @@ impl App {
             Rc::clone(&settings_dirty),
             Rc::clone(&vault_clear_requested),
             Rc::clone(&passkeys),
+            Rc::clone(&button_held),
         ));
         Self {
             store,
@@ -391,6 +410,7 @@ impl App {
             settings_dirty,
             vault_clear_requested,
             passkeys,
+            button_held,
             navigator,
             framebuffer: FrameBuffer565::new(width, height),
             dirty: true,
@@ -576,6 +596,12 @@ impl App {
         if self.passkeys.borrow_mut().refresh(fido) {
             self.dirty = true;
         }
+    }
+
+    /// Publishes the select button's level, `None` while it cannot be trusted
+    /// (input is being ignored). Set it before this frame's input.
+    pub fn set_button_held(&mut self, held: Option<bool>) {
+        self.button_held.set(held);
     }
 
     /// Lets the interrupt screen follow its request.

@@ -32,7 +32,7 @@ fn is_forbidden(request: &tiny_http::Request) -> bool {
             || hosts.peek().is_none()
             || !hosts.all(loopback::is_loopback_host);
     }
-    matches!(request.url(), "/api/sync" | "/api/clear" | "/api/input")
+    matches!(request.url(), "/api/sync" | "/api/clear" | "/api/input" | "/api/button")
         && !values("Origin").all(loopback::is_loopback_origin)
 }
 
@@ -45,6 +45,8 @@ pub struct SyncServer {
     /// `emulator::platform::HttpInput` on every render-loop poll. See
     /// `.planning/decisions/2026-08-11-three-mode-testability.md`.
     input_queue: Arc<Mutex<VecDeque<NavIntent>>>,
+    /// The select button's level, set by `POST /api/button`.
+    button: Arc<AtomicBool>,
     /// The `HeadlessSurface` `GET /api/screenshot` reads from, if any.
     /// `None` in windowed mode (there is no `HeadlessSurface` to read);
     /// set via `set_screenshot_surface` before the server starts handling
@@ -81,6 +83,7 @@ impl SyncServer {
             storage,
             should_shutdown: Arc::new(AtomicBool::new(false)),
             input_queue: Arc::new(Mutex::new(VecDeque::new())),
+            button: Arc::default(),
             screenshot_surface: None,
             typed_keyboard: None,
             fido: None,
@@ -134,6 +137,11 @@ impl SyncServer {
     #[must_use]
     pub fn get_input_queue_ref(&self) -> Arc<Mutex<VecDeque<NavIntent>>> {
         self.input_queue.clone()
+    }
+
+    /// The level `POST /api/button` sets, for `HttpInput::with_button`.
+    pub fn get_button_ref(&self) -> Arc<AtomicBool> {
+        self.button.clone()
     }
 
     /// Registers the `HeadlessSurface` handle `GET /api/screenshot` reads
@@ -191,6 +199,7 @@ impl SyncServer {
             (&Method::Get, "/api/status") => self.handle_status(request),
             (&Method::Post, "/api/clear") => self.handle_clear(request),
             (&Method::Post, "/api/input") => self.handle_input(request),
+            (&Method::Post, "/api/button") => self.handle_button(request),
             (&Method::Get, "/api/screenshot") => self.handle_screenshot(request),
             (&Method::Get, "/api/typed") => self.handle_typed(request),
             (&Method::Post, "/api/shutdown") => self.handle_shutdown(request),
@@ -325,6 +334,25 @@ impl SyncServer {
                     ),
             )
             .map_err(|e| e.into())
+    }
+
+    /// `POST /api/button`: body `"down"` or `"up"`, the select button's
+    /// level, for hold-to-confirm screens. It sends no intent of its own; a
+    /// press or long press is still `POST /api/input`.
+    fn handle_button(&self, mut request: tiny_http::Request) -> Result<(), Box<dyn Error>> {
+        let level: String = serde_json::from_reader(request.as_reader())?;
+        let status = match level.as_str() {
+            "down" => {
+                self.button.store(true, Ordering::Relaxed);
+                200
+            }
+            "up" => {
+                self.button.store(false, Ordering::Relaxed);
+                200
+            }
+            _ => 400,
+        };
+        request.respond(Response::empty(status)).map_err(Into::into)
     }
 
     /// `POST /api/input`: enqueues a `NavIntent` for a headless

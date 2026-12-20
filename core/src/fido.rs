@@ -110,6 +110,10 @@ pub enum PinRequest {
     Change { current: String, new: String },
     /// Delete a device passkey.
     Delete { credential_id: Vec<u8>, pin: String },
+    /// The NFC switch. No PIN involved; it shares the PIN operations' path.
+    SetNfc(bool),
+    /// [`FidoLink::factory_reset`]. No PIN: it is the way out of a locked one.
+    FactoryReset,
 }
 
 impl std::fmt::Debug for PinRequest {
@@ -119,6 +123,9 @@ impl std::fmt::Debug for PinRequest {
             Self::Set(_) => "Set(<redacted>)",
             Self::Change { .. } => "Change(<redacted>)",
             Self::Delete { .. } => "Delete(<redacted>)",
+            Self::SetNfc(true) => "SetNfc(true)",
+            Self::SetNfc(false) => "SetNfc(false)",
+            Self::FactoryReset => "FactoryReset",
         })
     }
 }
@@ -228,6 +235,8 @@ pub trait FidoLink {
             PinRequest::Set(pin) => self.set_pin(pin),
             PinRequest::Change { current, new } => self.change_pin(current, new),
             PinRequest::Delete { credential_id, pin } => self.delete_credential(credential_id, pin),
+            PinRequest::SetNfc(enabled) => self.set_nfc_enabled(*enabled),
+            PinRequest::FactoryReset => self.factory_reset(),
         }
     }
 

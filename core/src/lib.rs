@@ -83,6 +83,7 @@ pub mod platform;
 pub mod power;
 pub mod render;
 pub mod run;
+pub mod security_view;
 pub mod settings_view;
 pub mod sync_source;
 pub mod vault_item;

@@ -119,6 +119,7 @@ fn main() {
     let mut server = SyncServer::new(&args.http_addr, storage_backend).expect("Failed to start HTTP server");
     let shutdown_signal = server.get_shutdown_signal();
     let input_queue = server.get_input_queue_ref();
+    let button = server.get_button_ref();
 
     // The headless screenshot surface has to be created here (before the
     // server is moved into its request-loop thread below) so the same
@@ -203,6 +204,7 @@ fn main() {
         println!("  GET  /api/status - Get server status");
         println!("  POST /api/clear - Clear credentials");
         println!("  POST /api/input - Inject a NavIntent (JSON; headless mode only takes effect)");
+        println!("  POST /api/button - Select button level, \"down\" or \"up\" (headless mode only)");
         println!("  GET  /api/screenshot - PNG of the current framebuffer (headless mode only)");
         println!("  GET  /api/typed - JSON array of captured typed text (M2 output seam)");
         println!("  POST /api/shutdown - Shutdown emulator");
@@ -245,7 +247,7 @@ fn main() {
         // joins `storage`/`input_queue`/`surface` as a 4th `HostPlatform`
         // ingredient.
         let surface_handle = surface.handle();
-        let mut platform = HostPlatform::new(surface, HttpInput::new(input_queue), kv_storage, vault_storage, keyboard, power)
+        let mut platform = HostPlatform::new(surface, HttpInput::new(input_queue).with_button(button), kv_storage, vault_storage, keyboard, power)
             .with_fido(fido);
         run_headless(
             &mut platform,

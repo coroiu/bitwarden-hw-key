@@ -75,6 +75,12 @@ pub trait DisplaySurface {
 /// reaching this trait.
 pub trait InputSource {
     fn poll(&mut self) -> Vec<NavIntent>;
+
+    /// Whether the select button is down as of the last [`Self::poll`], for
+    /// hold-to-confirm. A source with no such level never is.
+    fn button_held(&self) -> bool {
+        false
+    }
 }
 
 /// Wall-clock access, injected so the app core never calls platform time

@@ -489,8 +489,18 @@ pub fn run<P: Platform, S: SyncSource>(
         if show_interrupt(app, platform.fido(), pending.as_ref(), &mut shown) {
             input_guard.arm();
         }
-        if input_guard.blocks(frame_start) {
+        let guarded = input_guard.blocks(frame_start);
+        if guarded {
             intents.clear();
+        }
+        // Unknown, not up, while input is not reaching the screen: a hold must
+        // never see a release that did not happen.
+        let button_held = (!guarded && power_state == PowerState::Active)
+            .then(|| platform.input().button_held());
+        app.set_button_held(button_held);
+        // A held button is the user being here.
+        if button_held == Some(true) {
+            last_input = frame_start;
         }
         if shown.is_some() || was_shown.is_some() {
             last_input = frame_start;

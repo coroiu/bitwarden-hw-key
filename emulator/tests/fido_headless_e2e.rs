@@ -315,7 +315,8 @@ fn web_pages_cannot_reach_the_security_key_or_change_the_vault() {
 
     let mut sync = Vec::new();
     ciborium::into_writer(&SyncRequest { credentials: vec![vault_credential()] }, &mut sync).unwrap();
-    let writes: [(&str, &[u8]); 3] = [("/api/sync", &sync), ("/api/clear", b""), ("/api/input", br#""Next""#)];
+    let writes: [(&str, &[u8]); 4] =
+        [("/api/sync", &sync), ("/api/clear", b""), ("/api/input", br#""Next""#), ("/api/button", br#""up""#)];
     for (path, body) in writes {
         let evil = "Host: 127.0.0.1\r\nOrigin: http://evil.test\r\n";
         assert_eq!(status(evil, "POST", path, body), 403, "{path}");
