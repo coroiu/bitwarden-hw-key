@@ -339,6 +339,29 @@ fn bitwarden_style_pkcs8_key_round_trips() {
         .is_err());
 }
 
+#[test]
+fn signer_and_encoder_match_the_ones_that_derive_the_public_key() {
+    use p256::ecdsa::signature::Signer as _;
+    use p256::pkcs8::EncodePrivateKey;
+
+    let key = fixture_key().signing_key().unwrap();
+    let message = b"authenticator data and client data hash";
+    let expected: p256::ecdsa::Signature = key.sign(message);
+    assert_eq!(fixture_key().signer().unwrap().sign(message).unwrap(), expected);
+
+    let der = p256::SecretKey::from(&key).to_pkcs8_der().unwrap();
+    let encoded = PrivateKey::from_signing_key(&key).unwrap();
+    assert_eq!(encoded, PrivateKey::from_pkcs8_der(der.as_bytes().to_vec()));
+
+    assert!(PrivateKey::from_pkcs8_der(vec![1, 2, 3]).signer().is_err());
+    // The same document naming another curve.
+    let mut other = der.as_bytes().to_vec();
+    let oid = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+    let at = other.windows(oid.len()).position(|w| w == oid).unwrap();
+    other[at + oid.len() - 1] = 0x01;
+    assert!(PrivateKey::from_pkcs8_der(other).signer().is_err());
+}
+
 /// A store whose chosen keys exist but cannot be read.
 #[derive(Default)]
 struct Failing(MemStore, Vec<&'static str>);

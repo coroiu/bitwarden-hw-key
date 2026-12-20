@@ -595,7 +595,7 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
                 user_selected: false,
             };
             let started = Instant::now();
-            let key = first.private_key.signing_key().map_err(|_| Status::Other)?;
+            let key = first.private_key.signer().map_err(|_| Status::Other)?;
             let key_us = elapsed_us(started);
             let started = Instant::now();
             let response = request.response(first, &key, signing)?;
@@ -812,7 +812,7 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         let started = Instant::now();
         let key = record
             .private_key
-            .signing_key()
+            .signer()
             .map_err(|_| Status::Other)?;
         let key_us = elapsed_us(started);
         let counter = self

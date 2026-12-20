@@ -1225,8 +1225,10 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "ciborium",
+ "ecdsa",
  "p256",
  "rand_core",
+ "sec1",
  "serde",
  "serde_bytes",
  "sha2",

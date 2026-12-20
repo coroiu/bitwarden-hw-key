@@ -1,7 +1,14 @@
 //! The credential model, shared by device-created and vault-sourced passkeys.
 
-use p256::ecdsa::SigningKey;
-use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey};
+use ecdsa::hazmat::{bits2field, SignPrimitive};
+use p256::ecdsa::{Signature, SigningKey};
+use p256::elliptic_curve::zeroize::Zeroizing;
+use p256::elliptic_curve::ALGORITHM_OID;
+use p256::pkcs8::{
+    AlgorithmIdentifierRef, AssociatedOid, DecodePrivateKey, PrivateKeyInfo, SecretDocument,
+};
+use p256::NistP256;
+use sec1::EcPrivateKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -41,20 +48,54 @@ impl std::error::Error for KeyError {}
 pub struct PrivateKey(#[serde(with = "serde_bytes")] Vec<u8>);
 
 impl PrivateKey {
-    /// Wraps DER bytes as they are; [`Self::signing_key`] validates them.
+    /// Wraps DER bytes as they are; [`Self::signer`] parses them.
     #[must_use]
     pub fn from_pkcs8_der(der: Vec<u8>) -> Self {
         Self(der)
     }
 
+    /// The same bytes as `p256::SecretKey::to_pkcs8_der`, which would derive
+    /// the public key once more: a point multiplication `key` has already
+    /// paid for.
+    ///
     /// # Errors
     ///
     /// Returns [`KeyError`] if the key cannot be encoded.
     pub fn from_signing_key(key: &SigningKey) -> Result<Self, KeyError> {
-        let der = p256::SecretKey::from(key)
-            .to_pkcs8_der()
+        let secret = p256::SecretKey::from(key);
+        let scalar = Zeroizing::new(secret.to_bytes());
+        let point = key.verifying_key().to_encoded_point(false);
+        let ec_key = SecretDocument::encode_msg(&EcPrivateKey {
+            private_key: &scalar,
+            parameters: None,
+            public_key: Some(point.as_bytes()),
+        });
+        let ec_key = ec_key.map_err(|_| KeyError)?;
+        let algorithm = AlgorithmIdentifierRef {
+            oid: ALGORITHM_OID,
+            parameters: Some((&NistP256::OID).into()),
+        };
+        let der = SecretDocument::encode_msg(&PrivateKeyInfo::new(algorithm, ec_key.as_bytes()))
             .map_err(|_| KeyError)?;
         Ok(Self(der.as_bytes().to_vec()))
+    }
+
+    /// The key ready to sign, at no point multiplication. Unlike
+    /// [`Self::signing_key`] this derives no public key, and so does not check
+    /// the one stored beside the private key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KeyError`] if the bytes are not a PKCS#8 P-256 key.
+    pub fn signer(&self) -> Result<Signer, KeyError> {
+        let info = PrivateKeyInfo::try_from(self.0.as_slice()).map_err(|_| KeyError)?;
+        info.algorithm
+            .assert_oids(ALGORITHM_OID, NistP256::OID)
+            .map_err(|_| KeyError)?;
+        let ec_key = EcPrivateKey::try_from(info.private_key).map_err(|_| KeyError)?;
+        p256::SecretKey::from_slice(ec_key.private_key)
+            .map(Signer)
+            .map_err(|_| KeyError)
     }
 
     /// # Errors
@@ -63,6 +104,26 @@ impl PrivateKey {
     pub fn signing_key(&self) -> Result<SigningKey, KeyError> {
         p256::SecretKey::from_pkcs8_der(&self.0)
             .map(SigningKey::from)
+            .map_err(|_| KeyError)
+    }
+}
+
+/// The private half of a P-256 key, wiped when dropped.
+pub struct Signer(p256::SecretKey);
+
+impl Signer {
+    /// ES256 over `message`, with the deterministic nonce of RFC 6979: what
+    /// [`SigningKey`] signs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KeyError`] if no signature can be made.
+    pub fn sign(&self, message: &[u8]) -> Result<Signature, KeyError> {
+        let digest = Sha256::digest(message);
+        let z = bits2field::<NistP256>(&digest).map_err(|_| KeyError)?;
+        let scalar = Zeroizing::new(self.0.to_nonzero_scalar());
+        SignPrimitive::<NistP256>::try_sign_prehashed_rfc6979::<Sha256>(&**scalar, &z, &[])
+            .map(|(signature, _)| signature)
             .map_err(|_| KeyError)
     }
 }

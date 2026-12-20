@@ -248,6 +248,11 @@ impl<S: FidoStore, R: CryptoRngCore> Task<S, R> {
                     let received = Instant::now();
                     let response = {
                         let mut auth = lock(&self.authenticator);
+                        // Again under this lock: it may have been switched
+                        // off while we waited for the reader.
+                        if !auth.nfc_enabled() {
+                            break;
+                        }
                         let response = self.nfc.apdu(&mut auth, &command, now_ms());
                         // Before the lock goes, or the USB thread logs it.
                         timing = auth.take_timing();
