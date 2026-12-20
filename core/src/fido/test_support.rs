@@ -317,6 +317,10 @@ pub(crate) fn dump_screen(app: &mut App, name: &str) -> PathBuf {
 pub(crate) struct LiveSync(pub Rc<RefCell<Vec<VaultItem>>>);
 
 impl SyncSource for LiveSync {
+    fn clear(&mut self) {
+        self.0.borrow_mut().clear();
+    }
+
     type Error = Infallible;
     fn sync(&mut self) -> Result<Vec<VaultItem>, Infallible> {
         Ok(self.0.borrow().clone())

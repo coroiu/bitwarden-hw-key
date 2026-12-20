@@ -16,7 +16,12 @@ pub struct DesktopStorage {
 
 impl DesktopStorage {
     pub fn new() -> Result<Self, Box<dyn Error>> {
-        let file_path = PathBuf::from("./data/credentials.json");
+        Self::at("./data/credentials.json")
+    }
+
+    /// As [`Self::new`], stored at `path`.
+    pub fn at(path: impl Into<PathBuf>) -> Result<Self, Box<dyn Error>> {
+        let file_path = path.into();
 
         // Create data directory if it doesn't exist
         if let Some(parent) = file_path.parent() {

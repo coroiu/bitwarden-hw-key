@@ -397,6 +397,36 @@ fn run_pushes_vault_passkeys_at_boot_and_on_change_and_clearing_spares_the_devic
     assert!(app.vault_items().is_empty());
 }
 
+/// The source still holds the vault when the user clears it, as a push buffer
+/// seeded at boot does.
+#[test]
+fn clear_all_stays_cleared_while_the_source_held_the_vault_until_the_next_push() {
+    let items = vec![item("GitHub", Some("vault.example"))];
+    let mut app = App::new(320, 170, items.clone());
+    let mut sync = LiveSync::default();
+    *sync.0.borrow_mut() = items.clone();
+    let live = sync.clone();
+    let mut platform = TestPlatform::new(FakeFido::default());
+    let input = platform.input.clone();
+    let fido = platform.fido.clone();
+
+    // Settings, "Clear all items", "Clear everything", then idle frames.
+    let steps: [NavIntent; 6] = [Next, Next, Activate, Next, Activate, Next];
+    drive(&mut platform, &mut app, &mut sync, None, 30, |i| match i {
+        1..=6 => input.0.borrow_mut().push(steps[i as usize - 1]),
+        7 => input.0.borrow_mut().push(Activate),
+        _ => {}
+    });
+
+    assert!(app.vault_items().is_empty(), "the source must not replay the cleared vault");
+    assert_eq!(fido.0.borrow().vault_pushes.last(), Some(&Vec::new()));
+
+    // A later push repopulates.
+    *live.0.borrow_mut() = items.clone();
+    drive(&mut platform, &mut app, &mut sync, None, 2, |_| {});
+    assert_eq!(app.vault_items(), items);
+}
+
 #[test]
 fn an_empty_sync_and_clear_vault_leave_a_real_device_passkey() {
     let mut link = real(MemStore::default());
@@ -407,7 +437,7 @@ fn an_empty_sync_and_clear_vault_leave_a_real_device_passkey() {
     let mut app = App::new(320, 170, vec![item("GitHub", Some("vault.example"))]);
     let mut platform = TestPlatform::new(link);
     drive(&mut platform, &mut app, &mut LiveSync::default(), None, 2, |_| {});
-    app.clear_vault(&mut platform.storage).unwrap();
+    app.clear_vault(&mut LiveSync::default(), &mut platform.storage).unwrap();
     platform.fido.set_vault_passkeys(&app.vault_items());
 
     let left = platform.fido.list_credentials();
