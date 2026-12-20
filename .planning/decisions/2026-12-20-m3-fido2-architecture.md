@@ -108,7 +108,7 @@ A held tap is used only if a spike shows Android and the PN532 support it. **Bli
 - Presses are ignored for 600 ms after a request screen appears.
 - Request screens interrupt, wake the screen from sleep, show a 30 s timeout bar and then restore the previous screen.
 - `rp.id` is shown truncated from the left. `rp.name` is never shown.
-- PIN entry is a digit wheel (0-9, Delete, Confirm). Each slot starts at a random digit. PINs are 4-8 digits.
+- PIN entry is a digit wheel (0-9, Delete, Confirm). Each entry starts at a random digit; after a press the wheel stays where it is (amended 2026-12-20, qqo.51). Someone who counts every detent and its direction can recover a 4-7 digit PIN from the turn to Confirm; hardening is deferred. PINs are 4-8 digits.
 - A correct PIN unlocks for 5 min or until sleep, whichever comes first. Inside that window a press alone approves.
 - 8 retries, persisted. Cooldowns after the 3rd, 4th and 5th wrong attempt are 30 s, 2 min and 5 min (5 min for each one after). At 0 retries the key stays locked until reset, with no auto-wipe.
 - Screens: register confirm (with replaces-existing, excludeList-match and storage-full variants), sign-in confirm, account picker, Passkeys list and detail (PIN needed to delete, not to view), and a Settings "Security key" section (set or change PIN, retries left, NFC on/off, reset with a 2 s hold).
