@@ -142,6 +142,8 @@ struct SlowSync(Option<TestClock>);
 
 impl SyncSource for SlowSync {
     type Error = Infallible;
+    fn clear(&mut self) {}
+
     fn sync(&mut self) -> Result<Vec<VaultItem>, Infallible> {
         if let Some(clock) = self.0.take() {
             clock.advance(Duration::from_secs(2));

@@ -44,6 +44,8 @@ fn full_item() -> VaultItem {
 /// exactly the path a live sync would take in production.
 struct EmptyVault;
 impl SyncSource for EmptyVault {
+    fn clear(&mut self) {}
+
     type Error = Infallible;
     fn sync(&mut self) -> Result<Vec<VaultItem>, Self::Error> {
         Ok(vec![])

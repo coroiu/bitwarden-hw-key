@@ -117,7 +117,6 @@ fn main() {
 
     let storage_backend = Arc::new(Mutex::new(DesktopStorage::new().expect("Failed to create credential storage")));
     let mut server = SyncServer::new(&args.http_addr, storage_backend).expect("Failed to start HTTP server");
-    let credentials_ref = server.get_credentials_ref();
     let shutdown_signal = server.get_shutdown_signal();
     let input_queue = server.get_input_queue_ref();
 
@@ -196,6 +195,7 @@ fn main() {
     println!("CTAPHID listening on {ctaphid_addr}");
 
     let http_addr = server.local_addr();
+    let mut sync_source = server.sync_source();
     std::thread::spawn(move || {
         println!("HTTP server running on http://{http_addr}");
         println!("Endpoints:");
@@ -217,7 +217,6 @@ fn main() {
         }
     });
 
-    let mut sync_source = PushSyncSource::new(credentials_ref);
     let initial_items = sync_source.sync().expect("PushSyncSource::sync is Infallible");
 
     let mut app = App::new(WIDTH, HEIGHT, initial_items);

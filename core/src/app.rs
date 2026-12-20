@@ -164,13 +164,10 @@ fn settings_screen(
 /// requested` and performs the actual `crate::vault_persistence::
 /// clear_all` against `Platform::vault_storage()`.
 ///
-/// **Known limitation** (not silently shipped as a surprise — see bead
-/// `ai-bitwarden-hw-key-gty.15`'s comments): this only clears the
-/// device's local cache/persisted blob. `SyncSource::sync()` is polled
-/// every frame per its own doc comment; if the companion app is still
-/// actively connected and re-pushing the same vault, the very next sync
-/// resyncs the cleared items right back. "Clear all items" is a local
-/// wipe, not a request for the companion to forget anything.
+/// The clear also empties the sync source's buffer (`SyncSource::clear`), so
+/// the items stay gone across frames and restarts. "Clear all items" is a
+/// local wipe, not a request for the companion to forget anything: a later
+/// push from it brings the items back.
 fn confirm_clear_screen(store: Rc<RefCell<VaultStore>>, vault_clear_requested: Rc<Cell<bool>>) -> Screen {
     let count = store.borrow().items().len();
 
@@ -489,8 +486,8 @@ impl App {
         self.vault_clear_requested.take()
     }
 
-    /// Wipes the synced vault: clears the in-RAM [`VaultStore`] and
-    /// removes the persisted blob from `storage` — see
+    /// Wipes the synced vault: empties the sync source's buffer, clears the
+    /// in-RAM [`VaultStore`] and removes the persisted blob from `storage` — see
     /// `crate::vault_persistence::clear_all`, which this delegates to
     /// directly. Called by `crate::run::run` once it observes
     /// [`Self::take_vault_clear_requested`] report `true`; never called by
@@ -505,7 +502,8 @@ impl App {
     /// clear_all`'s own doc comment for why a flash-write failure doesn't
     /// leave the UI-visible state out of sync with "the user asked to
     /// clear everything."
-    pub fn clear_vault<S: Storage>(&mut self, storage: &mut S) -> Result<(), S::Error> {
+    pub fn clear_vault<S: SyncSource, T: Storage>(&mut self, sync: &mut S, storage: &mut T) -> Result<(), T::Error> {
+        sync.clear();
         crate::vault_persistence::clear_all(&self.store, storage)
     }
 
@@ -764,6 +762,10 @@ mod tests {
 
     struct StubSyncSource(Vec<VaultItem>);
     impl SyncSource for StubSyncSource {
+        fn clear(&mut self) {
+            self.0.clear();
+        }
+
         type Error = Infallible;
         fn sync(&mut self) -> Result<Vec<VaultItem>, Self::Error> {
             Ok(self.0.clone())
@@ -895,6 +897,8 @@ mod tests {
             }
         }
         impl SyncSource for FailingSyncSource {
+            fn clear(&mut self) {}
+
             type Error = BoomError;
             fn sync(&mut self) -> Result<Vec<VaultItem>, Self::Error> {
                 Err(BoomError)
