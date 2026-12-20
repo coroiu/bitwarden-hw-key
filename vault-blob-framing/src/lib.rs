@@ -229,6 +229,9 @@ pub enum Scrub {
 /// [`read_blob`]), so that plaintext left by an interrupted save or removal
 /// does not stay in flash while the store reads as empty.
 ///
+/// The blob is read twice and erased only if both reads find it invalid, so a
+/// single bad read that reports success cannot destroy a valid blob.
+///
 /// A blob of an unknown [`VERSION`] counts as invalid. A future format bump
 /// must take that into account.
 ///
@@ -237,7 +240,7 @@ pub enum Scrub {
 /// Returns the first error reported by `flash`. If it came from reading the
 /// blob, nothing has been erased: an unreadable blob may well be valid.
 pub fn scrub_if_invalid<F: Flash>(flash: &mut F) -> Result<Scrub, F::Error> {
-    if read_blob(flash)?.is_some() {
+    if read_blob(flash)?.is_some() || read_blob(flash)?.is_some() {
         return Ok(Scrub::Kept);
     }
     erase_for_rewrite(flash, 0)?;
@@ -404,6 +407,9 @@ mod tests {
         erases: Vec<(usize, usize)>,
         /// Any read touching this offset fails.
         bad_offset: Option<usize>,
+        /// The next read touching this offset returns a flipped bit there and
+        /// reports success; later reads are correct.
+        glitch_offset: Option<usize>,
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -411,7 +417,7 @@ mod tests {
 
     impl FakeFlash {
         fn blank() -> Self {
-            Self { bytes: vec![0xFF; BLOCK * BLOCKS], erases: Vec::new(), bad_offset: None }
+            Self { bytes: vec![0xFF; BLOCK * BLOCKS], erases: Vec::new(), bad_offset: None, glitch_offset: None }
         }
 
         /// Erase-then-write, as the firmware adapter does.
@@ -455,6 +461,10 @@ mod tests {
                 return Err(ReadError);
             }
             buf.copy_from_slice(&self.bytes[offset..offset + buf.len()]);
+            if let Some(glitch) = self.glitch_offset.filter(|g| (offset..offset + buf.len()).contains(g)) {
+                buf[glitch - offset] ^= 0x01;
+                self.glitch_offset = None;
+            }
             Ok(())
         }
 
@@ -592,6 +602,19 @@ mod tests {
             flash.bytes[offset] ^= 0x80;
             assert_eq!(scrub_if_invalid(&mut flash), Ok(Scrub::Blank), "header byte {offset}");
             assert!(flash.is_blank());
+        }
+    }
+
+    #[test]
+    fn scrub_keeps_a_valid_blob_that_reads_bad_once() {
+        // header, then payload
+        for bad in [0, HEADER_LEN + BLOCK] {
+            let (mut flash, payload) = saved();
+            flash.glitch_offset = Some(bad);
+            assert_eq!(scrub_if_invalid(&mut flash), Ok(Scrub::Kept), "bad offset {bad}");
+            assert_eq!(flash.glitch_offset, None, "the bad read must have happened");
+            assert!(flash.erases.is_empty());
+            assert_eq!(read_blob(&mut flash), Ok(Some(payload)));
         }
     }
 
