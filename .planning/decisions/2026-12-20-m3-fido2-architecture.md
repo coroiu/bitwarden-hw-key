@@ -3,6 +3,7 @@
 **Date**: 2026-12-20
 **Status**: Accepted (hardware-dependent points are unproven, see [Not Yet Proven](#not-yet-proven))
 **Bead**: `ai-bitwarden-hw-key-qqo.1` (epic `ai-bitwarden-hw-key-qqo`)
+**Amended 2026-12-20**: the composite device gains a 4th interface, a boot-keyboard HID (ITF 3, EP 0x84), see [2026-12-20-usb-hid-keyboard.md](2026-12-20-usb-hid-keyboard.md). Interfaces 0-2 are unchanged.
 **Supersedes in part**: [2026-08-17-phase2-usb-transport-jtag-first.md](2026-08-17-phase2-usb-transport-jtag-first.md)
 
 ## Context
