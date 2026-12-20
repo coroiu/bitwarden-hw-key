@@ -325,7 +325,7 @@ impl DevicePin {
     /// # Errors
     ///
     /// A storage failure; the PIN then stays as it was.
-    pub fn reset<S: FidoStore>(&mut self, storage: &mut S) -> Result<(), PinError<S::Error>> {
+    pub fn reset<S: FidoStore>(&mut self, storage: &mut S) -> Result<(), StoreError<S::Error>> {
         storage.remove(PIN_KEY).map_err(StoreError::Storage)?;
         self.state = State::Unset;
         self.cooldown_until = 0;

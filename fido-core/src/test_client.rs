@@ -198,3 +198,119 @@ pub fn verify_attestation(response: &[u8], request: &MakeCredentialRequest) -> A
         counter,
     }
 }
+
+/// The parameters of a `getAssertion` request.
+#[derive(Debug, Clone)]
+pub struct GetAssertionRequest {
+    pub client_data_hash: [u8; 32],
+    pub rp_id: String,
+    /// Sent only if not empty.
+    pub allow: Vec<Vec<u8>>,
+    pub up: Option<bool>,
+    pub uv: Option<bool>,
+}
+
+impl GetAssertionRequest {
+    /// A discoverable request with no options.
+    #[must_use]
+    pub fn new(rp_id: &str) -> Self {
+        Self {
+            client_data_hash: [0xAB; 32],
+            rp_id: rp_id.to_owned(),
+            allow: Vec::new(),
+            up: None,
+            uv: None,
+        }
+    }
+
+    /// The command byte followed by the canonical CBOR parameters.
+    ///
+    /// # Panics
+    ///
+    /// If the request cannot be encoded.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut request = Map::new()
+            .entry(0x01, self.rp_id.as_str())
+            .entry(0x02, Value::Bytes(self.client_data_hash.to_vec()));
+        if !self.allow.is_empty() {
+            let list = self.allow.iter().map(|id| {
+                Value::from(
+                    Map::new()
+                        .entry("id", Value::Bytes(id.clone()))
+                        .entry("type", "public-key"),
+                )
+            });
+            request = request.entry(0x03, Value::Array(list.collect()));
+        }
+        let mut options = Map::new();
+        for (name, value) in [("up", self.up), ("uv", self.uv)] {
+            if let Some(value) = value {
+                options = options.entry(name, value);
+            }
+        }
+        request = request.entry(0x05, options);
+        let mut bytes = vec![0x02];
+        bytes.extend(cbor::encode(request).expect("encodable request"));
+        bytes
+    }
+}
+
+/// A verified assertion.
+#[derive(Debug, Clone)]
+pub struct Assertion {
+    pub credential_id: Vec<u8>,
+    pub flags: u8,
+    pub counter: u32,
+    pub user_id: Option<Vec<u8>>,
+    pub user_name: Option<String>,
+    pub user_selected: bool,
+}
+
+/// Checks a successful `getAssertion` response against the credential's
+/// public key: a signature over `authData || clientDataHash`.
+///
+/// # Panics
+///
+/// If the status is not OK or anything does not check out.
+#[must_use]
+pub fn verify_assertion(
+    response: &[u8],
+    request: &GetAssertionRequest,
+    public_key: &VerifyingKey,
+) -> Assertion {
+    assert_eq!(response.first(), Some(&0), "status byte");
+    let body: Value = ciborium::from_reader(&response[1..]).expect("CBOR body");
+    let entries = body.as_map().expect("a CBOR map");
+    let optional = |key: i32| {
+        let found = entries.iter().find(|(k, _)| *k == Value::from(key));
+        found.map(|(_, v)| v.clone())
+    };
+    assert_eq!(optional(5), None, "numberOfCredentials");
+
+    let auth_data = bytes(lookup(&body, 0x02));
+    assert_eq!(auth_data.len(), 37);
+    assert_eq!(auth_data[..32], rp_id_hash(&request.rp_id), "rpIdHash");
+    let signature = Signature::from_der(&bytes(lookup(&body, 0x03))).expect("DER signature");
+    let signed = [auth_data.as_slice(), &request.client_data_hash].concat();
+    public_key
+        .verify(&signed, &signature)
+        .expect("assertion signature");
+
+    let credential = lookup(&body, 0x01);
+    assert_eq!(lookup(&credential, "type").as_text(), Some("public-key"));
+    let user = optional(4);
+    let field = |key: &str| {
+        let entries = user.as_ref()?.as_map()?;
+        let found = entries.iter().find(|(k, _)| k.as_text() == Some(key));
+        found.map(|(_, v)| v.clone())
+    };
+    Assertion {
+        credential_id: bytes(lookup(&credential, "id")),
+        flags: auth_data[32],
+        counter: u32::from_be_bytes(auth_data[33..37].try_into().expect("counter")),
+        user_id: field("id").map(bytes),
+        user_name: field("name").and_then(|v| v.into_text().ok()),
+        user_selected: optional(6) == Some(Value::Bool(true)),
+    }
+}
