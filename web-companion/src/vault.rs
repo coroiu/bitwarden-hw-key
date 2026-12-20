@@ -190,6 +190,12 @@ fn credential_with_passkeys(
     (credential, skipped)
 }
 
+/// Whether an item reaches the device: a login with an id that is not in the
+/// trash. The server keeps sending trashed items, with `deleted_date` set.
+fn is_synced_item(view: &CipherView) -> bool {
+    view.r#type == CipherType::Login && view.id.is_some() && view.deleted_date.is_none()
+}
+
 /// Why a passkey was not exported. Carries no credential data, so it is safe
 /// to log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,7 +235,7 @@ fn export_passkeys(
         .as_ref()
         .and_then(|login| login.fido2_credentials.as_deref())
         .unwrap_or_default();
-    if view.r#type != CipherType::Login || view.id.is_none() || encrypted.is_empty() {
+    if !is_synced_item(view) || encrypted.is_empty() {
         return (passkeys, skipped);
     }
 
@@ -314,6 +320,7 @@ fn credential_id_bytes(stored: &str) -> Option<Vec<u8>> {
 /// mapper -- same field rules:
 ///
 /// - Non-login cipher types are dropped (`None`).
+/// - Trashed items (`deleted_date` set) are dropped (`None`).
 /// - A cipher with no `id` is dropped (`None`) -- a `Credential` without an
 ///   id can't be addressed for a future re-sync/diff, and the server always
 ///   assigns one for real ciphers, so this only guards a defensive/testing
@@ -328,7 +335,7 @@ fn credential_id_bytes(stored: &str) -> Option<Vec<u8>> {
 ///   consciously NOT mapped -- `Credential` has no fields for them (M1
 ///   omission, matches the bead brief).
 fn cipher_view_to_credential(view: CipherView) -> Option<Credential> {
-    if view.r#type != CipherType::Login {
+    if !is_synced_item(&view) {
         return None;
     }
     let id = view.id?.into();
@@ -735,6 +742,18 @@ mod tests {
         view.login = None;
 
         assert!(cipher_view_to_credential(view).is_none());
+    }
+
+    #[test]
+    fn a_trashed_item_syncs_neither_password_nor_passkeys() {
+        let key_store = test_key_store();
+        let mut view = view_with_passkeys(encrypt(&key_store, &[full_view(GUID_ID)]));
+        view.deleted_date = Some(Utc::now());
+
+        let (credential, skipped) = credential_with_passkeys(&key_store, view);
+
+        assert!(credential.is_none());
+        assert_eq!(skipped, 0, "a trashed passkey is not a failed one");
     }
 
     #[test]
