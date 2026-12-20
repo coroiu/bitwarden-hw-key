@@ -18,10 +18,13 @@
 //! random one.
 //!
 //! The first position of every entry (a new step, or a restart after a
-//! mismatch, a wrong PIN, a cooldown or sleep) is a random digit, so the
-//! detents turned do not give the first digit away. They do show how far each
-//! later digit is from the one before it: someone who counts them all but
-//! cannot see the screen is left with at most ten candidate PINs.
+//! mismatch, a wrong PIN, a cooldown or sleep) is a random digit, but that
+//! does not protect the PIN from someone who counts every detent and its
+//! direction without seeing the screen. Confirm has a fixed place on the
+//! wheel, so the turn to it gives the last digit of a PIN of 4 to 7 digits,
+//! and the turns between digits then give all the others. (An 8-digit PIN
+//! moves to Confirm by itself, which leaves ten candidates.) Hardening
+//! against this is deferred.
 
 // Same rationale as `crate::render`: `Point`/`Size` coordinate math.
 #![allow(
