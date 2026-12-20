@@ -1,6 +1,17 @@
 # Project Progress
 
-**Last Updated**: 2026-08-19 (M2 CORE HARDWARE-PROVEN: BLE HID typing + autofill verified on physical T-Embed CC1101; gty.9 + gty.13 merged; remaining M2: gty.10/11/12; next-steps tranche: deep-sleep + persistence + pairing)
+**Last Updated**: 2026-12-20 (M3 FIDO2 in progress, see below); earlier: 2026-08-19 (M2 CORE HARDWARE-PROVEN: BLE HID typing + autofill verified on physical T-Embed CC1101; gty.9 + gty.13 merged; remaining M2: gty.10/11/12; next-steps tranche: deep-sleep + persistence + pairing)
+
+## M3 (FIDO2 / Passkeys): IN PROGRESS (2026-12-20)
+
+Epic `ai-bitwarden-hw-key-qqo`. ADR: `decisions/2026-12-20-m3-fido2-architecture.md`. Runbook: `docs/fido-hardware-runbook.md`.
+
+- **Proven on hardware (T-Embed CC1101):** composite USB (CDC + FIDO HID) is the default build (`usb-otg`), with safe mode and a 1200-baud touch; harness 18/18 over USB with the `fido-test-approve` build (9 skipped: PIN, Settings, NFC); register and sign-in in Mac Chrome work.
+- **Done, not hardware-proven by this doc:** vault passkeys, read-only on the device (host and emulator tests); NFC mode on the extra button (GPIO6, PIN, 60 s, one tap) replaces two-tap, merged 4b6be3c; works on a second Android phone; the first phone's Google Play services never closes the "Remove your key" sheet. The 4b6be3c+nfc+usb-otg build awaits the user's test.
+- **PIN wheel** stays on the last digit (qqo.51); counting detents recovers a 4-7 digit PIN (accepted, hardening in `oyd`).
+- **Open:** qqo.31 (Chrome: username-less, deny, timeout), qqo.34, qqo.35 (nfc default, waits on the NFC mode test), qqo.36, qqo.38, f8w (devctl flash can leave download mode), oyd, z6u (USB HID keyboard).
+
+---
 
 ## Current Status (2026-08-19)
 
