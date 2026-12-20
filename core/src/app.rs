@@ -40,7 +40,7 @@ use embedded_graphics::primitives::Rectangle;
 
 use crate::credential_detail_view::CredentialDetailView;
 use crate::credential_list_view::CredentialListView;
-use crate::fido::PromptAnswer;
+use crate::fido::{FidoError, FidoStatus, PendingPrompt, PinRequest, PromptAnswer};
 use crate::home_menu::HomeMenu;
 use crate::input::NavIntent;
 use crate::platform::{HidLinkState, OutputRequest, Storage};
@@ -520,9 +520,45 @@ impl App {
         for intent in intents {
             self.navigator.dispatch(intent);
         }
+        self.collect_actions();
+        self.dirty = true;
+    }
+
+    fn collect_actions(&mut self) {
         self.pending_output.extend(self.navigator.take_output());
         self.pending_answers.extend(self.navigator.take_answers());
+    }
+
+    /// Drains the PIN operations widgets asked for since the last call.
+    pub fn take_pin_requests(&mut self) -> Vec<PinRequest> {
+        self.navigator.take_pin_requests()
+    }
+
+    /// Hands the widget on top the outcome of what it asked the security key
+    /// for.
+    pub fn deliver_fido_result(&mut self, result: Result<(), &FidoError>) {
+        self.navigator.fido_result(result);
+        self.collect_actions();
         self.dirty = true;
+    }
+
+    /// Whether the screen on top wants [`App::deliver_fido_status`].
+    #[must_use]
+    pub fn wants_fido_status(&self) -> bool {
+        self.navigator.wants_fido_status()
+    }
+
+    pub fn deliver_fido_status(&mut self, status: &FidoStatus, now: Instant) {
+        if self.navigator.fido_status(status, now) {
+            self.dirty = true;
+        }
+    }
+
+    /// Lets the interrupt screen follow its request.
+    pub fn update_prompt(&mut self, pending: &PendingPrompt) {
+        if self.navigator.prompt(pending) {
+            self.dirty = true;
+        }
     }
 
     /// Drains and returns any `OutputRequest`s accumulated since the last

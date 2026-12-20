@@ -346,7 +346,9 @@ fn passkeys_survive_persistence_and_debug_hides_the_key() {
     assert_eq!(crate::vault_persistence::load(&storage), items);
 
     let debug = format!("{items:?}");
-    assert!(debug.contains("[redacted]") && !debug.contains("171"), "{debug}");
+    // The key bytes are all 0xAB. A lone "171" could also be part of the
+    // random item ID, so look for two in a row, as a byte list prints them.
+    assert!(debug.contains("[redacted]") && !debug.contains("171, 171"), "{debug}");
     let answer = format!("{:?}", approve(Some("1234")));
     assert!(!answer.contains("1234"), "{answer}");
 }

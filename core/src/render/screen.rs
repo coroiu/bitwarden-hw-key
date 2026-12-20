@@ -16,6 +16,7 @@ use embedded_graphics::{
 use u8g2_fonts::types::{FontColor, HorizontalAlignment, VerticalPosition};
 use u8g2_fonts::FontRenderer;
 
+use crate::fido::{FidoError, FidoStatus, PendingPrompt};
 use crate::input::NavIntent;
 use crate::platform::HidLinkState;
 
@@ -312,13 +313,6 @@ impl Screen {
         }
     }
 
-    /// Draws the title bar (shield mark, title, position readout, the
-    /// keyboard-output-link Bluetooth glyph, sync status dot), the content
-    /// widgets (stacked vertically, sized via
-    /// `Widget::measure`), and the hint bar — pulling live overrides from
-    /// the focused widget's [`ChromeContribution`] (see
-    /// [`Self::chrome_contribution`]) over this screen's static
-    /// `title`/`hint` wherever the widget supplies one.
     /// Where each visible widget draws within `content`, stacked top-down.
     fn widget_areas(&self, content: Rectangle) -> Vec<Rectangle> {
         let mut areas = Vec::with_capacity(self.widgets.len());
@@ -338,6 +332,31 @@ impl Screen {
 
     pub(super) fn focused_captures_back(&self) -> bool {
         self.focused_index.is_some_and(|index| self.widgets[index].captures_back())
+    }
+
+    fn focused_widget(&mut self) -> Option<&mut Box<dyn Widget>> {
+        self.focused_index.map(|index| &mut self.widgets[index])
+    }
+
+    pub(super) fn wants_fido_status(&self) -> bool {
+        self.focused_index.is_some_and(|index| self.widgets[index].wants_fido_status())
+    }
+
+    pub(super) fn fido_status(&mut self, status: &FidoStatus, now: Instant) -> bool {
+        self.focused_widget().is_some_and(|widget| widget.on_fido_status(status, now))
+    }
+
+    pub(super) fn fido_result(&mut self, result: Result<(), &FidoError>) -> Action {
+        self.focused_widget().map_or(Action::None, |widget| widget.on_fido_result(result))
+    }
+
+    pub(super) fn prompt(&mut self, pending: &PendingPrompt) -> bool {
+        let mut changed = false;
+        // Not `any`: every widget has to see the prompt.
+        for widget in &mut self.widgets {
+            changed |= widget.on_prompt(pending);
+        }
+        changed
     }
 
     /// Ticks every widget and reports how much has to be redrawn.
@@ -364,6 +383,13 @@ impl Screen {
             .map_or(Redraw::Nothing, Redraw::Region)
     }
 
+    /// Draws the title bar (shield mark, title, position readout, the
+    /// keyboard-output-link Bluetooth glyph, sync status dot), the content
+    /// widgets (stacked vertically, sized via
+    /// `Widget::measure`), and the hint bar — pulling live overrides from
+    /// the focused widget's [`ChromeContribution`] (see
+    /// [`Self::chrome_contribution`]) over this screen's static
+    /// `title`/`hint` wherever the widget supplies one.
     pub(super) fn render(
         &self,
         chrome: &ChromeLayout,
