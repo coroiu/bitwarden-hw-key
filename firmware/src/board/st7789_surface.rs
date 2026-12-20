@@ -187,27 +187,13 @@ const BAND_BYTES: usize = DISPLAY_WIDTH as usize * BAND_ROWS as usize * 2;
 ///
 /// # Why not `Vec<u8>` (bead ai-bitwarden-hw-key-gty.9 PSRAM follow-up)
 ///
-/// Once PSRAM is enabled (`sdkconfig.defaults`'s `CONFIG_SPIRAM*` block,
-/// needed so `bhk_core`'s `FrameBuffer565` — a *second*, CPU-only
-/// 108,800-byte Rgb565 buffer — auto-routes to PSRAM instead of
-/// competing with BLE/NimBLE for the ~288KB of internal DRAM), ESP-IDF's
-/// default heap allocator (what a plain `vec![0u8; FRAME_BYTES]` goes
-/// through) would be equally free to serve THIS buffer from PSRAM too,
-/// once it clears `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL`'s 16KB threshold
-/// (this buffer is 108,800 bytes). That would be wrong specifically for
-/// this buffer: it's the literal DMA source `SpiDevice::write`'s hot-path
-/// blit hands to the SPI peripheral (see the module doc's "Hot-path
-/// blit" section), and this chip's GDMA cannot source a transfer from
-/// external PSRAM the way this write-only SPI path uses internal DRAM —
-/// silently losing this buffer to PSRAM would re-break (or intermittently
-/// corrupt) the exact DMA blit bead ego already fixed.
-/// `heap_caps_malloc(MALLOC_CAP_DMA | MALLOC_CAP_8BIT)` is the explicit,
-/// capability-based way to pin this ONE allocation to internal
-/// DMA-capable RAM regardless of the PSRAM-routing threshold — mirrors
-/// the same low-level, deliberately `unsafe` style already used for
-/// `spi_buffer` above (`Box::leak`), just via `heap_caps_malloc` instead
-/// of the Rust global allocator, since the Rust global allocator has no
-/// way to express "must be internal + DMA-capable".
+/// This is the source of `SpiDevice::write`'s hot-path blit (see the module
+/// doc's "Hot-path blit" section), so it must be internal, DMA-capable RAM.
+/// With PSRAM enabled (`sdkconfig.defaults`'s `CONFIG_SPIRAM*` block), a plain
+/// `Vec` gets no such guarantee: which heap serves it depends on
+/// `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL` and on how much internal RAM is free.
+/// `heap_caps_malloc(MALLOC_CAP_DMA | MALLOC_CAP_8BIT)` states the
+/// requirement explicitly, which the Rust global allocator cannot.
 struct DmaBuffer {
     ptr: *mut u8,
     len: usize,
