@@ -150,6 +150,41 @@ fn an_interrupt_over_the_detail_view_restores_it_after_the_answer() {
 }
 
 #[test]
+fn a_wink_blanks_the_display_briefly_and_wakes_a_sleeping_one() {
+    let mut app = App::new(320, 170, Vec::new());
+    let fido = FakeFido::default();
+    let mut platform = TestPlatform::new(fido.clone());
+    let (clock, shown) = (platform.clock.clone(), platform.display.clone());
+
+    let mut flushes_while_dark = 0;
+    drive(
+        &mut platform,
+        &mut app,
+        &mut LiveSync::default(),
+        Some(Duration::from_secs(10)),
+        9,
+        |i| match i {
+            2 => fido.0.borrow_mut().wink = true,
+            3 => {
+                flushes_while_dark = shown.0.borrow().full_flushes;
+                clock.advance(Duration::from_secs(1));
+            }
+            // Asleep, then winked awake.
+            5 => clock.advance(Duration::from_secs(11)),
+            7 => fido.0.borrow_mut().wink = true,
+            _ => {}
+        },
+    );
+
+    let shown = shown.0.borrow();
+    assert_eq!(
+        shown.power,
+        vec![DisplayPower::Off, DisplayPower::On, DisplayPower::Off, DisplayPower::On]
+    );
+    assert!(shown.full_flushes > flushes_while_dark, "redrawn after the blink");
+}
+
+#[test]
 fn a_prompt_while_asleep_wakes_the_display_and_is_presented() {
     let mut app = App::new(320, 170, Vec::new());
     let fido = FakeFido::default();

@@ -494,3 +494,39 @@ fn a_non_empty_pin_auth_is_rejected_without_a_prompt() {
     assert_eq!(auth.pending(), None);
     assert_eq!(device_count(&auth), 1);
 }
+
+#[test]
+fn only_a_stored_on_leaves_nfc_on() {
+    for (value, enabled) in [(None, true), (Some(1), true), (Some(0), false), (Some(0xFF), false)] {
+        let mut store = MemStore::default();
+        if let Some(byte) = value {
+            store.map.insert("nfc".to_owned(), vec![byte]);
+        }
+        let auth = Authenticator::new(store, TestRng(1), 0);
+        assert_eq!(auth.nfc_enabled(), enabled, "{value:?}");
+    }
+}
+
+#[test]
+fn refused_vault_passkeys_stay_out() {
+    let mut auth = Authenticator::new(MemStore::default(), TestRng(1), 0);
+    auth.refuse_vault_passkeys();
+    let vault = CredentialRecord {
+        source: Source::Vault { item_id: None },
+        credential_id: vec![1; 16],
+        rp_id: "example.com".to_owned(),
+        rp_id_hash: rp_id_hash("example.com"),
+        user_handle: vec![1],
+        user_name: None,
+        user_display_name: None,
+        rp_name: None,
+        private_key: PrivateKey::from_pkcs8_der(vec![1]),
+        algorithm: Algorithm::Es256,
+        discoverable: true,
+        counter: 0,
+        created_seq: 0,
+        creation_date: None,
+    };
+    auth.set_vault_passkeys(vec![vault]);
+    assert_eq!(auth.list_credentials().len(), 0);
+}

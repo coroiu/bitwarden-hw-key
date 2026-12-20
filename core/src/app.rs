@@ -668,6 +668,7 @@ impl App {
     }
 
     /// Marks every screen of this build as one the host can approve on.
+    #[cfg(any(test, feature = "test-banner"))]
     pub fn set_test_build(&mut self, test_build: bool) {
         self.navigator.set_test_build(test_build);
         self.dirty = true;

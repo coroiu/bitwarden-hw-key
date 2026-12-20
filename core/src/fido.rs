@@ -241,6 +241,12 @@ pub trait FidoLink {
         }
     }
 
+    /// Whether the host asked, since the last call, to be shown which device
+    /// this is. The run loop answers by flashing the screen.
+    fn take_wink(&mut self) -> bool {
+        false
+    }
+
     /// The platform's randomness, if it has a security key.
     fn pin_rng(&mut self) -> Option<PinRng>;
 
@@ -522,6 +528,10 @@ impl<S: FidoStore + 'static, R: CryptoRngCore + 'static> FidoLink for fido_core:
 
     fn cancel_arm(&mut self) {
         lock(self).disarm();
+    }
+
+    fn take_wink(&mut self) -> bool {
+        lock(self).take_wink()
     }
 
     fn pin_rng(&mut self) -> Option<PinRng> {

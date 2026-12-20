@@ -21,13 +21,17 @@
 //! single fixed pair of concrete types across all builds.
 
 use bhk_core::platform::{DisplaySurface, InputSource, Platform};
-use bhk_core::NoFido;
 
 use super::ble_keyboard::BleHidKeyboard;
 use super::clock::EspClock;
+use super::fido_store::BoardFidoStore;
+use super::hw_rng::HardwareRng;
 use super::nvs_storage::NvsStorage;
 use super::power::BoardPowerControl;
 use super::vault_blob_storage::VaultBlobStorage;
+
+/// The one authenticator, shared by the UI and the FIDO transports.
+pub type BoardFido = fido_core::Shared<BoardFidoStore, HardwareRng>;
 
 pub struct BoardPlatform<D: DisplaySurface, I: InputSource> {
     display: D,
@@ -48,8 +52,8 @@ pub struct BoardPlatform<D: DisplaySurface, I: InputSource> {
     /// The `PowerControl` capability (epic `ai-bitwarden-hw-key-194`, the
     /// deep-sleep mechanism). Concrete, mirroring `keyboard` above.
     power: BoardPowerControl,
-    /// Replaced by the real authenticator once this platform has one.
-    fido: NoFido,
+    /// The `FidoLink` capability.
+    fido: BoardFido,
 }
 
 impl<D: DisplaySurface, I: InputSource> BoardPlatform<D, I> {
@@ -62,13 +66,13 @@ impl<D: DisplaySurface, I: InputSource> BoardPlatform<D, I> {
     /// `?`) as unrecoverable boot failures rather than something this
     /// board adapter can degrade gracefully around.
     #[must_use]
-    pub fn new(display: D, input: I, storage: NvsStorage, vault_storage: VaultBlobStorage, power: BoardPowerControl, ble: bool) -> Self {
+    pub fn new(display: D, input: I, storage: NvsStorage, vault_storage: VaultBlobStorage, power: BoardPowerControl, fido: BoardFido, ble: bool) -> Self {
         let keyboard = if ble {
             BleHidKeyboard::new().expect("failed to initialize the BLE HID keyboard actuator")
         } else {
             BleHidKeyboard::off()
         };
-        Self { display, input, clock: EspClock, storage, vault_storage, keyboard, power, fido: NoFido }
+        Self { display, input, clock: EspClock, storage, vault_storage, keyboard, power, fido }
     }
 }
 
@@ -79,7 +83,7 @@ impl<D: DisplaySurface, I: InputSource> Platform for BoardPlatform<D, I> {
     type Storage = NvsStorage;
     type Keyboard = BleHidKeyboard;
     type Power = BoardPowerControl;
-    type Fido = NoFido;
+    type Fido = BoardFido;
     /// Bead `ai-bitwarden-hw-key-46o.3`: a real raw-partition-backed
     /// store, no longer aliasing `Storage`/`NvsStorage` (see
     /// `vault_storage`'s doc comment below and [`VaultBlobStorage`]'s own

@@ -23,11 +23,18 @@ const META_KEY: &str = "meta";
 const USE_KEY: &str = "use";
 const VERSION: u8 = 1;
 
+/// What [`FidoStore::get`] returns for a key that exists, or may exist, but
+/// cannot be read. It decodes as nothing, so whatever is stored there is
+/// treated as unreadable: a credential slot is never overwritten and the PIN
+/// counts as locked. Answering `None` would let the next write destroy it.
+pub const UNREADABLE: &[u8] = &[0xFF];
+
 /// Persistent key/value storage. Same shape as `bhk_core::platform::Storage`,
 /// repeated here so this crate does not depend on `bhk-core`.
 pub trait FidoStore {
     type Error;
 
+    /// `None` only if the key is absent; [`UNREADABLE`] if reading failed.
     fn get(&self, key: &str) -> Option<Vec<u8>>;
 
     /// # Errors
@@ -52,6 +59,8 @@ pub enum StoreError<E> {
     NotFound,
     /// The value could not be serialized.
     Encode,
+    /// The stored counters cannot be read, so none can safely be sent.
+    Unreadable,
     /// The underlying storage failed.
     Storage(E),
 }
@@ -62,6 +71,7 @@ impl<E: std::fmt::Debug> std::fmt::Display for StoreError<E> {
             Self::Full => f.write_str("credential store is full"),
             Self::NotFound => f.write_str("no such credential"),
             Self::Encode => f.write_str("could not serialize"),
+            Self::Unreadable => f.write_str("stored data is unreadable"),
             Self::Storage(e) => write!(f, "storage failed: {e:?}"),
         }
     }
@@ -122,6 +132,9 @@ pub struct DeviceCredentialStore<S> {
     storage: S,
     slots: Vec<Slot>,
     uses: Uses,
+    /// The stored overlay could not be read: leave it alone, so that a later
+    /// boot may still recover its counters.
+    keep_uses: bool,
     next_seq: u64,
 }
 
@@ -135,15 +148,19 @@ impl<S: FidoStore> DeviceCredentialStore<S> {
                 Some(bytes) => decode(&bytes).map_or(Slot::Unreadable, |r| Slot::Used(Box::new(r))),
             })
             .collect();
-        let uses: Uses = storage
-            .get(USE_KEY)
-            .and_then(|b| decode(&b))
-            .unwrap_or_default();
+        let (uses, keep_uses) = match storage.get(USE_KEY) {
+            None => (Uses::new(), false),
+            Some(bytes) => match decode(&bytes) {
+                Some(uses) => (uses, false),
+                None => (Uses::new(), true),
+            },
+        };
         let meta: u64 = storage.get(META_KEY).and_then(|b| decode(&b)).unwrap_or(1);
         let mut store = Self {
             storage,
             slots,
             uses,
+            keep_uses,
             next_seq: meta,
         };
         // A lost or stale `meta` must not make sequence numbers repeat.
@@ -284,21 +301,35 @@ impl<S: FidoStore> DeviceCredentialStore<S> {
         }
         self.storage.remove(USE_KEY).map_err(StoreError::Storage)?;
         self.uses.clear();
+        self.keep_uses = false;
         self.storage.remove(META_KEY).map_err(StoreError::Storage)?;
         self.next_seq = 1;
         Ok(())
     }
 
+    /// Whether the last counter sent for a credential with a vault counter is
+    /// unknown. Sending a lower one looks like a cloned authenticator.
+    fn counter_lost(&self, vault_counter: Option<u32>) -> bool {
+        self.keep_uses && vault_counter.is_some_and(|vault| vault > 0)
+    }
+
     /// The signature counter to send with no user presence: the last one
-    /// sent, without recording anything.
-    pub(crate) fn current_counter(&self, credential_id: &[u8], vault_counter: Option<u32>) -> u32 {
-        vault_counter.map_or(0, |vault| {
+    /// sent, without recording anything. `None` if it is unknown.
+    pub(crate) fn current_counter(
+        &self,
+        credential_id: &[u8],
+        vault_counter: Option<u32>,
+    ) -> Option<u32> {
+        if self.counter_lost(vault_counter) {
+            return None;
+        }
+        Some(vault_counter.map_or(0, |vault| {
             let local = self
                 .uses
                 .get(&ByteBuf::from(credential_id))
                 .map_or(0, |u| u.counter);
             vault.max(local)
-        })
+        }))
     }
 
     /// Records an assertion and returns the signature counter to send.
@@ -311,6 +342,9 @@ impl<S: FidoStore> DeviceCredentialStore<S> {
         credential_id: &[u8],
         vault_counter: Option<u32>,
     ) -> Result<u32, StoreError<S::Error>> {
+        if self.counter_lost(vault_counter) {
+            return Err(StoreError::Unreadable);
+        }
         let key = ByteBuf::from(credential_id);
         let counter = vault_counter.map_or(0, |vault| {
             let local = self.uses.get(&key).map_or(0, |u| u.counter);
@@ -327,7 +361,9 @@ impl<S: FidoStore> DeviceCredentialStore<S> {
                 counter,
             },
         );
-        save(&mut self.storage, USE_KEY, &uses)?;
+        if !self.keep_uses {
+            save(&mut self.storage, USE_KEY, &uses)?;
+        }
         self.uses = uses;
         self.next_seq += 1;
         Ok(counter)
@@ -335,7 +371,7 @@ impl<S: FidoStore> DeviceCredentialStore<S> {
 
     /// Best effort: a stale entry for a gone credential is harmless.
     fn forget_use(&mut self, credential_id: &[u8]) {
-        if self.uses.remove(&ByteBuf::from(credential_id)).is_some() {
+        if self.uses.remove(&ByteBuf::from(credential_id)).is_some() && !self.keep_uses {
             let _ = save(&mut self.storage, USE_KEY, &self.uses);
         }
     }

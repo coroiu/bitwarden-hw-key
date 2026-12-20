@@ -32,6 +32,7 @@ pub(crate) struct FakeState {
     pub pin_requests: Vec<PinRequest>,
     /// Outcomes for the next PIN operations and approvals; then success.
     pub refusals: std::collections::VecDeque<FidoError>,
+    pub wink: bool,
     /// Bump after changing `device` behind the app's back.
     pub revision: u64,
     /// Every `delete_credential` call.
@@ -104,6 +105,9 @@ impl FidoLink for FakeFido {
     }
     fn credentials_revision(&mut self) -> u64 {
         self.0.borrow().revision
+    }
+    fn take_wink(&mut self) -> bool {
+        std::mem::take(&mut self.0.borrow_mut().wink)
     }
     fn pin_rng(&mut self) -> Option<PinRng> {
         self.0.borrow().rng.clone()

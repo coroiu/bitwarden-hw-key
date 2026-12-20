@@ -48,11 +48,14 @@ def main():
     args = parser.parse_args()
 
     if args.list_hid:
+        from fido2.ctap2 import Ctap2
         from fido2.hid import CtapHidDevice
 
         for device in CtapHidDevice.list_devices():
             d = device.descriptor
             print(f"{d.vid:04x}:{d.pid:04x} {d.product_name} {d.path}")
+            info = Ctap2(device).get_info()
+            print(f"  getInfo: versions={info.versions} options={info.options}")
         return 0
 
     import scenarios

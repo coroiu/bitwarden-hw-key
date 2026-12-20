@@ -8,7 +8,7 @@ use p256::ecdsa::VerifyingKey;
 
 use super::*;
 use crate::credential::{Algorithm, PrivateKey};
-use crate::store::CAPACITY;
+use crate::store::{CAPACITY, UNREADABLE};
 
 /// A throwaway key made with `openssl`, encoded the way Bitwarden stores
 /// `keyValue`: unpadded base64url of PKCS#8 DER.
@@ -337,4 +337,60 @@ fn bitwarden_style_pkcs8_key_round_trips() {
     assert!(PrivateKey::from_pkcs8_der(vec![1, 2, 3])
         .signing_key()
         .is_err());
+}
+
+/// A store whose chosen keys exist but cannot be read.
+#[derive(Default)]
+struct Failing(MemStore, Vec<&'static str>);
+
+impl FidoStore for Failing {
+    type Error = ();
+
+    fn get(&self, key: &str) -> Option<Vec<u8>> {
+        if self.1.contains(&key) {
+            return Some(UNREADABLE.to_vec());
+        }
+        self.0.get(key)
+    }
+
+    fn set(&mut self, key: &str, value: Vec<u8>) -> Result<(), ()> {
+        self.0.set(key, value)
+    }
+
+    fn remove(&mut self, key: &str) -> Result<(), ()> {
+        self.0.remove(key)
+    }
+}
+
+#[test]
+fn a_slot_that_cannot_be_read_is_never_overwritten() {
+    let mut inner = MemStore::default();
+    inner.map.insert("c00".to_owned(), b"a private key".to_vec());
+    let mut store = DeviceCredentialStore::open(Failing(inner, vec!["c00"]));
+
+    store.insert(record(1, "example.com", 1)).unwrap();
+
+    let map = store.into_storage().0.map;
+    assert_eq!(map["c00"], b"a private key".to_vec());
+    assert!(map.contains_key("c01"));
+}
+
+#[test]
+fn an_overlay_that_cannot_be_read_is_left_alone() {
+    let mut inner = MemStore::default();
+    inner.map.insert("use".to_owned(), b"counters".to_vec());
+    let mut store = DeviceCredentialStore::open(Failing(inner, vec!["use"]));
+
+    // A counter that may be behind is never sent; without one, 0 is right.
+    assert_eq!(
+        store.record_use(&[1; 16], Some(3)),
+        Err(StoreError::Unreadable)
+    );
+    assert_eq!(store.current_counter(&[1; 16], Some(3)), None);
+    assert_eq!(store.record_use(&[1; 16], Some(0)).unwrap(), 0);
+    assert_eq!(store.record_use(&[1; 16], None).unwrap(), 0);
+    store.insert(record(1, "example.com", 1)).unwrap();
+    store.delete(&[1; 16]).unwrap();
+
+    assert_eq!(store.into_storage().0.map["use"], b"counters".to_vec());
 }
