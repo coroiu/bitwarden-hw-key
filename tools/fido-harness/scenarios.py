@@ -800,6 +800,8 @@ def back_home(emu, depth):
 
 
 def open_clear_all(emu, label):
+    # The device ignores input for 600 ms after a request screen closes.
+    time.sleep(0.7)
     press(emu, f"{label}-settings", "Next", "Next", "Next", "Activate")
     return press(emu, f"{label}-clear-confirm", "Next", "Activate")
 
