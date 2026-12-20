@@ -25,6 +25,9 @@ use std::convert::Infallible;
 use embedded_graphics::prelude::Size;
 use embedded_graphics::primitives::Rectangle;
 
+use std::time::Instant;
+
+use crate::fido::PromptAnswer;
 use crate::input::NavIntent;
 use crate::platform::{HidLinkState, OutputRequest};
 
@@ -74,6 +77,9 @@ pub enum Action {
     /// forwards it into its own pending-output buffer instead of pushing/
     /// popping anything; see `Navigator::take_output`.
     Emit(OutputRequest),
+    /// The user answered a security key prompt. Accumulated like `Emit` and
+    /// forwarded by `crate::run::run` to `Platform::fido`.
+    Answer { prompt_id: u32, answer: PromptAnswer },
     /// No navigation-stack action.
     #[default]
     None,
@@ -197,6 +203,18 @@ pub trait Widget {
     /// "its" right now. Defaults to `None` (no override): static labels,
     /// dividers, and any widget with nothing dynamic to report don't need
     /// to implement this.
+    /// Time passed. Returns whether the widget now renders differently. Only
+    /// the screen on top is ticked, once per frame.
+    fn tick(&mut self, _now: Instant) -> bool {
+        false
+    }
+
+    /// Whether `NavIntent::Back` goes to [`Widget::on_intent`] instead of
+    /// popping the screen.
+    fn captures_back(&self) -> bool {
+        false
+    }
+
     fn chrome_contribution(&self) -> Option<ChromeContribution> {
         None
     }

@@ -14,6 +14,7 @@
 //! — is W7's job.
 
 use bhk_core::platform::{DisplaySurface, InputSource, Platform};
+use bhk_core::NoFido;
 
 use super::clock::HostClock;
 use super::keyboard::SharedCapturingKeyboard;
@@ -52,6 +53,8 @@ pub struct HostPlatform<D: DisplaySurface, I: InputSource> {
     /// [`RecordingPowerControl`]'s doc comment for why the host's
     /// implementation is a recording/no-op stub rather than anything that
     /// actually sleeps the process.
+    /// Replaced by the real authenticator once this platform has one.
+    fido: NoFido,
     power: RecordingPowerControl,
 }
 
@@ -65,7 +68,7 @@ impl<D: DisplaySurface, I: InputSource> HostPlatform<D, I> {
         keyboard: SharedCapturingKeyboard,
         power: RecordingPowerControl,
     ) -> Self {
-        Self { display, input, clock: HostClock::new(), storage, vault_storage, keyboard, power }
+        Self { display, input, clock: HostClock::new(), storage, vault_storage, keyboard, power, fido: NoFido }
     }
 }
 
@@ -76,6 +79,7 @@ impl<D: DisplaySurface, I: InputSource> Platform for HostPlatform<D, I> {
     type Storage = FileStorage;
     type Keyboard = SharedCapturingKeyboard;
     type Power = RecordingPowerControl;
+    type Fido = NoFido;
     type VaultStorage = FileStorage;
 
     fn display(&mut self) -> &mut Self::Display {
@@ -100,6 +104,10 @@ impl<D: DisplaySurface, I: InputSource> Platform for HostPlatform<D, I> {
 
     fn keyboard(&mut self) -> &mut Self::Keyboard {
         &mut self.keyboard
+    }
+
+    fn fido(&mut self) -> &mut Self::Fido {
+        &mut self.fido
     }
 
     fn power(&mut self) -> &mut Self::Power {
@@ -188,6 +196,7 @@ mod tests {
                 password: format!("a-fairly-long-generated-password-string-{i}!"),
                 uri: Some(format!("https://login.example{i}.com/account/sign-in")),
                 notes: Some("A realistic notes field with a full sentence of content, matching the heavier-field-content case the old NVS sizing writeup called out as exceeding 64KB.".to_string()),
+                passkeys: Vec::new(),
             })
             .collect();
 

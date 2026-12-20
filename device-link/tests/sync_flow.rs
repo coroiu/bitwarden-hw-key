@@ -39,6 +39,7 @@ fn full_sync_begin_chunk_end_round_trip() {
                 password: format!("correct-horse-battery-staple-{i}"),
                 uri: Some(format!("https://service{i}.example.com")),
                 notes: if i % 3 == 0 { Some("some notes".into()) } else { None },
+                passkeys: Vec::new(),
             })
             .collect(),
     };
@@ -123,6 +124,7 @@ fn sync_flow_survives_being_fed_one_byte_at_a_time() {
             password: "hunter2".into(),
             uri: None,
             notes: None,
+            passkeys: Vec::new(),
         }],
     };
     let blob = to_cbor(&original).unwrap();

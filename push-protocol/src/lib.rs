@@ -28,6 +28,40 @@ pub struct Credential {
     pub password: String,       // Plaintext for now
     pub uri: Option<String>,    // "https://github.com"
     pub notes: Option<String>,
+    /// Absent from older senders and older stored files.
+    #[serde(default)]
+    pub passkeys: Vec<Passkey>,
+}
+
+/// A passkey of a vault item. `Debug` never prints the private key.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Passkey {
+    #[serde(with = "serde_bytes")]
+    pub credential_id: Vec<u8>,
+    pub rp_id: String,
+    #[serde(with = "serde_bytes")]
+    pub user_handle: Vec<u8>,
+    pub user_name: Option<String>,
+    pub user_display_name: Option<String>,
+    pub rp_name: Option<String>,
+    /// PKCS#8 DER, P-256.
+    #[serde(with = "serde_bytes")]
+    pub private_key: Vec<u8>,
+    pub discoverable: bool,
+    /// 0 means none.
+    pub counter: u32,
+    /// Unix seconds.
+    pub creation_date: Option<u64>,
+}
+
+impl std::fmt::Debug for Passkey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Passkey")
+            .field("rp_id", &self.rp_id)
+            .field("user_name", &self.user_name)
+            .field("private_key", &"[redacted]")
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

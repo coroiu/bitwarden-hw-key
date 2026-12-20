@@ -35,6 +35,7 @@ fn full_item() -> VaultItem {
         password: "correct-horse-battery-staple".to_string(),
         uri: Some("https://vault.bitwarden.com".to_string()),
         notes: Some("2FA backup codes are in the safe.".to_string()),
+        passkeys: Vec::new(),
     }
 }
 

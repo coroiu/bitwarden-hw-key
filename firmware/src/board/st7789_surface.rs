@@ -94,6 +94,7 @@
 //! up on real hardware but not in `cargo build`** — hardware-verify
 //! with a human watching the actual panel, not just that this compiles
 //! and boots.
+use bhk_core::platform::Rectangle;
 use bhk_core::platform::{DisplayPower, DisplaySurface, FrameBuffer565};
 use embedded_hal::digital::OutputPin;
 use embedded_hal::spi::SpiDevice;
@@ -351,6 +352,9 @@ const CASET_ARGS: [u8; 4] = [0x00, 0x00, 0x01, 0x3F];
 /// for the full derivation. `(sy=35, ey=204)` = `0x0023` / `0x00CC`.
 const RASET_ARGS: [u8; 4] = [0x00, 0x23, 0x00, 0xCC];
 
+/// `RASET`'s offset from a logical row (the 35 in [`RASET_ARGS`]).
+const ROW_OFFSET: u16 = 35;
+
 /// DCS instruction bytes this module sends directly (bypassing
 /// `mipidsi::dcs`'s typed command structs, which are private/internal to
 /// that crate's own dispatch): `CASET`, `RASET`, and `RAMWR`
@@ -456,6 +460,8 @@ pub struct St7789Surface {
     /// doc comment.
     frame_bytes: DmaBuffer,
     backlight: CtrlPin,
+    /// False while the controller's address window is a partial one.
+    window_is_full: bool,
     /// Kept alive for as long as the display is: dropping this would
     /// (per T-Embed-CC1101's own `factory.cpp`, which drives
     /// `BOARD_PWR_EN` low on shutdown) cut power to the panel. Never read
@@ -608,8 +614,35 @@ impl St7789Surface {
             dc,
             frame_bytes: DmaBuffer::new(FRAME_BYTES),
             backlight: backlight_pin,
+            window_is_full: true,
             _peripheral_power: peripheral_power,
         })
+    }
+}
+
+impl St7789Surface {
+    fn check_size(framebuffer: &FrameBuffer565) -> Result<(), St7789SurfaceError> {
+        let (expected_w, expected_h) = (u32::from(DISPLAY_WIDTH), u32::from(DISPLAY_HEIGHT));
+        if framebuffer.width() != expected_w || framebuffer.height() != expected_h {
+            return Err(St7789SurfaceError::FramebufferSizeMismatch {
+                expected: (expected_w, expected_h),
+                actual: (framebuffer.width(), framebuffer.height()),
+            });
+        }
+        Ok(())
+    }
+
+    /// Sets the `CASET`/`RASET` window, in logical (landscape) coordinates,
+    /// inclusive. The row offset is the one `RASET_ARGS` derives.
+    fn set_window(&mut self, x0: u16, y0: u16, x1: u16, y1: u16) -> Result<(), St7789SurfaceError> {
+        let pair = |start: u16, end: u16| {
+            let ([a, b], [c, d]) = (start.to_be_bytes(), end.to_be_bytes());
+            [a, b, c, d]
+        };
+        self.window_is_full = false;
+        send_command(&mut self.spi, &mut self.dc, dcs_command::CASET, &pair(x0, x1)).map_err(St7789SurfaceError::Spi)?;
+        send_command(&mut self.spi, &mut self.dc, dcs_command::RASET, &pair(y0 + ROW_OFFSET, y1 + ROW_OFFSET))
+            .map_err(St7789SurfaceError::Spi)
     }
 }
 
@@ -617,12 +650,10 @@ impl DisplaySurface for St7789Surface {
     type Error = St7789SurfaceError;
 
     fn flush(&mut self, framebuffer: &FrameBuffer565) -> Result<(), Self::Error> {
-        let (expected_w, expected_h) = (u32::from(DISPLAY_WIDTH), u32::from(DISPLAY_HEIGHT));
-        if framebuffer.width() != expected_w || framebuffer.height() != expected_h {
-            return Err(St7789SurfaceError::FramebufferSizeMismatch {
-                expected: (expected_w, expected_h),
-                actual: (framebuffer.width(), framebuffer.height()),
-            });
+        Self::check_size(framebuffer)?;
+        if !self.window_is_full {
+            self.set_window(0, 0, DISPLAY_WIDTH - 1, DISPLAY_HEIGHT - 1)?;
+            self.window_is_full = true;
         }
 
         // RAMWR: resets the controller's internal GRAM write pointer
@@ -654,6 +685,23 @@ impl DisplaySurface for St7789Surface {
         // `Spi`'s inherent `write()` would silently return the wrong
         // error type.
         SpiDevice::write(&mut self.spi, &self.frame_bytes).map_err(InterfaceError::Spi).map_err(St7789SurfaceError::Spi)
+    }
+
+    /// Blits `region` through a matching address window. The next full
+    /// [`DisplaySurface::flush`] restores the full-panel window.
+    fn flush_region(&mut self, framebuffer: &FrameBuffer565, region: Rectangle) -> Result<(), Self::Error> {
+        Self::check_size(framebuffer)?;
+        // Clipped to the panel, so every coordinate fits in a `u16`.
+        let panel = Rectangle::new(Default::default(), (u32::from(DISPLAY_WIDTH), u32::from(DISPLAY_HEIGHT)).into());
+        let area = region.intersection(&panel);
+        let Some(end) = area.bottom_right() else {
+            return Ok(());
+        };
+        let coordinate = |v: i32| u16::try_from(v).unwrap_or(0);
+        self.set_window(coordinate(area.top_left.x), coordinate(area.top_left.y), coordinate(end.x), coordinate(end.y))?;
+        send_command(&mut self.spi, &mut self.dc, dcs_command::RAMWR, &[]).map_err(St7789SurfaceError::Spi)?;
+        let len = framebuffer.write_region_be_bytes(area, &mut self.frame_bytes);
+        SpiDevice::write(&mut self.spi, &self.frame_bytes[..len]).map_err(InterfaceError::Spi).map_err(St7789SurfaceError::Spi)
     }
 
     /// **Backlight-only** this bead (`ai-bitwarden-hw-key-dje.1`): `Off`

@@ -60,6 +60,7 @@ mod tests {
             password: "hunter2".to_string(),
             uri: Some("https://example.com".to_string()),
             notes: None,
+            passkeys: Vec::new(),
         }
     }
 
@@ -112,6 +113,7 @@ mod tests {
             password: "s3cr3t".to_string(),
             uri: Some("https://github.com".to_string()),
             notes: Some("work account".to_string()),
+            passkeys: Vec::new(),
         };
         let expected_id = cred.id;
         let mut source = PushSyncSource::new(Arc::new(Mutex::new(vec![cred])));

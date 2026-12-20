@@ -14,8 +14,8 @@
 //! defined *in this crate*, so implementing it for the foreign `Credential`
 //! type is legal.
 
-use bhk_core::VaultItem;
-use push_protocol::Credential;
+use bhk_core::{VaultItem, VaultPasskey};
+use push_protocol::{Credential, Passkey};
 
 pub trait ToVaultItem {
     fn to_vault_item(&self) -> VaultItem;
@@ -30,6 +30,7 @@ impl ToVaultItem for Credential {
             password: self.password.clone(),
             uri: self.uri.clone(),
             notes: self.notes.clone(),
+            passkeys: self.passkeys.iter().map(to_vault_passkey).collect(),
         }
     }
 }
@@ -54,6 +55,37 @@ pub fn vault_item_to_credential(item: &VaultItem) -> Credential {
         password: item.password.clone(),
         uri: item.uri.clone(),
         notes: item.notes.clone(),
+        passkeys: item.passkeys.iter().map(to_wire_passkey).collect(),
+    }
+}
+
+fn to_vault_passkey(passkey: &Passkey) -> VaultPasskey {
+    VaultPasskey {
+        credential_id: passkey.credential_id.clone(),
+        rp_id: passkey.rp_id.clone(),
+        user_handle: passkey.user_handle.clone(),
+        user_name: passkey.user_name.clone(),
+        user_display_name: passkey.user_display_name.clone(),
+        rp_name: passkey.rp_name.clone(),
+        private_key: passkey.private_key.clone(),
+        discoverable: passkey.discoverable,
+        counter: passkey.counter,
+        creation_date: passkey.creation_date,
+    }
+}
+
+fn to_wire_passkey(passkey: &VaultPasskey) -> Passkey {
+    Passkey {
+        credential_id: passkey.credential_id.clone(),
+        rp_id: passkey.rp_id.clone(),
+        user_handle: passkey.user_handle.clone(),
+        user_name: passkey.user_name.clone(),
+        user_display_name: passkey.user_display_name.clone(),
+        rp_name: passkey.rp_name.clone(),
+        private_key: passkey.private_key.clone(),
+        discoverable: passkey.discoverable,
+        counter: passkey.counter,
+        creation_date: passkey.creation_date,
     }
 }
 
@@ -71,6 +103,18 @@ mod tests {
             password: "s3cr3t".to_string(),
             uri: Some("https://github.com".to_string()),
             notes: Some("work account".to_string()),
+            passkeys: vec![VaultPasskey {
+                credential_id: vec![1; 16],
+                rp_id: "github.com".to_string(),
+                user_handle: vec![2; 8],
+                user_name: Some("octocat".to_string()),
+                user_display_name: None,
+                rp_name: Some("GitHub".to_string()),
+                private_key: vec![3; 32],
+                discoverable: true,
+                counter: 7,
+                creation_date: Some(1_700_000_000),
+            }],
         };
 
         let credential = vault_item_to_credential(&item);

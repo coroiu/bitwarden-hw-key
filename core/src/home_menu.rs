@@ -222,6 +222,7 @@ mod tests {
             password: "hunter2".to_string(),
             uri: None,
             notes: None,
+            passkeys: Vec::new(),
         }]);
         assert_eq!(menu.vault_sublabel(), "1 credential");
 

@@ -40,6 +40,8 @@ pub use local::DeleteError;
 /// How long the user has to answer a prompt.
 pub const PROMPT_TIMEOUT_MS: u64 = 30 * 1000;
 
+const NFC_KEY: &str = "nfc";
+
 const CMD_MAKE_CREDENTIAL: u8 = 0x01;
 const CMD_GET_ASSERTION: u8 = 0x02;
 const CMD_GET_INFO: u8 = 0x04;
@@ -183,6 +185,8 @@ pub struct Authenticator<S, R> {
     arm: Option<Arm>,
     /// The response of the last resolved prompt, until its transport takes it.
     response: Option<(u32, Vec<u8>)>,
+    nfc_enabled: bool,
+    usb_mounted: bool,
 }
 
 fn status_response(status: Status) -> Vec<u8> {
@@ -193,7 +197,10 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
     /// Loads whatever `storage` holds, with no vault passkeys.
     pub fn new(storage: S, rng: R, now_ms: u64) -> Self {
         let pin = DevicePin::load(&storage, now_ms);
+        let nfc_enabled = storage.get(NFC_KEY).map_or(true, |v| v != [0]);
         Self {
+            nfc_enabled,
+            usb_mounted: false,
             credentials: CredentialSet::new(DeviceCredentialStore::open(storage)),
             pin,
             rng,
@@ -243,6 +250,62 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
             self.arm = None;
         }
         result
+    }
+
+    /// See [`DevicePin::change`]. A failure drops any NFC approval waiting
+    /// for its tap.
+    ///
+    /// # Errors
+    ///
+    /// As [`DevicePin::change`].
+    pub fn change_pin(
+        &mut self,
+        current: &str,
+        new: &str,
+        now_ms: u64,
+    ) -> Result<(), PinError<S::Error>> {
+        let storage = self.credentials.device_mut().storage_mut();
+        let result = self.pin.change(storage, current, new, now_ms, &mut self.rng);
+        if result.is_err() {
+            self.arm = None;
+        }
+        result
+    }
+
+    /// The user's NFC setting; on unless switched off. The NFC transport
+    /// obeys it, the engine does not.
+    #[must_use]
+    pub fn nfc_enabled(&self) -> bool {
+        self.nfc_enabled
+    }
+
+    /// Persists the NFC setting. Switching off drops an approval waiting for
+    /// its tap.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure; the setting is then unchanged.
+    pub fn set_nfc_enabled(&mut self, enabled: bool) -> Result<(), StoreError<S::Error>> {
+        let storage = self.credentials.device_mut().storage_mut();
+        storage
+            .set(NFC_KEY, vec![u8::from(enabled)])
+            .map_err(StoreError::Storage)?;
+        self.nfc_enabled = enabled;
+        if !enabled {
+            self.arm = None;
+        }
+        Ok(())
+    }
+
+    /// Whether the USB transport last reported being mounted by a host.
+    #[must_use]
+    pub fn usb_mounted(&self) -> bool {
+        self.usb_mounted
+    }
+
+    /// For the USB transport to report its state.
+    pub fn set_usb_mounted(&mut self, mounted: bool) {
+        self.usb_mounted = mounted;
     }
 
     /// Ends the PIN unlock window, for example on sleep. An NFC approval

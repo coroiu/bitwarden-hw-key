@@ -199,6 +199,7 @@ mod tests {
             password: "hunter2".to_string(),
             uri: Some("https://github.com".to_string()),
             notes: Some("some notes".to_string()),
+            passkeys: Vec::new(),
         }
     }
 

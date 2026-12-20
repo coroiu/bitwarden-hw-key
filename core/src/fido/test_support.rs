@@ -1,0 +1,274 @@
+//! A scriptable [`FidoLink`] and the platform stubs to run it in the loop.
+
+use std::cell::RefCell;
+use std::convert::Infallible;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use super::*;
+use crate::platform::{
+    Clock, DisplayPower, DisplaySurface, FrameBuffer565, HidLinkState, InputSource, KeyboardOutput,
+    OutputRequest, Platform, PowerControl, Rectangle, Storage,
+};
+use crate::input::NavIntent;
+use crate::sync_source::SyncSource;
+
+#[derive(Default)]
+pub(crate) struct FakeState {
+    pub prompt: Option<PendingPrompt>,
+    /// Every applied answer. Applying one ends the prompt.
+    pub answers: Vec<(u32, PromptAnswer)>,
+    pub device: Vec<PasskeyInfo>,
+    /// Every `set_vault_passkeys` call, as relying party IDs.
+    pub vault_pushes: Vec<Vec<String>>,
+    pub destructive_calls: u32,
+    pub pin_locks: u32,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct FakeFido(pub Rc<RefCell<FakeState>>);
+
+impl FakeFido {
+    pub fn ask(&self, id: u32, rp_id: &str) {
+        self.0.borrow_mut().prompt = Some(pending(id, rp_id));
+    }
+}
+
+pub(crate) fn pending(id: u32, rp_id: &str) -> PendingPrompt {
+    PendingPrompt {
+        prompt: Prompt {
+            id,
+            kind: PromptKind::SignIn,
+            transport: Transport::Usb,
+            rp_id: rp_id.to_owned(),
+            user_name: None,
+            user_display_name: None,
+            needs_pin: false,
+            deadline_ms: 30_000,
+            accounts: Vec::new(),
+            arm_only: false,
+        },
+        remaining: Duration::from_secs(30),
+        status: FidoStatus::default(),
+    }
+}
+
+impl FidoLink for FakeFido {
+    fn pending_prompt(&mut self) -> Option<PendingPrompt> {
+        self.0.borrow().prompt.clone()
+    }
+    fn resolve(&mut self, prompt_id: u32, answer: PromptAnswer) -> Result<(), FidoError> {
+        let mut state = self.0.borrow_mut();
+        if state.prompt.as_ref().map(|p| p.prompt.id) != Some(prompt_id) {
+            return Err(FidoError::NoSuchPrompt);
+        }
+        state.prompt = None;
+        state.answers.push((prompt_id, answer));
+        Ok(())
+    }
+    fn status(&mut self) -> FidoStatus {
+        FidoStatus::default()
+    }
+    fn list_credentials(&mut self) -> Vec<PasskeyInfo> {
+        self.0.borrow().device.clone()
+    }
+    fn delete_credential(&mut self, _credential_id: &[u8], _pin: &str) -> Result<(), FidoError> {
+        self.0.borrow_mut().destructive_calls += 1;
+        Ok(())
+    }
+    fn set_pin(&mut self, _pin: &str) -> Result<(), FidoError> {
+        Ok(())
+    }
+    fn change_pin(&mut self, _current: &str, _new: &str) -> Result<(), FidoError> {
+        Ok(())
+    }
+    fn verify_pin(&mut self, _pin: &str) -> Result<(), FidoError> {
+        Ok(())
+    }
+    fn lock_pin(&mut self) {
+        self.0.borrow_mut().pin_locks += 1;
+    }
+    fn factory_reset(&mut self) -> Result<(), FidoError> {
+        self.0.borrow_mut().destructive_calls += 1;
+        Ok(())
+    }
+    fn set_nfc_enabled(&mut self, _enabled: bool) -> Result<(), FidoError> {
+        Ok(())
+    }
+    fn set_vault_passkeys(&mut self, items: &[VaultItem]) {
+        let pushed = vault_records(items).into_iter().map(|r| r.rp_id).collect();
+        self.0.borrow_mut().vault_pushes.push(pushed);
+    }
+}
+
+/// What reached the display, inspectable after the platform moved into `run`.
+#[derive(Default)]
+pub(crate) struct Shown {
+    pub frame: Vec<u8>,
+    pub full_flushes: u32,
+    pub regions: Vec<Rectangle>,
+    pub power: Vec<DisplayPower>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Display(pub Rc<RefCell<Shown>>);
+
+fn bytes(framebuffer: &FrameBuffer565) -> Vec<u8> {
+    let mut out = vec![0; (framebuffer.width() * framebuffer.height() * 2) as usize];
+    framebuffer.write_be_bytes(&mut out);
+    out
+}
+
+impl DisplaySurface for Display {
+    type Error = Infallible;
+    fn flush(&mut self, framebuffer: &FrameBuffer565) -> Result<(), Infallible> {
+        let mut shown = self.0.borrow_mut();
+        shown.full_flushes += 1;
+        shown.frame = bytes(framebuffer);
+        Ok(())
+    }
+    fn flush_region(&mut self, framebuffer: &FrameBuffer565, region: Rectangle) -> Result<(), Infallible> {
+        let mut shown = self.0.borrow_mut();
+        shown.regions.push(region);
+        shown.frame = bytes(framebuffer);
+        Ok(())
+    }
+    fn set_power(&mut self, power: DisplayPower) -> Result<(), Infallible> {
+        self.0.borrow_mut().power.push(power);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Input(pub Rc<RefCell<Vec<NavIntent>>>);
+
+impl InputSource for Input {
+    fn poll(&mut self) -> Vec<NavIntent> {
+        std::mem::take(&mut self.0.borrow_mut())
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct TestClock(pub Rc<RefCell<Instant>>);
+
+impl Default for TestClock {
+    fn default() -> Self {
+        Self(Rc::new(RefCell::new(Instant::now())))
+    }
+}
+
+impl TestClock {
+    pub fn advance(&self, duration: Duration) {
+        *self.0.borrow_mut() += duration;
+    }
+}
+
+impl Clock for TestClock {
+    fn now(&self) -> Instant {
+        *self.0.borrow()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct NullStorage;
+
+impl Storage for NullStorage {
+    type Error = Infallible;
+    fn get(&self, _key: &str) -> Option<Vec<u8>> {
+        None
+    }
+    fn set(&mut self, _key: &str, _value: Vec<u8>) -> Result<(), Infallible> {
+        Ok(())
+    }
+}
+
+pub(crate) struct NullKeyboard;
+
+impl KeyboardOutput for NullKeyboard {
+    fn type_text(&mut self, _request: OutputRequest) -> bool {
+        true
+    }
+    fn link_state(&self) -> HidLinkState {
+        HidLinkState::Disconnected
+    }
+}
+
+pub(crate) struct NullPower;
+
+impl PowerControl for NullPower {
+    fn on_external_power(&self) -> bool {
+        true
+    }
+    fn enter_deep_sleep(&mut self) {}
+}
+
+pub(crate) struct TestPlatform<F> {
+    pub display: Display,
+    pub input: Input,
+    pub clock: TestClock,
+    pub storage: NullStorage,
+    pub keyboard: NullKeyboard,
+    pub power: NullPower,
+    pub fido: F,
+}
+
+impl<F: FidoLink> TestPlatform<F> {
+    pub fn new(fido: F) -> Self {
+        Self {
+            display: Display::default(),
+            input: Input::default(),
+            clock: TestClock::default(),
+            storage: NullStorage,
+            keyboard: NullKeyboard,
+            power: NullPower,
+            fido,
+        }
+    }
+}
+
+impl<F: FidoLink> Platform for TestPlatform<F> {
+    type Display = Display;
+    type Input = Input;
+    type Clock = TestClock;
+    type Storage = NullStorage;
+    type Keyboard = NullKeyboard;
+    type Power = NullPower;
+    type VaultStorage = NullStorage;
+    type Fido = F;
+
+    fn display(&mut self) -> &mut Display {
+        &mut self.display
+    }
+    fn input(&mut self) -> &mut Input {
+        &mut self.input
+    }
+    fn clock(&self) -> &TestClock {
+        &self.clock
+    }
+    fn storage(&mut self) -> &mut NullStorage {
+        &mut self.storage
+    }
+    fn keyboard(&mut self) -> &mut NullKeyboard {
+        &mut self.keyboard
+    }
+    fn power(&mut self) -> &mut NullPower {
+        &mut self.power
+    }
+    fn vault_storage(&mut self) -> &mut NullStorage {
+        &mut self.storage
+    }
+    fn fido(&mut self) -> &mut F {
+        &mut self.fido
+    }
+}
+
+/// A sync source whose content the test can change while `run` holds it.
+#[derive(Clone, Default)]
+pub(crate) struct LiveSync(pub Rc<RefCell<Vec<VaultItem>>>);
+
+impl SyncSource for LiveSync {
+    type Error = Infallible;
+    fn sync(&mut self) -> Result<Vec<VaultItem>, Infallible> {
+        Ok(self.0.borrow().clone())
+    }
+}

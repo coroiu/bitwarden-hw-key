@@ -63,6 +63,7 @@ fn vault_item(name: &str) -> VaultItem {
         password: String::new(),
         uri: None,
         notes: None,
+        passkeys: Vec::new(),
     }
 }
 

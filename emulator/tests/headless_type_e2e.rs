@@ -189,6 +189,7 @@ fn known_credential() -> Credential {
         // Website/Notes rows in between to miscount.
         uri: None,
         notes: None,
+        passkeys: Vec::new(),
     }
 }
 

@@ -734,6 +734,7 @@ mod tests {
                 password: "hunter2".to_string(),
                 uri: Some("https://github.com".to_string()),
                 notes: None,
+                passkeys: Vec::new(),
             }],
         }
     }
@@ -1254,6 +1255,7 @@ mod tests {
                     password: format!("Sup3r-S3cr3t-P@ssw0rd-Number-{i}-XyzAbc123"),
                     uri: Some(format!("https://service-{i}.example.com/login")),
                     notes: Some("Some notes text to pad out the payload a bit more.".to_string()),
+                    passkeys: Vec::new(),
                 })
                 .collect();
             let request = SyncRequest { credentials };

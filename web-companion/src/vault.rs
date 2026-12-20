@@ -204,6 +204,8 @@ fn cipher_view_to_credential(view: CipherView) -> Option<Credential> {
         password,
         uri,
         notes: view.notes,
+        // Filled from `login.fido2_credentials` by bead M3-50.
+        passkeys: Vec::new(),
     })
 }
 
