@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use esp_idf_hal::delay::{Ets, FreeRtos, TickType};
 use esp_idf_hal::gpio::{AnyIOPin, AnyOutputPin, Input, Output, PinDriver, Pull};
+use esp_idf_hal::cpu::Core;
 use esp_idf_hal::i2c::{I2cConfig, I2cDriver};
+use esp_idf_hal::task::thread::ThreadSpawnConfiguration;
 use esp_idf_hal::units::Hertz;
 
 use crate::board::board_config::NfcPeripherals;
@@ -93,11 +95,17 @@ pub fn prepare(p: NfcPeripherals, power: &mut AnyOutputPin) -> Nfc {
 /// Runs the card loop on its own thread. Call once GPIO15 is high.
 pub fn spawn(nfc: Nfc) {
     log_heap("before the NFC thread");
+    // Above everything else on the core NimBLE does not use: activation has
+    // a 5 ms deadline.
+    ThreadSpawnConfiguration { priority: 20, pin_to_core: Some(Core::Core1), ..Default::default() }
+        .set()
+        .expect("nfc: thread configuration");
     std::thread::Builder::new()
         .name("nfc-spike".into())
         .stack_size(8 * 1024)
         .spawn(move || Card::new(nfc).run())
         .expect("nfc: failed to spawn the thread");
+    ThreadSpawnConfiguration::default().set().expect("nfc: thread configuration");
 }
 
 /// `bytes` without its zero tail, at most 64 of them: enough to see what a
@@ -187,17 +195,23 @@ impl Pn532 {
     /// response data (without the response code).
     fn command(&mut self, command: &[u8], reply_len: usize, timeout: Option<Duration>) -> Result<Vec<u8>, String> {
         let frame = pn532_frame::encode(command).map_err(|e| format!("encode: {e:?}"))?;
+        let start = Instant::now();
         self.write(&frame)?;
+        let written = start.elapsed();
         self.wait_ready(Some(Duration::from_millis(100)))?;
         let mut ack = [0; 1 + pn532_frame::ACK.len()];
         self.read(&mut ack)?;
         if ack[1..] != pn532_frame::ACK {
             return Err(format!("bad ACK {ack:02x?}"));
         }
+        let acked = start.elapsed();
         if let Err(e) = self.wait_ready(timeout) {
             // Abort, so the next command is not ignored.
             let _ = self.write(&pn532_frame::ACK);
             return Err(e);
+        }
+        if command.first() == Some(&0x90) && command.get(1) == Some(&ATS[0]) {
+            log::info!("nfc: ATS us: written={} acked={} sent={}", written.as_micros(), acked.as_micros(), start.elapsed().as_micros());
         }
         let mut buf = vec![0; READ_BUF];
         let len = (1 + reply_len + pn532_frame::OVERHEAD).min(READ_BUF);
@@ -290,7 +304,7 @@ impl Pn532 {
         command.extend_from_slice(&[0; 18]); // FeliCa parameters
         command.extend_from_slice(&[0; 10]); // NFCID3t
         command.extend_from_slice(&[0, 0]); // no general or historical bytes
-        self.command(&command, 16, Some(TARGET_WAIT))
+        self.command(&command, 4, Some(TARGET_WAIT))
     }
 }
 
@@ -388,12 +402,14 @@ impl Card {
             match self.nfc.pn532.target_init() {
                 Ok(activation) => {
                     // Answer first, log afterwards.
+                    let got_rats = Instant::now();
                     let answered = if activation.get(1) == Some(&0xE0) {
                         self.transmit(&ATS)
                     } else {
                         Err("first frame is not RATS".into())
                     };
                     self.activations += 1;
+                    self.note(&format!("ATS sent {}us after the RATS was read", got_rats.elapsed().as_micros()));
                     self.note_bytes(&format!("ACTIVATED #{} mode+initiator", self.activations), &activation);
                     match answered {
                         Ok(()) => self.session(),
