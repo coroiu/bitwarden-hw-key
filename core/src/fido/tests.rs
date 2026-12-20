@@ -523,30 +523,43 @@ fn an_approval_at_the_deadline_costs_nothing_and_opens_nothing() {
 }
 
 #[test]
-fn an_nfc_approval_waits_for_one_tap_and_can_be_withdrawn() {
+fn nfc_mode_starts_with_the_pin_carries_out_one_tap_and_ends() {
     let mut link = real(MemStore::default());
     let mut request = MakeCredentialRequest::new("nfc.example", b"user");
     request.rk = Some(true);
-    let tap = |link: &Real| {
-        let _ = lock(link).begin(&request.to_bytes(), Transport::Nfc, now_ms());
-    };
-    let arm = |link: &mut Real| {
-        tap(link);
-        let pending = link.pending_prompt().unwrap();
-        assert!(pending.prompt.arm_only);
-        link.resolve(pending.prompt.id, approve(None)).unwrap();
-    };
+    let tap = |link: &Real| lock(link).begin(&request.to_bytes(), Transport::Nfc, now_ms());
 
-    arm(&mut link);
+    // Without NFC mode: refused, and the link says so.
+    assert!(matches!(tap(&link), fido_core::authenticator::Outcome::Done(r) if r == [0x27]));
+    assert!(matches!(
+        link.take_nfc_notice(),
+        Some(NfcNotice::NeedsNfcMode { .. })
+    ));
+    assert_eq!(link.take_nfc_notice(), None);
+
+    assert_eq!(link.start_nfc_mode("1234"), Err(FidoError::Pin(PinError::NotSet)));
+    link.set_pin("1234").unwrap();
+    assert!(matches!(
+        link.start_nfc_mode("0000"),
+        Err(FidoError::Pin(PinError::Wrong { .. }))
+    ));
+    assert!(!link.status().nfc_mode);
+
+    link.start_nfc_mode("1234").unwrap();
     let status = link.status();
-    assert!(status.nfc_armed && status.nfc_arm_remaining > Duration::from_secs(29));
-    link.cancel_arm();
-    assert!(!link.status().nfc_armed && link.status().nfc_arm_remaining.is_zero());
+    assert!(status.nfc_mode && status.nfc_mode_remaining > Duration::from_secs(59));
+    link.end_nfc_mode();
+    assert!(!link.status().nfc_mode && link.status().nfc_mode_remaining.is_zero());
 
-    arm(&mut link);
-    tap(&link);
-    assert!(!link.status().nfc_armed, "the second tap used it");
+    link.start_nfc_mode("1234").unwrap();
+    let outcome = tap(&link);
+    assert!(matches!(outcome, fido_core::authenticator::Outcome::Done(r) if r[0] == 0x00));
+    assert!(!link.status().nfc_mode, "the tap used it");
     assert_eq!(link.list_credentials().len(), 1);
+    assert!(matches!(link.take_nfc_notice(), Some(NfcNotice::Done { .. })));
+
+    link.set_nfc_enabled(false).unwrap();
+    assert_eq!(link.start_nfc_mode("1234"), Err(FidoError::NfcOff));
 }
 
 #[test]

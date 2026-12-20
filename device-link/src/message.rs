@@ -209,6 +209,15 @@ pub enum FidoTestDecision {
     },
     /// Deny the pending request.
     Deny,
+    /// Start NFC mode as the device's own PIN screen does: the PIN is checked
+    /// (and counts a retry if wrong). Starts no prompt; the tap that follows
+    /// is carried out without one.
+    NfcMode {
+        /// Device PIN as ASCII digits.
+        pin: String,
+    },
+    /// End NFC mode.
+    EndNfcMode,
 }
 
 /// Starts the outcome in the `Log` line a device writes for each
@@ -472,6 +481,8 @@ mod tests {
             FidoTestDecision::Approve { account_index: None, pin: None },
             FidoTestDecision::Approve { account_index: Some(2), pin: Some("0042".into()) },
             FidoTestDecision::Deny,
+            FidoTestDecision::NfcMode { pin: "0042".into() },
+            FidoTestDecision::EndNfcMode,
         ] {
             let frame = over_the_wire(MessageType::FidoTestDecision, &to_cbor(&decision).unwrap());
             assert_eq!(frame.msg_type, MessageType::FidoTestDecision);

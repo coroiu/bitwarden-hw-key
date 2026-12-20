@@ -71,7 +71,7 @@
 //!   corrected to the CC1101's actual wiring (bead ekd) but the encoder
 //!   itself has not yet been hardware-exercised.
 
-use esp_idf_hal::gpio::{AnyOutputPin, Gpio0, Gpio19, Gpio20, Gpio4, Gpio5};
+use esp_idf_hal::gpio::{AnyOutputPin, Gpio0, Gpio19, Gpio20, Gpio4, Gpio5, Gpio6};
 use esp_idf_hal::peripherals::Peripherals;
 use esp_idf_hal::spi::SPI2;
 use esp_idf_hal::usb_serial::USB_SERIAL;
@@ -84,9 +84,8 @@ use esp_idf_hal::usb_serial::USB_SERIAL;
 /// (Plain T-Embed's `pin_config.h` has `PIN_ENCODE_A`/`B` = GPIO2/GPIO1 —
 /// different pins; that was the pre-correction, wrong value here.) The
 /// CC1101 also has an independent user button on GPIO6
-/// (`BOARD_USER_KEY`), intentionally left unwired — see `rotary_input`'s
-/// module doc. Untested: pull configuration and debounce (see
-/// `rotary_input`).
+/// (`BOARD_USER_KEY`, see [`USER_KEY_PIN`]). Untested: pull configuration
+/// and debounce (see `rotary_input`).
 pub const ENCODER_PIN_A: u8 = 4;
 pub const ENCODER_PIN_B: u8 = 5;
 
@@ -96,6 +95,17 @@ pub const ENCODER_PIN_B: u8 = 5;
 /// `ENCODER_KEY` (also GPIO0) — this one pin happens to agree between
 /// variants, unlike `ENCODER_PIN_A`/`B` above.
 pub const ENCODER_BUTTON_PIN: u8 = 0;
+
+/// The T-Embed CC1101's extra (side) user button, the one that is Back on
+/// every screen but Home and starts NFC mode there.
+///
+/// Source: LilyGo `T-Embed-CC1101/examples/utilities.h`
+/// `#define BOARD_USER_KEY 6`, checked 2026-12-20 against `docs/pinmap_cn.md`
+/// and `examples/factory/factory.cpp`, which configures it as
+/// `pinMode(BOARD_USER_KEY, INPUT_PULLUP)` and wakes from deep sleep on it
+/// with `ESP_EXT1_WAKEUP_ANY_LOW`: active low with a pull-up, independent of
+/// the encoder (which is GPIO0, the strapping pin, not this one).
+pub const USER_KEY_PIN: u8 = 6;
 
 /// ST7789 SPI bus pins (clock + MOSI; the panel is write-only, no MISO).
 ///
@@ -174,6 +184,8 @@ pub struct BoardPeripherals {
     pub encoder_pin_a: Gpio4,
     pub encoder_pin_b: Gpio5,
     pub encoder_button: Gpio0,
+    /// The extra (side) button, [`USER_KEY_PIN`].
+    pub user_key: Gpio6,
     /// PN532 NFC controller on I2C0 (`BOARD_PN532_*` in `utilities.h`). The
     /// bus is shared with the BQ27220 and BQ25896.
     #[cfg(feature = "nfc")]
@@ -246,6 +258,7 @@ impl BoardPeripherals {
             encoder_pin_a: p.pins.gpio4,
             encoder_pin_b: p.pins.gpio5,
             encoder_button: p.pins.gpio0,
+            user_key: p.pins.gpio6,
             #[cfg(feature = "nfc")]
             nfc: NfcPeripherals {
                 i2c: p.i2c0,
@@ -273,4 +286,5 @@ const _: () = {
     assert!(ENCODER_PIN_A == 4);
     assert!(ENCODER_PIN_B == 5);
     assert!(ENCODER_BUTTON_PIN == 0);
+    assert!(USER_KEY_PIN == 6);
 };

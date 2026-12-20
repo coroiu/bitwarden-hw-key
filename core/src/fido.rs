@@ -22,12 +22,15 @@ use std::rc::Rc;
 use std::sync::{MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use fido_core::authenticator::{Authenticator, Decision, ResolveError};
+use fido_core::authenticator::{Authenticator, Decision, NfcModeError, ResolveError};
 use fido_core::credential::{rp_id_hash, Algorithm, CredentialRecord, PrivateKey};
 use fido_core::store::{FidoStore, StoreError};
 use rand_core::{CryptoRngCore, RngCore};
 
-pub use fido_core::authenticator::{Account, Prompt, PromptKind, Transport};
+pub use fido_core::authenticator::{
+    Account, NfcNotice, NfcOperation, NfcOutcome, Prompt, PromptKind, Transport,
+    NFC_MODE_TIMEOUT_MS,
+};
 pub use fido_core::credential::Source;
 pub use fido_core::pin::{PinError, MAX_PIN_LEN, MIN_PIN_LEN};
 
@@ -57,10 +60,11 @@ pub struct FidoStatus {
     pub pin_retries_left: u8,
     /// Zero when attempts are not currently refused.
     pub pin_cooldown: Duration,
-    /// An NFC approval is waiting for the second tap.
-    pub nfc_armed: bool,
-    /// How long it still waits; zero without one.
-    pub nfc_arm_remaining: Duration,
+    /// NFC mode is on: the next registration or sign-in over NFC is carried
+    /// out.
+    pub nfc_mode: bool,
+    /// How long it still lasts; zero when it is off.
+    pub nfc_mode_remaining: Duration,
 }
 
 /// A request waiting for the user, as of the moment it was polled.
@@ -113,6 +117,8 @@ pub enum PinRequest {
     Delete { credential_id: Vec<u8>, pin: String },
     /// The NFC switch. No PIN involved; it shares the PIN operations' path.
     SetNfc(bool),
+    /// [`FidoLink::start_nfc_mode`].
+    StartNfcMode(String),
     /// [`FidoLink::factory_reset`]. No PIN: it is the way out of a locked one.
     FactoryReset,
 }
@@ -124,6 +130,7 @@ impl std::fmt::Debug for PinRequest {
             Self::Set(_) => "Set(<redacted>)",
             Self::Change { .. } => "Change(<redacted>)",
             Self::Delete { .. } => "Delete(<redacted>)",
+            Self::StartNfcMode(_) => "StartNfcMode(<redacted>)",
             Self::SetNfc(true) => "SetNfc(true)",
             Self::SetNfc(false) => "SetNfc(false)",
             Self::FactoryReset => "FactoryReset",
@@ -151,6 +158,8 @@ pub enum FidoError {
     /// Approval needs the PIN.
     PinRequired,
     NoSuchAccount,
+    /// NFC is switched off in Settings.
+    NfcOff,
     Pin(PinError<()>),
     /// No such device passkey.
     NotFound,
@@ -165,6 +174,7 @@ impl std::fmt::Display for FidoError {
             Self::NoSuchPrompt => ResolveError::NoSuchPrompt.fmt(f),
             Self::PinRequired => ResolveError::PinRequired.fmt(f),
             Self::NoSuchAccount => ResolveError::NoSuchAccount.fmt(f),
+            Self::NfcOff => f.write_str("NFC is off in Settings"),
             Self::Pin(error) => error.fmt(f),
             Self::NotFound => f.write_str("no such passkey"),
             Self::Storage => f.write_str("storage failed"),
@@ -219,11 +229,23 @@ pub trait FidoLink {
     /// [`FidoError`].
     fn verify_pin(&mut self, pin: &str) -> Result<(), FidoError>;
 
-    /// Ends the unlock window (and drops a waiting NFC approval).
+    /// Ends the unlock window, and NFC mode with it.
     fn lock_pin(&mut self);
 
-    /// Withdraws the NFC approval waiting for its tap, if any.
-    fn cancel_arm(&mut self);
+    /// Verifies `pin` and turns NFC mode on: for [`NFC_MODE_TIMEOUT_MS`] the
+    /// next registration or sign-in over NFC is carried out, as verified.
+    ///
+    /// # Errors
+    ///
+    /// [`FidoError`]; NFC mode is then as it was.
+    fn start_nfc_mode(&mut self, pin: &str) -> Result<(), FidoError>;
+
+    /// Turns NFC mode off.
+    fn end_nfc_mode(&mut self);
+
+    /// What NFC last had to say (a tap was carried out, or refused for lack of
+    /// NFC mode), once.
+    fn take_nfc_notice(&mut self) -> Option<NfcNotice>;
 
     /// Carries out what a widget asked for.
     ///
@@ -237,6 +259,7 @@ pub trait FidoLink {
             PinRequest::Change { current, new } => self.change_pin(current, new),
             PinRequest::Delete { credential_id, pin } => self.delete_credential(credential_id, pin),
             PinRequest::SetNfc(enabled) => self.set_nfc_enabled(*enabled),
+            PinRequest::StartNfcMode(pin) => self.start_nfc_mode(pin),
             PinRequest::FactoryReset => self.factory_reset(),
         }
     }
@@ -299,7 +322,13 @@ impl FidoLink for NoFido {
         Err(FidoError::Unavailable)
     }
     fn lock_pin(&mut self) {}
-    fn cancel_arm(&mut self) {}
+    fn start_nfc_mode(&mut self, _pin: &str) -> Result<(), FidoError> {
+        Err(FidoError::Unavailable)
+    }
+    fn end_nfc_mode(&mut self) {}
+    fn take_nfc_notice(&mut self) -> Option<NfcNotice> {
+        None
+    }
     fn pin_rng(&mut self) -> Option<PinRng> {
         None
     }
@@ -395,8 +424,8 @@ fn status_of<S: FidoStore, R: CryptoRngCore>(
         pin_locked: pin.is_locked(),
         pin_retries_left: pin.retries_left(),
         pin_cooldown: Duration::from_millis(pin.cooldown_remaining_ms(now)),
-        nfc_armed: authenticator.is_armed(now),
-        nfc_arm_remaining: Duration::from_millis(authenticator.arm_remaining_ms(now)),
+        nfc_mode: authenticator.is_nfc_mode(now),
+        nfc_mode_remaining: Duration::from_millis(authenticator.nfc_mode_remaining_ms(now)),
     }
 }
 
@@ -539,8 +568,21 @@ impl<S: FidoStore + 'static, R: CryptoRngCore + 'static> FidoLink for fido_core:
         lock(self).lock_pin();
     }
 
-    fn cancel_arm(&mut self) {
-        lock(self).disarm();
+    fn start_nfc_mode(&mut self, pin: &str) -> Result<(), FidoError> {
+        lock(self)
+            .start_nfc_mode(pin, now_ms())
+            .map_err(|error| match error {
+                NfcModeError::NfcOff => FidoError::NfcOff,
+                NfcModeError::Pin(error) => pin_error(error),
+            })
+    }
+
+    fn end_nfc_mode(&mut self) {
+        lock(self).end_nfc_mode();
+    }
+
+    fn take_nfc_notice(&mut self) -> Option<NfcNotice> {
+        lock(self).take_nfc_notice()
     }
 
     fn take_wink(&mut self) -> bool {

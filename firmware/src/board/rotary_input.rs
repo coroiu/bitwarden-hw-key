@@ -80,7 +80,7 @@ use std::time::Instant;
 
 use bhk_core::{platform::InputSource, NavIntent};
 use button_driver::{Button, ButtonConfig, State};
-use esp_idf_hal::gpio::{Gpio0, Gpio4, Gpio5, Input, InterruptType, PinDriver, Pull};
+use esp_idf_hal::gpio::{Gpio0, Gpio4, Gpio5, Gpio6, Input, InterruptType, PinDriver, Pull};
 use esp_idf_hal::sys::{gpio_get_level, gpio_intr_enable, EspError};
 
 /// Signed per-transition delta table, indexed `[prev_state][cur_state]`,
@@ -218,12 +218,10 @@ impl EncoderIsrState {
 /// encoder wiring knowledge, not board-specific pin-map knowledge — it
 /// belongs with the driver, not `board_config`.
 ///
-/// The T-Embed CC1101 also has an independent user button on GPIO6
-/// (`BOARD_USER_KEY`, separate from the encoder's own press), a
-/// candidate for a dedicated `Back` in the future. It is intentionally
-/// **not** wired up here — out of scope for this pass, tracked in bead
-/// ai-bitwarden-hw-key-ekd alongside the rest of the multi-variant board
-/// selection.
+/// The T-Embed CC1101's independent user button on GPIO6
+/// (`BOARD_USER_KEY`, separate from the encoder's own press) is read here too,
+/// but never as a [`NavIntent`]: it is [`InputSource::take_extra_key`], which
+/// the run loop turns into Back, or into NFC mode on the home menu.
 pub struct RotaryEncoderInput {
     /// Kept alive for as long as this `RotaryEncoderInput` is: dropping
     /// either would tear down its pull-up/interrupt configuration and
@@ -240,6 +238,8 @@ pub struct RotaryEncoderInput {
     pin_b: PinDriver<'static, Gpio5, Input>,
     encoder: Arc<EncoderIsrState>,
     button: Button<PinDriver<'static, Gpio0, Input>, Instant>,
+    /// The extra button, active low on a pull-up (see `USER_KEY_PIN`).
+    extra: Button<PinDriver<'static, Gpio6, Input>, Instant>,
 }
 
 impl RotaryEncoderInput {
@@ -258,13 +258,15 @@ impl RotaryEncoderInput {
     /// inspected on hardware to confirm it doesn't already provide its
     /// own pull-ups (which would make this redundant but harmless) or,
     /// worse, pull-downs (which would make this wrong).
-    pub fn new(pin_a: Gpio4, pin_b: Gpio5, button_pin: Gpio0) -> Result<Self, EspError> {
+    pub fn new(pin_a: Gpio4, pin_b: Gpio5, button_pin: Gpio0, extra_pin: Gpio6) -> Result<Self, EspError> {
         let mut a = PinDriver::input(pin_a)?;
         a.set_pull(Pull::Up)?;
         let mut b = PinDriver::input(pin_b)?;
         b.set_pull(Pull::Up)?;
         let mut btn = PinDriver::input(button_pin)?;
         btn.set_pull(Pull::Up)?;
+        let mut extra = PinDriver::input(extra_pin)?;
+        extra.set_pull(Pull::Up)?;
 
         // Direction: see `EncoderIsrState::lead_pin`'s doc comment for
         // the full history. `lead = a` (GPIO4/ENCODER_PIN_A), `lag = b`
@@ -305,6 +307,13 @@ impl RotaryEncoderInput {
             encoder,
             button: Button::new(
                 btn,
+                ButtonConfig {
+                    mode: button_driver::Mode::PullUp,
+                    ..Default::default()
+                },
+            ),
+            extra: Button::new(
+                extra,
                 ButtonConfig {
                     mode: button_driver::Mode::PullUp,
                     ..Default::default()
@@ -369,5 +378,13 @@ impl InputSource for RotaryEncoderInput {
             self.button.raw_state(),
             State::Down(_) | State::Pressed(_) | State::Held(_)
         )
+    }
+
+    fn take_extra_key(&mut self) -> bool {
+        // A click, so a hold is not also a press; debounced by the driver.
+        self.extra.tick();
+        let clicked = self.extra.is_clicked();
+        self.extra.reset();
+        clicked
     }
 }

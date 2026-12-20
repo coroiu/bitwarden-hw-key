@@ -28,8 +28,9 @@ Each of these is an exit criterion of a spike:
 - The PHY selection survives `esp_restart`.
 - Setting `RTC_CNTL_FORCE_DOWNLOAD_BOOT` and restarting reaches ROM download over USB-Serial-JTAG once the PHY is handed back.
 - The PN532 per-command time budget (roughly 1 s is assumed).
-- Android tolerates the two-tap NFC flow.
+- ~~Android tolerates the two-tap NFC flow.~~ It does not (qqo.52): see D7 and "NFC mode".
 - Android accepts a FIDO_2_0 authenticator with built-in UV and no clientPin.
+- NFC mode on a real Android phone and on the board (qqo.52): one tap completes a registration and a sign-in, the PIN-verified UV claim is accepted by sites, and GPIO6 reads as active low with the driver's debounce. Proven so far only in the emulator, host tests and the Python harness.
 - The `p256` crate builds for xtensa and signs fast enough.
 
 ## Decision
@@ -51,7 +52,7 @@ Each of these is an exit criterion of a spike:
 | D4 | The signature counter is always 0 for device-created credentials. Vault credentials with a non-zero counter use max(vault counter, local overlay) + 1, persisted in a local overlay. |
 | D5 | Attestation is "packed" self-attestation (signed with the credential key, no `x5c`). |
 | D6 | Consent is non-blocking. The engine returns `Pending(prompt)` and the UI later calls `resolve(decision)`. One request at a time; others get busy. |
-| D7 | NFC consent is two-tap by default, with a held tap as an option. |
+| D7 | NFC consent is **NFC mode** (amended 2026-12-20, qqo.52; replaces two-tap and held tap, which were unusable on Android): the user starts it on the device with the PIN, and one tap then performs one registration or sign-in with no further confirmation. |
 | D8 | Composite USB with a runtime safe mode. The PHY switches as the last init step. |
 | D9 | A device-link `Reboot` command with targets Normal, SafeUsb and Download. |
 | D10 | Vault-sourced passkeys travel inside the existing vault sync. |
@@ -94,13 +95,21 @@ The feature stays behind `usb-otg`, off by default, until the hardware tests pas
 
 **USB:** keepalive `STATUS_UPNEEDED` every 100 ms while pending. CANCEL returns `CTAP2_ERR_KEEPALIVE_CANCEL`. The 30 s timeout returns `CTAP2_ERR_USER_ACTION_TIMEOUT`. A long-press returns `CTAP2_ERR_OPERATION_DENIED`. Silent `up=false` probes are answered with no prompt.
 
-**NFC two-tap:**
+**NFC mode** (amended 2026-12-20, qqo.52; this replaces the two-tap design and the held-tap option, both removed):
 
-1. Tap 1 creates the prompt and returns a "not approved" status at once (0x27 or 0x2F, chosen by spike).
-2. The press (after the PIN if needed) arms a single-use window of 30 s, bound to the rpIdHash, operation kind, picked account and UV state.
-3. Tap 2 with a matching request completes. A non-matching request gets "not approved" and does not consume the arm.
+Why two-tap failed: after the first tap the user has to take the phone away to press the device, and Android reads that as the end of the request; GMS treats 0x27 and 0x2F as final and never polls (`NFCCTAP_MSG` arrives with P1=00), so a held tap cannot work either. The request had to be started again, and could never reach the second tap.
 
-A held tap is used only if a spike shows Android and the PN532 support it. **Blind pre-arming is not approved.** If neither mode works on Android, the NFC track stops and Andreas is asked. If Android only verifies with a host-typed PIN, NFC ships press-only and that is reported to Andreas.
+1. The extra button (GPIO6, the T-Embed CC1101's `BOARD_USER_KEY`, checked against LilyGo `utilities.h`, `pinmap_cn.md` and `factory.cpp`: `INPUT_PULLUP`, active low, independent of the encoder) on the home menu wakes the screen and asks for the PIN. With no PIN set it says so ("NFC mode needs a PIN") and offers nothing.
+2. A correct PIN starts NFC mode: a 60 s countdown screen. The PIN counts as verified, so the response claims UV. The PIN check does not leave the USB unlock window open.
+3. One tap then performs one registration or sign-in with no confirmation, and ends the mode whatever the outcome (success, already registered, storage full). The screen afterwards shows which site and account it was ("Passkey created", "Passkey replaced", "Signed in", "Already registered", "Passkey storage full").
+4. NFC mode ends on: the button again, long-press, the timeout, screen sleep, NFC switched off, or factory reset.
+5. A tap that needs the user while not in NFC mode is refused at once (0x27, nothing is left to approve) and the screen says to press the extra button on the home menu.
+6. These do not consume the mode: SELECT, getInfo, `authenticatorSelection`, the zero-length `pinUvAuthParam` touch probe, and `up=false` pre-flight requests (Android sends the pre-flight, unprompted and with UP=0, before the real getAssertion). A request that finds no credential does not either. Losing the field does not end the mode.
+7. USB is unchanged: a prompt on screen, press approves, long-press denies. A USB prompt in flight makes NFC answer CHANNEL_BUSY.
+8. Several accounts for one site: the **most recently used** is signed in with, and `userSelected` is false for it. `authenticatorGetNextAssertion` was weighed and not built: each assertion costs about 190 ms of signing plus about 320 ms of key load against the roughly 600 ms (OK) to 900 ms (dropped) NFC per-APDU budget, and it would hand the phone the list of accounts without the user having chosen on the device. An `allowList` still decides the account. The result screen names the account used, so a wrong pick is visible; the picker stays a USB feature.
+9. The extra button is also Back on every screen but the home menu, through the same path as the long-press, so screens that capture Back decide: a request prompt is denied, PIN entry and NFC mode are left.
+
+Test builds (`--fido-test-approve`, `fido-test-approve`) can start and end NFC mode over HTTP (`POST /api/nfc/mode`) or device-link (`FidoTestDecision::NfcMode`), through the same `start_nfc_mode` the PIN screen calls; production builds have neither.
 
 ### 4. UI rules
 
@@ -136,7 +145,9 @@ A held tap is used only if a spike shows Android and the PN532 support it. **Bli
 | Burn the USB_PHY_SEL eFuse | Rejected. Irreversible, and eFuses are never burned. |
 | Passkeys in the `bhk` NVS namespace | Rejected. Couples device secrets to settings wipes. |
 | InputInject as the only test approval | Rejected. It did not drive typing in earlier work; `FidoTestDecision` is the primary path. |
-| Blind NFC pre-arming | Not approved. |
+| Blind NFC pre-arming | Not approved. NFC mode is not blind: the PIN is entered on the device first, and it covers one tap. |
+| NFC two-tap, held tap | Removed (qqo.52): Android cannot complete either. |
+| `authenticatorGetNextAssertion` over NFC | Not built: exceeds the NFC time budget and exposes the account list to the phone. |
 
 ## Consequences
 

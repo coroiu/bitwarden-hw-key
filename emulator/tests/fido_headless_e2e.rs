@@ -1,7 +1,8 @@
 //! The security key, end to end through the real `desktop` binary (bead
-//! `ai-bitwarden-hw-key-qqo.22`): `makeCredential` over `CTAPHID`/TCP and over
-//! NFC two-tap, watched through `/api/screenshot` and answered through
-//! `/api/fido/decision`.
+//! `ai-bitwarden-hw-key-qqo.22`): `makeCredential` over `CTAPHID`/TCP, watched
+//! through `/api/screenshot` and answered through `/api/fido/decision`, and
+//! over NFC, which is refused outside NFC mode. (The one-tap flow in NFC mode
+//! needs a PIN, which the Python harness seeds; see `tools/fido-harness`.)
 //!
 //! The binary runs in a temporary directory, so its `./data` is throwaway, and
 //! on free ports.
@@ -238,20 +239,22 @@ fn make_credential_over_usb_and_nfc_is_prompted_approved_and_attested() {
     // Back on Home, which now counts the passkey.
     let home = emulator.settled_screenshot(&home);
 
-    // NFC: the first tap is refused and only raises the prompt.
+    // NFC outside NFC mode: refused, nothing to approve, and the device says
+    // why.
     let request = MakeCredentialRequest::new("nfc.example", &[2]);
     let (data, status) = emulator.tap(&request.to_bytes());
     assert_eq!((data, status), (vec![0x27], [0x90, 0x00]));
     emulator.ok("POST", "/api/nfc/field", b"off");
+    let state = emulator.state();
+    assert_eq!(state["pending"], Value::Null);
+    assert_eq!(state["nfc_last"]["kind"], "needs_nfc_mode");
+    assert_eq!(state["nfc_last"]["rp_id"], "nfc.example");
+    assert_eq!(state["nfc_mode"], false);
+    assert_eq!(state["device_credentials"], 1, "nothing was created");
     emulator.screenshot_where(|png| png != home);
-    assert_eq!(emulator.state()["pending"]["arm_only"], true);
-
-    emulator.approve();
-    assert_eq!(emulator.state()["nfc_armed"], true);
-    let (data, status) = emulator.tap(&request.to_bytes());
-    assert_eq!(status, [0x90, 0x00]);
-    let _ = verify_attestation(&data, &request);
-    assert_eq!(emulator.state()["device_credentials"], 2);
+    // NFC mode needs a PIN, and this device has none.
+    let (status, _) = emulator.request("POST", "/api/nfc/mode", br#"{"pin":"1234"}"#);
+    assert_eq!(status, 409);
     assert!(emulator.dir.join("data/fido.json").exists());
 
     // A synced vault passkey reaches the same authenticator.
@@ -294,8 +297,9 @@ fn web_pages_cannot_reach_the_security_key_or_change_the_vault() {
     let status = |headers: &str, method: &str, path: &str, body: &[u8]| {
         emulator.request_with(headers, method, path, body).0
     };
-    let routes: [(&str, &str, &[u8]); 4] = [
+    let routes: [(&str, &str, &[u8]); 5] = [
         ("POST", "/api/nfc/field", b"on"),
+        ("POST", "/api/nfc/mode", br#"{"end":true}"#),
         ("POST", "/api/nfc/apdu", &[0x00, 0xA4, 0x04, 0x00]),
         ("POST", "/api/fido/decision", br#"{"decision":"approve"}"#),
         ("GET", "/api/fido/state", b""),
@@ -315,8 +319,13 @@ fn web_pages_cannot_reach_the_security_key_or_change_the_vault() {
 
     let mut sync = Vec::new();
     ciborium::into_writer(&SyncRequest { credentials: vec![vault_credential()] }, &mut sync).unwrap();
-    let writes: [(&str, &[u8]); 4] =
-        [("/api/sync", &sync), ("/api/clear", b""), ("/api/input", br#""Next""#), ("/api/button", br#""up""#)];
+    let writes: [(&str, &[u8]); 5] = [
+        ("/api/sync", &sync),
+        ("/api/clear", b""),
+        ("/api/input", br#""Next""#),
+        ("/api/button", br#""up""#),
+        ("/api/nfc/key", b""),
+    ];
     for (path, body) in writes {
         let evil = "Host: 127.0.0.1\r\nOrigin: http://evil.test\r\n";
         assert_eq!(status(evil, "POST", path, body), 403, "{path}");

@@ -1,5 +1,5 @@
 //! The screens shown while the security key waits for the user: register, sign
-//! in, account picker, and "tap phone again" for NFC.
+//! in, account picker, and the NFC ones (NFC mode on, and what a tap did).
 //!
 //! - press approves (opening PIN entry first for a `needs_pin` prompt),
 //!   long-press denies, rotating picks an account;
@@ -32,7 +32,8 @@ use u8g2_fonts::types::{FontColor, HorizontalAlignment, VerticalPosition};
 use u8g2_fonts::{fonts, FontRenderer};
 
 use crate::fido::{
-    Account, FidoError, PendingPrompt, PinRng, Prompt, PromptAnswer, PromptKind, Source,
+    Account, FidoError, NfcNotice, NfcOperation, NfcOutcome, PendingPrompt, PinRng, Prompt,
+    PromptAnswer, PromptKind, Source, NFC_MODE_TIMEOUT_MS,
 };
 use crate::input::NavIntent;
 use crate::pin_entry::{pin_entry_screen, PinEntryView};
@@ -44,8 +45,7 @@ use crate::render::{Action, ChromeContribution, FocusEvent, FrameBuffer565, Scre
 /// click, so no click begun before the change gets through.
 pub const INPUT_DELAY: Duration = Duration::from_millis(750);
 
-/// The full length of a countdown bar: the time a prompt, or an NFC approval
-/// waiting for its tap, lives.
+/// The full length of a prompt's countdown bar.
 const COUNTDOWN: Duration = Duration::from_secs(30);
 const BAR_HEIGHT: u32 = 4;
 /// Resolution of the bar: one step per pixel of the 320 px panel.
@@ -210,6 +210,8 @@ where
 /// The bar along the bottom. Follows the link's time left where there is one,
 /// and counts on its own between and without those updates.
 struct CountdownBar {
+    /// What a full bar stands for.
+    total: Duration,
     remaining: Duration,
     last_tick: Option<Instant>,
     steps: u32,
@@ -219,17 +221,22 @@ struct CountdownBar {
 
 impl CountdownBar {
     fn new(remaining: Duration, prompt_id: Option<u32>) -> Self {
+        Self::with_total(COUNTDOWN, remaining, prompt_id)
+    }
+
+    fn with_total(total: Duration, remaining: Duration, prompt_id: Option<u32>) -> Self {
         Self {
+            total,
             remaining,
             last_tick: None,
-            steps: Self::steps_for(remaining),
+            steps: Self::steps_for(total, remaining),
             prompt_id,
         }
     }
 
-    fn steps_for(remaining: Duration) -> u32 {
-        let left = remaining.min(COUNTDOWN).as_millis();
-        (left * u128::from(BAR_STEPS)).div_ceil(COUNTDOWN.as_millis()) as u32
+    fn steps_for(total: Duration, remaining: Duration) -> u32 {
+        let left = remaining.min(total).as_millis();
+        (left * u128::from(BAR_STEPS)).div_ceil(total.as_millis().max(1)) as u32
     }
 }
 
@@ -256,7 +263,7 @@ impl Widget for CountdownBar {
                 .remaining
                 .saturating_sub(now.saturating_duration_since(last));
         }
-        let steps = Self::steps_for(self.remaining);
+        let steps = Self::steps_for(self.total, self.remaining);
         std::mem::replace(&mut self.steps, steps) != steps
     }
 
@@ -528,9 +535,6 @@ impl RequestView {
     }
 
     fn hint(&self) -> &'static str {
-        if self.prompt.arm_only {
-            return "Press, then tap phone again";
-        }
         match self.prompt.kind {
             PromptKind::Register | PromptKind::RegisterReplacesExisting => {
                 "Press: create - Hold: cancel"
@@ -610,10 +614,10 @@ impl Widget for RequestView {
     }
 }
 
-/// Between an NFC approval and the tap that uses it.
-struct TapAgain;
+/// NFC mode is on: waiting for the one tap.
+struct NfcModeView;
 
-impl Widget for TapAgain {
+impl Widget for NfcModeView {
     fn measure(&self, constraints: Size) -> Size {
         Size::new(
             constraints.width,
@@ -622,15 +626,22 @@ impl Widget for TapAgain {
     }
 
     fn render(&self, area: Rectangle, target: &mut FrameBuffer565) -> Result<(), Infallible> {
-        let center = area.center();
-        draw_text(
-            &site_font(),
-            "Tap phone again to finish",
-            center,
-            HorizontalAlignment::Center,
-            palette::TEXT_PRIMARY,
-            target,
-        );
+        let center_x = area.top_left.x + area.size.width as i32 / 2;
+        let lines = [
+            (site_font(), "NFC mode on", 38, palette::TEXT_PRIMARY),
+            (font::value(), "Hold the phone to the", 72, palette::TEXT_SECONDARY),
+            (font::value(), "side of the device", 94, palette::TEXT_SECONDARY),
+        ];
+        for (renderer, text, y, color) in lines {
+            draw_text(
+                &renderer,
+                text,
+                Point::new(center_x, area.top_left.y + y),
+                HorizontalAlignment::Center,
+                color,
+                target,
+            );
+        }
         Ok(())
     }
 
@@ -644,7 +655,141 @@ impl Widget for TapAgain {
 
     fn on_intent(&mut self, intent: NavIntent) -> Action {
         match intent {
-            NavIntent::Back => Action::Disarm,
+            NavIntent::Back => Action::EndNfcMode,
+            _ => Action::None,
+        }
+    }
+
+    fn on_focus(&mut self, event: FocusEvent) -> Action {
+        match event {
+            FocusEvent::Activated => Action::EndNfcMode,
+            _ => Action::None,
+        }
+    }
+}
+
+/// What the NFC screen has to say once the mode is over, or could not start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NfcMessage {
+    /// A tap was carried out, or refused for lack of NFC mode.
+    Tap(NfcNotice),
+    /// NFC mode needs a PIN and none is set.
+    NoPin,
+    /// NFC is switched off in Settings.
+    NfcOff,
+}
+
+/// The words of a message: a headline with its color, then up to two lines.
+fn message_lines(message: &NfcMessage) -> (&'static str, Rgb565, Vec<String>) {
+    match message {
+        NfcMessage::NoPin => (
+            "NFC mode needs a PIN",
+            palette::STATUS_WARNING,
+            vec!["Set one in Settings".to_owned()],
+        ),
+        NfcMessage::NfcOff => (
+            "NFC is off",
+            palette::STATUS_WARNING,
+            vec!["Turn it on in Settings".to_owned()],
+        ),
+        NfcMessage::Tap(NfcNotice::NeedsNfcMode { rp_id }) => (
+            "Not in NFC mode",
+            palette::STATUS_WARNING,
+            vec![
+                visible_rp_id(rp_id),
+                "Press the extra button on".to_owned(),
+                "the home menu, then tap again".to_owned(),
+            ],
+        ),
+        NfcMessage::Tap(NfcNotice::Done {
+            operation,
+            outcome,
+            rp_id,
+            account,
+        }) => {
+            let (headline, color) = match (outcome, operation) {
+                (NfcOutcome::Succeeded, NfcOperation::Register) => {
+                    ("Passkey created", palette::STATUS_SUCCESS)
+                }
+                (NfcOutcome::Succeeded, NfcOperation::ReplacePasskey) => {
+                    ("Passkey replaced", palette::STATUS_SUCCESS)
+                }
+                (NfcOutcome::Succeeded, NfcOperation::SignIn) => {
+                    ("Signed in", palette::STATUS_SUCCESS)
+                }
+                (NfcOutcome::AlreadyRegistered, _) => {
+                    ("Already registered", palette::STATUS_WARNING)
+                }
+                (NfcOutcome::StorageFull, _) => ("Passkey storage full", palette::STATUS_WARNING),
+                (NfcOutcome::Failed, _) => ("Failed", palette::STATUS_ERROR),
+            };
+            let mut lines = vec![visible_rp_id(rp_id)];
+            lines.extend(account.as_deref().map(visible_name));
+            (headline, color, lines)
+        }
+    }
+}
+
+/// The result of NFC mode, shown until the user closes it or it times out.
+struct NfcMessageView {
+    message: NfcMessage,
+}
+
+impl Widget for NfcMessageView {
+    fn measure(&self, constraints: Size) -> Size {
+        constraints
+    }
+
+    fn render(&self, area: Rectangle, target: &mut FrameBuffer565) -> Result<(), Infallible> {
+        let width = area.size.width - 2 * SIDE_MARGIN;
+        let center_x = area.top_left.x + area.size.width as i32 / 2;
+        let (headline, color, lines) = message_lines(&self.message);
+        let mut draw = |renderer: &FontRenderer, text: &str, y: i32, color: Rgb565, left: bool| {
+            let text = if left {
+                truncate_left(renderer, text, width)
+            } else {
+                truncate_right(renderer, text, width)
+            };
+            draw_text(
+                renderer,
+                &text,
+                Point::new(center_x, area.top_left.y + y),
+                HorizontalAlignment::Center,
+                color,
+                target,
+            );
+        };
+        draw(&font::name(), headline, 30, color, false);
+        let is_tap = matches!(self.message, NfcMessage::Tap(NfcNotice::Done { .. }));
+        for (index, line) in lines.iter().enumerate() {
+            let y = 64 + 28 * index as i32;
+            if is_tap && index == 0 {
+                draw(&site_font(), line, y, palette::TEXT_PRIMARY, true);
+            } else {
+                draw(&font::value(), line, y, palette::TEXT_SECONDARY, false);
+            }
+        }
+        Ok(())
+    }
+
+    fn is_focusable(&self) -> bool {
+        true
+    }
+
+    fn captures_back(&self) -> bool {
+        true
+    }
+
+    fn on_intent(&mut self, intent: NavIntent) -> Action {
+        match intent {
+            NavIntent::Back => Action::EndNfcMode,
+            _ => Action::None,
+        }
+    }
+
+    fn on_focus(&mut self, event: FocusEvent) -> Action {
+        match event {
+            FocusEvent::Activated => Action::EndNfcMode,
             _ => Action::None,
         }
     }
@@ -660,11 +805,19 @@ pub fn fido_request_screen(pending: &PendingPrompt, rng: Option<PinRng>) -> Scre
     Screen::new(title, vec![Box::new(view), Box::new(bar)]).with_hint(hint)
 }
 
-/// The interrupt screen while an NFC approval waits `remaining` for its tap.
+/// The interrupt screen while NFC mode is on, with `remaining` of it left.
 #[must_use]
-pub fn tap_again_screen(remaining: Duration) -> Screen {
-    let bar = CountdownBar::new(remaining, None);
-    Screen::new("Security key", vec![Box::new(TapAgain), Box::new(bar)]).with_hint("Hold: cancel")
+pub fn nfc_mode_screen(remaining: Duration) -> Screen {
+    let total = Duration::from_millis(NFC_MODE_TIMEOUT_MS);
+    let bar = CountdownBar::with_total(total, remaining, None);
+    Screen::new("NFC mode", vec![Box::new(NfcModeView), Box::new(bar)])
+        .with_hint("Press or hold: stop")
+}
+
+/// The interrupt screen for what NFC did (or could not do).
+#[must_use]
+pub fn nfc_message_screen(message: NfcMessage) -> Screen {
+    Screen::new("NFC", vec![Box::new(NfcMessageView { message })]).with_hint("Press: close")
 }
 
 #[cfg(test)]

@@ -85,8 +85,9 @@ pub enum Action {
     /// A PIN operation for `Platform::fido`. Accumulated like `Answer`; the
     /// outcome goes to [`Widget::on_fido_result`].
     Pin(PinRequest),
-    /// Withdraw the NFC approval waiting for its tap.
-    Disarm,
+    /// Leave NFC mode: end it if it is on, and drop the NFC screens (PIN entry
+    /// for it, the result).
+    EndNfcMode,
     /// No navigation-stack action.
     #[default]
     None,

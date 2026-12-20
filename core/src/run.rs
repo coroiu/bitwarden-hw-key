@@ -114,11 +114,15 @@
 //! per `crate::platform`'s doc comment covers `thread::sleep` too), so
 //! there is no portability reason to route it through an injected trait.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::app::App;
 use crate::fido::{FidoLink, PendingPrompt, PromptAnswer};
-use crate::fido_request_view::{fido_request_screen, tap_again_screen, InputGuard};
+use crate::input::NavIntent;
+use crate::fido_request_view::{
+    fido_request_screen, nfc_message_screen, nfc_mode_screen, InputGuard, NfcMessage,
+};
+use crate::pin_entry::{nfc_pin_screen, PinEntryView};
 use crate::platform::{Clock, DisplayPower, DisplaySurface, HidLinkState, InputSource, KeyboardOutput, Platform, PowerControl, Storage};
 use crate::sync_source::SyncSource;
 use crate::vault_persistence;
@@ -266,26 +270,88 @@ const WINK_DARK: Duration = Duration::from_millis(200);
 enum Interrupt {
     /// The request screen of this prompt.
     Request(u32),
-    /// An NFC approval waits for its tap.
-    TapAgain,
+    /// PIN entry to start NFC mode.
+    NfcPin,
+    /// NFC mode is on, waiting for its tap.
+    NfcMode,
+    /// What NFC did, or could not do (the number tells messages apart).
+    Message(u32),
+}
+
+/// How long what NFC did stays up when nobody closes it.
+const MESSAGE_SHOWN: Duration = Duration::from_secs(8);
+/// How long PIN entry for NFC mode waits: it would otherwise keep the display
+/// on forever.
+const NFC_PIN_SHOWN: Duration = Duration::from_millis(crate::fido::NFC_MODE_TIMEOUT_MS);
+
+/// The user-driven part of the NFC screens, which the security key's own state
+/// does not tell.
+#[derive(Default)]
+struct NfcUi {
+    /// PIN entry for NFC mode is open, until this time.
+    pin_until: Option<Instant>,
+    message: Option<(u32, NfcMessage, Instant)>,
+    posted: u32,
+}
+
+impl NfcUi {
+    fn post(&mut self, message: NfcMessage, now: Instant) {
+        self.posted = self.posted.wrapping_add(1);
+        self.message = Some((self.posted, message, now + MESSAGE_SHOWN));
+    }
+
+    fn clear(&mut self) {
+        self.pin_until = None;
+        self.message = None;
+    }
+
+    /// The extra button on the home menu: ask for the PIN, or say why not.
+    fn start(&mut self, fido: &mut impl FidoLink, now: Instant) {
+        let status = fido.status();
+        if !status.nfc_enabled {
+            self.post(NfcMessage::NfcOff, now);
+        } else if !status.pin_set || fido.pin_rng().is_none() {
+            self.post(NfcMessage::NoPin, now);
+        } else {
+            self.pin_until = Some(now + NFC_PIN_SHOWN);
+        }
+    }
 }
 
 /// Makes the interrupt screen match the security key: its pending prompt, else
-/// an NFC approval waiting for its tap, else nothing. Returns whether the
-/// screen changed.
+/// NFC mode, else what the user is doing with NFC, else nothing. Returns
+/// whether the screen changed.
 fn show_interrupt(
     app: &mut App,
     fido: &mut impl FidoLink,
     pending: Option<&PendingPrompt>,
     shown: &mut Option<Interrupt>,
+    ui: &mut NfcUi,
+    now: Instant,
 ) -> bool {
-    let mut arm_remaining = Duration::ZERO;
-    let wanted = match pending {
-        Some(pending) => Some(Interrupt::Request(pending.prompt.id)),
-        None => {
-            let status = fido.status();
-            arm_remaining = status.nfc_arm_remaining;
-            status.nfc_armed.then_some(Interrupt::TapAgain)
+    if let Some(notice) = fido.take_nfc_notice() {
+        ui.post(NfcMessage::Tap(notice), now);
+    }
+    if ui.message.as_ref().is_some_and(|(_, _, until)| now >= *until) {
+        ui.message = None;
+    }
+    if ui.pin_until.is_some_and(|until| now >= until) {
+        ui.pin_until = None;
+    }
+    let mut mode_remaining = Duration::ZERO;
+    let wanted = if let Some(pending) = pending {
+        Some(Interrupt::Request(pending.prompt.id))
+    } else {
+        let status = fido.status();
+        if status.nfc_mode {
+            mode_remaining = status.nfc_mode_remaining;
+            // Whatever was open led here or is stale now.
+            ui.clear();
+            Some(Interrupt::NfcMode)
+        } else if ui.pin_until.is_some() {
+            Some(Interrupt::NfcPin)
+        } else {
+            ui.message.as_ref().map(|(id, _, _)| Interrupt::Message(*id))
         }
     };
     if wanted == *shown {
@@ -296,25 +362,37 @@ fn show_interrupt(
     }
     match (wanted, pending) {
         (_, Some(pending)) => app.present_interrupt(fido_request_screen(pending, fido.pin_rng())),
-        (Some(_), None) => app.present_interrupt(tap_again_screen(arm_remaining)),
-        (None, None) => app.dismiss_interrupt(),
+        (Some(Interrupt::NfcMode), None) => app.present_interrupt(nfc_mode_screen(mode_remaining)),
+        (Some(Interrupt::NfcPin), None) => match fido.pin_rng() {
+            Some(rng) => app.present_interrupt(nfc_pin_screen(PinEntryView::nfc_mode(rng))),
+            None => ui.pin_until = None,
+        },
+        (Some(Interrupt::Message(_)), None) => {
+            if let Some((_, message, _)) = &ui.message {
+                app.present_interrupt(nfc_message_screen(message.clone()));
+            }
+        }
+        (Some(Interrupt::Request(_)) | None, None) => app.dismiss_interrupt(),
     }
     *shown = wanted;
     true
 }
 
 /// Carries out what widgets asked of the security key and hands each outcome
-/// back to the widget on top. An outcome may lead to another request.
-pub(crate) fn serve_security_key(fido: &mut impl FidoLink, app: &mut App) {
+/// back to the widget on top. An outcome may lead to another request. Returns
+/// whether the user left NFC mode (so its screens go too).
+pub(crate) fn serve_security_key(fido: &mut impl FidoLink, app: &mut App) -> bool {
+    let mut ended = false;
     loop {
         let requests = app.take_pin_requests();
         let answers = app.take_answers();
-        let disarm = app.take_disarm();
-        if requests.is_empty() && answers.is_empty() && !disarm {
-            return;
+        let end_nfc = app.take_end_nfc_mode();
+        if requests.is_empty() && answers.is_empty() && !end_nfc {
+            return ended;
         }
-        if disarm {
-            fido.cancel_arm();
+        if end_nfc {
+            fido.end_nfc_mode();
+            ended = true;
         }
         for request in requests {
             let result = fido.apply_pin(&request);
@@ -479,6 +557,7 @@ pub fn run<P: Platform, S: SyncSource>(
     // Set while a wink holds the display dark.
     let mut wink_until = None;
     let mut input_guard = InputGuard::default();
+    let mut nfc_ui = NfcUi::default();
 
     platform.fido().set_vault_passkeys(&app.vault_items());
 
@@ -486,17 +565,36 @@ pub fn run<P: Platform, S: SyncSource>(
         let frame_start = platform.clock().now();
 
         let mut intents = platform.input().poll();
+        let mut extra_key = platform.input().take_extra_key();
 
         // Security key requests come before input: whatever was pressed in
         // the iteration that changes the screen was aimed at the old one.
         let pending = platform.fido().pending_prompt();
         let was_shown = shown;
-        if show_interrupt(app, platform.fido(), pending.as_ref(), &mut shown) {
+        if show_interrupt(app, platform.fido(), pending.as_ref(), &mut shown, &mut nfc_ui, frame_start) {
             input_guard.arm();
         }
-        let guarded = input_guard.blocks(frame_start);
+        let mut guarded = input_guard.blocks(frame_start);
         if guarded {
             intents.clear();
+            extra_key = false;
+        }
+        // The extra button is Back everywhere but the home menu, where it
+        // starts NFC mode. As Back it goes through the screen on top like the
+        // long-press, so screens that capture Back decide what it means: a
+        // request is denied, PIN entry and NFC mode are left.
+        if extra_key {
+            last_input = frame_start;
+            if app.at_home() {
+                nfc_ui.start(platform.fido(), frame_start);
+                if show_interrupt(app, platform.fido(), None, &mut shown, &mut nfc_ui, frame_start) {
+                    input_guard.arm();
+                    guarded = true;
+                    intents.clear();
+                }
+            } else {
+                intents.push(NavIntent::Back);
+            }
         }
         // Unknown, not up, while input is not reaching the screen: a hold must
         // never see a release that did not happen.
@@ -635,7 +733,9 @@ pub fn run<P: Platform, S: SyncSource>(
                     // above): the wake-triggering intent is never forwarded
                     // to `app.handle_input`, so it can never itself produce
                     // output.
-                    serve_security_key(platform.fido(), app);
+                    if serve_security_key(platform.fido(), app) {
+                        nfc_ui.clear();
+                    }
 
                     for request in app.take_output() {
                         if platform.keyboard().type_text(request) {
@@ -701,7 +801,9 @@ pub fn run<P: Platform, S: SyncSource>(
         app.refresh_passkeys(platform.fido());
         app.tick(frame_start);
         // Time alone can answer a request.
-        serve_security_key(platform.fido(), app);
+        if serve_security_key(platform.fido(), app) {
+            nfc_ui.clear();
+        }
 
         // Blanked while `Asleep`: skip render+flush entirely rather than
         // rendering into a framebuffer nothing will show. `app.dirty()`

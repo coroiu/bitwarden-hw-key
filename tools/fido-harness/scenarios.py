@@ -579,32 +579,57 @@ def tap(emu, site, make_call):
         device.close()
 
 
-def two_taps(emu, site, make_call, label, kind, **answer):
+def start_nfc_mode(emu, pin=PIN):
+    """NFC mode as the device's PIN screen starts it (a test build only)."""
+    emu.post("/api/nfc/mode", json.dumps({"pin": pin}).encode())
+    emu.wait_state(lambda s: s["nfc_mode"], "NFC mode")
+
+
+def one_tap(emu, site, make_call, label, operation, account=None):
+    """A tap outside NFC mode is refused and nothing is asked; then the same
+    call in NFC mode is carried out by that one tap, with the PIN counted as
+    verified, and the device says what it did."""
     ctap_error(
         lambda: tap(emu, site, make_call),
         ClientError.ERR.BAD_REQUEST, CtapError.ERR.OPERATION_DENIED,
     )
-    emu.shot_changed(f"{label}-first-tap")
-    pending = emu.state()["pending"]
-    assert pending["arm_only"] is True and pending["transport"] == "Nfc", pending
-    assert pending["kind"] == kind, pending
-    emu.answer(**answer)
-    emu.wait_state(lambda s: s["nfc_armed"], "armed")
+    state = emu.state()
+    assert state["pending"] is None, state
+    assert state["nfc_last"]["kind"] == "needs_nfc_mode", state
+    emu.shot_changed(f"{label}-refused")
+    start_nfc_mode(emu)
     time.sleep(0.2)
-    emu.shot(f"{label}-armed")
+    emu.shot(f"{label}-mode")
     result = tap(emu, site, make_call)
-    assert emu.state()["nfc_armed"] is False
+    state = emu.state()
+    assert state["nfc_mode"] is False, "one operation per NFC mode"
+    last = state["nfc_last"]
+    assert last["kind"] == "done" and last["outcome"] == "Succeeded", last
+    assert last["operation"] == operation and last["rp_id"] == site.rp_id, last
+    if account is not None:
+        assert last["account"] == account, last
+    time.sleep(0.9)
+    emu.shot(f"{label}-result")
+    emu.post("/api/input", b'"Back"')
     return result
 
 
-@scenario("nfc-two-tap")
-def nfc_two_tap(emu):
-    site = Site("nfc.example")
+def verified(result):
+    # A registration is its authenticator data, a sign-in a response around it.
+    auth_data = getattr(result, "response", None)
+    auth_data = auth_data.authenticator_data if auth_data else result
+    assert auth_data.is_user_verified(), "the PIN was verified, so UV is claimed"
+
+
+@scenario("nfc-mode", pin=PIN)
+def nfc_mode(emu):
+    site = Site("nfc.example", client=BuiltinUvClient)
     long_name = "n" * 64
     register = lambda s: s.registration(
         long_name, resident="required", display="d" * 64, user_id=b"u" * 64
     )
-    auth_data = two_taps(emu, site, register, "register", "Register")
+    auth_data = one_tap(emu, site, register, "register", "Register", long_name)
+    verified(auth_data)
     credential = stored(auth_data)
     assert any(c[0] == 0x90 for c, _ in emu.apdu_log), "no command chaining was exercised"
     assert any(r[-2] == 0x61 for _, r in emu.apdu_log), "no response chaining was exercised"
@@ -613,29 +638,106 @@ def nfc_two_tap(emu):
 
     for allow, label in ((True, "sign-in"), (False, "usernameless")):
         sign_in = lambda s: s.authentication([credential], allow=allow)
-        response = two_taps(emu, site, sign_in, label, "SignIn")
+        response = one_tap(emu, site, sign_in, label, "SignIn", long_name)
         assert response.raw_id == credential.credential_id
+        verified(response)
         emu.shot_home(f"{label}-done")
 
-    # The approval was for one tap only.
-    ctap_error(
-        lambda: tap(emu, site, lambda s: s.authentication([credential])),
-        ClientError.ERR.BAD_REQUEST, CtapError.ERR.OPERATION_DENIED,
-    )
-    emu.answer("deny")
-    emu.shot_home("denied")
-    assert emu.state()["nfc_armed"] is False
 
-
-@scenario("nfc-two-tap-uv", pin=PIN)
-def nfc_uv(emu):
+@scenario("nfc-mode-uv-required", pin=PIN)
+def nfc_mode_uv(emu):
     site = Site("nfc-uv.example", client=BuiltinUvClient)
     register = lambda s: s.registration("alice", uv="required", resident="required")
-    auth_data = two_taps(emu, site, register, "register", "Register", pin=PIN)
-    assert auth_data.is_user_verified()
+    auth_data = one_tap(emu, site, register, "register", "Register", "alice")
+    verified(auth_data)
     sign_in = lambda s: s.authentication([stored(auth_data)], uv="required")
-    response = two_taps(emu, site, sign_in, "sign-in", "SignIn")
-    assert response.response.authenticator_data.is_user_verified()
+    response = one_tap(emu, site, sign_in, "sign-in", "SignIn", "alice")
+    verified(response)
+
+
+@scenario("nfc-mode-replaces-and-reports", pin=PIN)
+def nfc_mode_replaces(emu):
+    site = Site("replace.example", client=BuiltinUvClient)
+    register = lambda s: s.registration("alice", resident="required")
+    one_tap(emu, site, register, "first", "Register", "alice")
+    emu.shot_home("first-done")
+    one_tap(emu, site, register, "second", "ReplacePasskey", "alice")
+    emu.shot_home("second-done")
+    assert emu.state()["device_credentials"] == 1
+
+
+@scenario("nfc-mode-probes-do-not-consume", pin=PIN)
+def nfc_mode_probes(emu):
+    emu.post("/api/nfc/field", b"on")
+    select = bytes.fromhex("00a4040008a0000006472f000100")
+    assert emu.post("/api/nfc/apdu", select).endswith(b"\x90\x00")
+    start_nfc_mode(emu)
+    get_info = bytes.fromhex("80108000010400")
+    assert emu.post("/api/nfc/apdu", get_info)[0] == 0x00
+    # authenticatorSelection is answered in the mode and leaves it.
+    selection = bytes.fromhex("8010800001" "0b" "00")
+    assert emu.post("/api/nfc/apdu", selection)[:1] == b"\x00"
+    assert emu.state()["nfc_mode"] is True
+    emu.post("/api/nfc/field", b"off")
+    # Nor does losing the field.
+    assert emu.state()["nfc_mode"] is True
+    time.sleep(0.2)
+    emu.shot("mode")
+
+
+@scenario("nfc-mode-ends", pin=PIN)
+def nfc_mode_ends(emu):
+    start_nfc_mode(emu)
+    emu.post("/api/nfc/mode", b'{"end":true}')
+    assert emu.state()["nfc_mode"] is False
+    # The device's own screen ends it too: Back, once input is accepted.
+    start_nfc_mode(emu)
+    time.sleep(0.9)
+    emu.post("/api/input", b'"Back"')
+    emu.wait_state(lambda s: not s["nfc_mode"], "Back to end NFC mode")
+    emu.shot_home("ended")
+    # And so does the extra button, which is Back on every screen but Home.
+    start_nfc_mode(emu)
+    time.sleep(0.9)
+    emu.post("/api/nfc/key")
+    emu.wait_state(lambda s: not s["nfc_mode"], "the extra button to end NFC mode")
+    emu.shot_home("ended-by-key")
+
+
+@scenario("nfc-extra-button", pin=PIN)
+def nfc_extra_button(emu):
+    # On Home it asks for the PIN, and Back (or the button again) leaves.
+    emu.post("/api/nfc/key")
+    emu.shot_changed("pin")
+    assert emu.state()["nfc_mode"] is False
+    time.sleep(0.9)
+    emu.post("/api/nfc/key")
+    emu.shot_home("cancelled")
+    # Anywhere else it is Back: into the vault list and out again.
+    time.sleep(0.9)
+    emu.post("/api/input", b'"Activate"')
+    emu.shot_changed("vault")
+    emu.post("/api/nfc/key")
+    emu.shot_home("back")
+
+
+@scenario("nfc-mode-needs-a-pin")
+def nfc_mode_needs_a_pin(emu):
+    emu.post("/api/nfc/key")
+    emu.shot_changed("no-pin")
+    assert emu.state()["nfc_mode"] is False
+    status, _ = emu.request("POST", "/api/nfc/mode", b'{"pin":"1234"}')
+    assert status == 409, "NFC mode started without a PIN"
+    time.sleep(0.9)
+    emu.post("/api/input", b'"Back"')
+    emu.shot_home("closed")
+    # A tap that needs the user is refused, with nothing to approve.
+    site = Site("nopin.example", client=BuiltinUvClient)
+    ctap_error(
+        lambda: tap(emu, site, lambda s: s.registration("alice", resident="required")),
+        ClientError.ERR.BAD_REQUEST, CtapError.ERR.OPERATION_DENIED,
+    )
+    assert emu.state()["pending"] is None
 
 
 @scenario("usb-pending-blocks-nfc")
@@ -731,12 +833,14 @@ def vault_counter(emu):
     assert counters == [6, 7], counters
 
 
-@scenario("vault-passkey-nfc")
+@scenario("vault-passkey-nfc", pin=PIN)
 def vault_nfc(emu):
     passkey, public = vault_passkey("vault-nfc.example")
     sync(emu, [passkey])
-    site = Site("vault-nfc.example")
-    response = two_taps(emu, site, lambda s: s.authentication([public]), "sign-in", "SignIn")
+    site = Site("vault-nfc.example", client=BuiltinUvClient)
+    response = one_tap(
+        emu, site, lambda s: s.authentication([public]), "sign-in", "SignIn", "vault@example.com"
+    )
     assert response.raw_id == passkey["credential_id"]
 
 

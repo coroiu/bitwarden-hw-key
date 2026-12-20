@@ -1,5 +1,5 @@
 use super::*;
-use crate::authenticator::{NfcConsent, PROMPT_TIMEOUT_MS};
+use crate::authenticator::PROMPT_TIMEOUT_MS;
 use crate::rng::tests::TestRng;
 use crate::test_client::{
     hid_messages, hid_packets, verify_assertion, verify_attestation, GetAssertionRequest,
@@ -422,12 +422,11 @@ fn a_gap_of_500_ms_between_packets_times_out() {
 }
 
 #[test]
-fn a_prompt_of_another_transport_answers_with_channel_busy() {
+fn a_prompt_of_another_channel_answers_with_channel_busy() {
     let mut device = Device::new();
     let cid = device.open();
-    device.auth.set_nfc_consent(NfcConsent::HeldTap);
     let request = MakeCredentialRequest::new("example.com", &[1]).to_bytes();
-    device.auth.begin(&request, Transport::Nfc, 0);
+    device.auth.begin(&request, Transport::Usb, 0);
     assert_eq!(
         device.exchange(cid, CBOR, &request),
         [message(cid, CBOR, &[0x06])]

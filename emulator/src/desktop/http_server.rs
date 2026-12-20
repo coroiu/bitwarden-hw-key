@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 /// The security key endpoints, see `crate::fido::FidoEndpoints`.
-const FIDO_ROUTES: [&str; 4] = ["/api/nfc/field", "/api/nfc/apdu", "/api/fido/decision", "/api/fido/state"];
+const FIDO_ROUTES: [&str; 5] =
+    ["/api/nfc/field", "/api/nfc/apdu", "/api/nfc/mode", "/api/fido/decision", "/api/fido/state"];
 
 /// Refuses what a web page could send. Missing CORS headers would not do: a
 /// "simple" cross-origin POST takes effect even though its response is hidden.
@@ -32,7 +33,7 @@ fn is_forbidden(request: &tiny_http::Request) -> bool {
             || hosts.peek().is_none()
             || !hosts.all(loopback::is_loopback_host);
     }
-    matches!(request.url(), "/api/sync" | "/api/clear" | "/api/input" | "/api/button")
+    matches!(request.url(), "/api/sync" | "/api/clear" | "/api/input" | "/api/button" | "/api/nfc/key")
         && !values("Origin").all(loopback::is_loopback_origin)
 }
 
@@ -47,6 +48,8 @@ pub struct SyncServer {
     input_queue: Arc<Mutex<VecDeque<NavIntent>>>,
     /// The select button's level, set by `POST /api/button`.
     button: Arc<AtomicBool>,
+    /// The extra (NFC) button, set by `POST /api/nfc/key`, taken by the input.
+    extra_key: Arc<AtomicBool>,
     /// The `HeadlessSurface` `GET /api/screenshot` reads from, if any.
     /// `None` in windowed mode (there is no `HeadlessSurface` to read);
     /// set via `set_screenshot_surface` before the server starts handling
@@ -84,6 +87,7 @@ impl SyncServer {
             should_shutdown: Arc::new(AtomicBool::new(false)),
             input_queue: Arc::new(Mutex::new(VecDeque::new())),
             button: Arc::default(),
+            extra_key: Arc::default(),
             screenshot_surface: None,
             typed_keyboard: None,
             fido: None,
@@ -137,6 +141,11 @@ impl SyncServer {
     #[must_use]
     pub fn get_input_queue_ref(&self) -> Arc<Mutex<VecDeque<NavIntent>>> {
         self.input_queue.clone()
+    }
+
+    /// The press `POST /api/nfc/key` sets, for `HttpInput::with_extra_key`.
+    pub fn get_extra_key_ref(&self) -> Arc<AtomicBool> {
+        self.extra_key.clone()
     }
 
     /// The level `POST /api/button` sets, for `HttpInput::with_button`.
@@ -200,6 +209,7 @@ impl SyncServer {
             (&Method::Post, "/api/clear") => self.handle_clear(request),
             (&Method::Post, "/api/input") => self.handle_input(request),
             (&Method::Post, "/api/button") => self.handle_button(request),
+            (&Method::Post, "/api/nfc/key") => self.handle_extra_key(request),
             (&Method::Get, "/api/screenshot") => self.handle_screenshot(request),
             (&Method::Get, "/api/typed") => self.handle_typed(request),
             (&Method::Post, "/api/shutdown") => self.handle_shutdown(request),
@@ -227,6 +237,7 @@ impl SyncServer {
         let reply: Result<(Vec<u8>, &str), Rejection> = match (request.method(), request.url()) {
             (&Method::Post, "/api/nfc/field") => fido.set_field(&body).map(json),
             (&Method::Post, "/api/nfc/apdu") => fido.apdu(&body).map(|r| (r, "application/octet-stream")),
+            (&Method::Post, "/api/nfc/mode") => fido.nfc_mode(&body).map(json),
             (&Method::Post, "/api/fido/decision") => fido.decide(&body).map(json),
             (&Method::Get, "/api/fido/state") => Ok(json(fido.state())),
             _ => Err((405, "Method Not Allowed".to_string())),
@@ -334,6 +345,14 @@ impl SyncServer {
                     ),
             )
             .map_err(|e| e.into())
+    }
+
+    /// `POST /api/nfc/key`: one press of the extra button (the T-Embed's side
+    /// key): Back on every screen but the home menu, NFC mode there. Headless
+    /// mode only takes effect, like `POST /api/input`.
+    fn handle_extra_key(&self, request: tiny_http::Request) -> Result<(), Box<dyn Error>> {
+        self.extra_key.store(true, Ordering::Relaxed);
+        request.respond(Response::empty(200)).map_err(Into::into)
     }
 
     /// `POST /api/button`: body `"down"` or `"up"`, the select button's

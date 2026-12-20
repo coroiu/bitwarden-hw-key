@@ -302,14 +302,14 @@ fn a_hold_begun_under_a_request_screen_never_resets() {
 }
 
 #[test]
-fn a_hold_begun_under_the_tap_again_screen_never_resets() {
+fn a_hold_begun_under_the_nfc_mode_screen_never_resets() {
     hold_that_began_under_an_interrupt(
         |fido| {
             let mut state = fido.0.borrow_mut();
-            state.status.nfc_armed = true;
-            state.status.nfc_arm_remaining = Duration::from_secs(20);
+            state.status.nfc_mode = true;
+            state.status.nfc_mode_remaining = Duration::from_secs(20);
         },
-        |fido| fido.0.borrow_mut().status.nfc_armed = false,
+        |fido| fido.0.borrow_mut().status.nfc_mode = false,
     );
 }
 

@@ -645,7 +645,12 @@ fn main() -> Result<(), EspError> {
     .expect("failed to initialize the ST7789 display");
     mem_report::stage("display");
 
-    let input = RotaryEncoderInput::new(peripherals.encoder_pin_a, peripherals.encoder_pin_b, peripherals.encoder_button)?;
+    let input = RotaryEncoderInput::new(
+        peripherals.encoder_pin_a,
+        peripherals.encoder_pin_b,
+        peripherals.encoder_button,
+        peripherals.user_key,
+    )?;
 
     // Before anything that uses NVS, and before `input` can be injected into:
     // only the person holding the device may erase.

@@ -82,6 +82,13 @@ pub trait InputSource {
     fn button_held(&self) -> bool {
         false
     }
+
+    /// Whether the extra button was pressed since the last call (one-shot).
+    /// On the T-Embed that is the side key, which is Back on every screen but
+    /// the home menu and starts NFC mode there. A source without one never is.
+    fn take_extra_key(&mut self) -> bool {
+        false
+    }
 }
 
 /// Wall-clock access, injected so the app core never calls platform time

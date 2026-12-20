@@ -2,22 +2,15 @@ use p256::ecdsa::VerifyingKey;
 use p256::pkcs8::EncodePrivateKey;
 
 use super::*;
-use crate::authenticator::{NfcConsent, PROMPT_TIMEOUT_MS};
+use crate::authenticator::{NfcNotice, NfcOperation, NfcOutcome};
 use crate::credential::{rp_id_hash, Algorithm, CredentialRecord, PrivateKey, Source};
 use crate::rng::{self, tests::TestRng};
 use crate::test_client::{
     verify_assertion, verify_attestation, GetAssertionRequest, MakeCredentialRequest, MemStore,
 };
 
-const APPROVE: Decision = Decision::Approve {
-    account: None,
-    pin_ok: false,
-};
-
-/// The keepalive asking for user presence.
-const WAITING: [u8; 3] = [0x02, 0x91, 0x00];
+const PIN: &str = "1234";
 const DENIED: [u8; 3] = [0x27, 0x90, 0x00];
-const CANCELLED: [u8; 3] = [0x2D, 0x90, 0x00];
 
 fn select(aid: &[u8]) -> Vec<u8> {
     let lc = u8::try_from(aid.len()).unwrap();
@@ -46,6 +39,7 @@ fn extended(header: [u8; 4], data: &[u8]) -> Vec<u8> {
     [&header[..], &[0x00], &lc, data, &[0x00, 0x00]].concat()
 }
 
+/// `NFCCTAP_GETRESPONSE`, which is not supported.
 fn poll_apdu(p1: u8) -> [u8; 5] {
     [0x80, 0x11, p1, 0x00, 0x00]
 }
@@ -65,10 +59,18 @@ impl Tag {
         tag
     }
 
-    fn held() -> Self {
+    /// A tag whose user set a PIN and started NFC mode.
+    fn in_mode() -> Self {
         let mut tag = Self::new();
-        tag.auth.set_nfc_consent(NfcConsent::HeldTap);
+        tag.start_mode(0);
         tag
+    }
+
+    fn start_mode(&mut self, now_ms: u64) {
+        if !self.auth.pin().is_set() {
+            self.auth.set_pin(PIN).unwrap();
+        }
+        self.auth.start_nfc_mode(PIN, now_ms).unwrap();
     }
 
     fn apdu(&mut self, command: &[u8], now_ms: u64) -> Vec<u8> {
@@ -83,8 +85,8 @@ impl Tag {
         assert_eq!(response, b"FIDO_2_0\x90\x00");
     }
 
-    fn field_off(&mut self, now_ms: u64) {
-        self.nfc.field_off(&mut self.auth, now_ms);
+    fn field_off(&mut self, _now_ms: u64) {
+        self.nfc.field_off();
     }
 
     /// Sends a whole request; returns the answer to its last part.
@@ -111,11 +113,6 @@ impl Tag {
             assert_eq!(sw[0], 0x61, "status word {sw:02X?}");
             response = self.apdu(&[0x00, 0xC0, 0x00, 0x00, sw[1]], now_ms);
         }
-    }
-
-    fn approve(&mut self, now_ms: u64) -> Vec<u8> {
-        let id = self.auth.pending().expect("a prompt").id;
-        self.auth.resolve(id, APPROVE, now_ms).unwrap()
     }
 
     /// Adds a discoverable vault passkey with a credential ID of `id_len`
@@ -165,42 +162,34 @@ fn select_answers_the_version_only_for_the_fido_aid() {
 }
 
 #[test]
-fn a_chained_600_byte_registration_completes_on_the_second_tap() {
-    let mut tag = Tag::new();
+fn a_chained_600_byte_registration_completes_in_nfc_mode() {
+    let mut tag = Tag::in_mode();
     let mut request = registration();
     request.rp_name = Some("x".repeat(480));
     let bytes = request.to_bytes();
     assert!(bytes.len() >= 600, "{}", bytes.len());
     assert_eq!(message(0x00, &bytes).len(), 3);
 
-    assert_eq!(tag.send(0x00, &bytes, 0), DENIED);
-    tag.field_off(10);
-    assert_eq!(tag.approve(1_000), Vec::<u8>::new());
-    tag.field_off(1_500);
-    assert!(tag.auth.is_armed(2_000), "the arm outlives the field");
-
-    tag.tap(2_000);
-    let first = tag.send(0x00, &bytes, 2_000);
-    let (response, _) = tag.drain(first, 2_000);
-    let _ = verify_attestation(&response, &request);
+    let first = tag.send(0x00, &bytes, 0);
+    let (response, _) = tag.drain(first, 0);
+    let attestation = verify_attestation(&response, &request);
+    assert_eq!(attestation.flags & 0x04, 0x04, "the PIN was verified: UV");
+    assert_eq!(tag.auth.credentials().device().list().count(), 1);
+    assert!(!tag.auth.is_nfc_mode(0), "one operation");
 }
 
 #[test]
 fn a_900_byte_response_is_fetched_with_get_response() {
     for (max_frame, expected) in [(None, 240), (Some(1000), 256), (Some(100), 100)] {
-        let mut tag = Tag::held();
+        let mut tag = Tag::in_mode();
         if let Some(bytes) = max_frame {
             tag.nfc.set_max_frame(bytes);
         }
         let public_key = tag.vault_passkey(780);
         let request = GetAssertionRequest::new("example.com");
-        assert_eq!(tag.send(0x80, &request.to_bytes(), 0), WAITING);
-        let resolved = tag.approve(100);
-        assert!(resolved.len() >= 900, "{}", resolved.len());
-
-        let first = tag.apdu(&poll_apdu(0x00), 200);
+        let first = tag.send(0x80, &request.to_bytes(), 100);
         let (response, sizes) = tag.drain(first, 200);
-        assert_eq!(response, resolved);
+        assert!(response.len() >= 900, "{}", response.len());
         let (last, full) = sizes.split_last().unwrap();
         assert!(full.iter().all(|&s| s == expected), "{sizes:?}");
         assert!(*last <= expected);
@@ -247,7 +236,7 @@ fn unknown_and_malformed_commands_are_refused() {
     ] {
         assert_eq!(tag.apdu(bad, 0), [0x67, 0x00], "{bad:02X?}");
     }
-    assert_eq!(tag.apdu(&poll_apdu(0x00), 0), [0x69, 0x85]);
+    assert_eq!(tag.apdu(&poll_apdu(0x00), 0), [0x6D, 0x00]);
 }
 
 #[test]
@@ -277,109 +266,98 @@ fn field_off_and_other_commands_drop_a_half_sent_request() {
 }
 
 #[test]
-fn a_held_tap_is_polled_until_the_user_answers() {
-    let mut tag = Tag::held();
+fn a_tap_that_needs_the_user_is_refused_outside_nfc_mode() {
+    let mut tag = Tag::new();
     let request = registration();
-    assert_eq!(tag.send(0x80, &request.to_bytes(), 0), WAITING);
-    assert!(!tag.auth.pending().unwrap().arm_only);
-    for now in [100, 200, 5_000] {
-        assert_eq!(tag.apdu(&poll_apdu(0x00), now), WAITING);
-    }
-    tag.approve(6_000);
-    let first = tag.apdu(&poll_apdu(0x00), 6_100);
-    let (response, _) = tag.drain(first, 6_100);
-    let _ = verify_attestation(&response, &request);
-    assert_eq!(tag.apdu(&poll_apdu(0x00), 6_200), [0x69, 0x85]);
+    assert_eq!(tag.send(0x00, &request.to_bytes(), 0), DENIED);
+    assert_eq!(tag.auth.pending(), None, "nothing is left to approve");
+    assert_eq!(tag.auth.credentials().device().list().count(), 0);
+    assert_eq!(
+        tag.auth.take_nfc_notice(),
+        Some(NfcNotice::NeedsNfcMode {
+            rp_id: "example.com".to_owned()
+        })
+    );
+    // Starting the mode afterwards does not revive the refused request.
+    tag.start_mode(10);
+    assert_eq!(tag.auth.credentials().device().list().count(), 0);
+    assert_eq!(tag.auth.take_nfc_notice(), None);
 }
 
 #[test]
-fn a_held_tap_ends_on_deny_timeout_and_cancel() {
-    let bytes = registration().to_bytes();
-
-    let mut tag = Tag::held();
-    tag.send(0x80, &bytes, 0);
-    let id = tag.auth.pending().unwrap().id;
-    tag.auth.resolve(id, Decision::Deny, 10).unwrap();
-    assert_eq!(tag.apdu(&poll_apdu(0x00), 20), DENIED);
-
-    tag.send(0x80, &bytes, 100);
-    let timeout = tag.apdu(&poll_apdu(0x00), 100 + PROMPT_TIMEOUT_MS);
-    assert_eq!(timeout, [0x2F, 0x90, 0x00]);
-
-    tag.send(0x80, &bytes, 40_000);
-    assert_eq!(tag.apdu(&poll_apdu(0x11), 40_100), CANCELLED);
-    assert_eq!(tag.auth.pending(), None);
-}
-
-#[test]
-fn losing_a_held_tap_withdraws_the_request() {
-    let bytes = registration().to_bytes();
-    for reselect in [false, true] {
-        let mut tag = Tag::held();
-        assert_eq!(tag.send(0x80, &bytes, 0), WAITING);
-        if reselect {
-            tag.tap(10);
-        } else {
-            tag.field_off(10);
-        }
-        assert_eq!(tag.auth.pending(), None);
-        assert_eq!(tag.auth.credentials().device().list().count(), 0);
-        tag.tap(20);
-        assert_eq!(tag.send(0x80, &bytes, 20), WAITING);
-    }
-}
-
-#[test]
-fn a_reader_that_cannot_poll_gets_two_taps_even_under_held_tap() {
-    let mut tag = Tag::held();
+fn nfc_mode_carries_out_one_operation_then_ends() {
+    let mut tag = Tag::in_mode();
     let request = registration();
     let bytes = request.to_bytes();
-    assert_eq!(tag.send(0x00, &bytes, 0), DENIED);
-    assert!(tag.auth.pending().unwrap().arm_only);
-    tag.approve(100);
-    tag.field_off(200);
-    tag.tap(300);
-    let first = tag.send(0x00, &bytes, 300);
-    let (response, _) = tag.drain(first, 300);
+    let first = tag.send(0x00, &bytes, 1_000);
+    let (response, _) = tag.drain(first, 1_000);
     let _ = verify_attestation(&response, &request);
-    // The configured mode is still in force for a reader that can.
-    assert_eq!(tag.send(0x80, &bytes, 400), WAITING);
+    assert_eq!(
+        tag.auth.take_nfc_notice(),
+        Some(NfcNotice::Done {
+            operation: NfcOperation::Register,
+            outcome: NfcOutcome::Succeeded,
+            rp_id: "example.com".to_owned(),
+            account: request.user_name.clone(),
+        })
+    );
+    // The same request again is a tap that needs the user, outside the mode.
+    assert_eq!(tag.send(0x00, &bytes, 1_001), DENIED);
 }
 
 #[test]
-fn the_touch_probe_is_answered_by_the_tap_and_leaves_no_prompt() {
+fn what_android_sends_first_does_not_use_the_mode_up() {
+    let mut tag = Tag::in_mode();
     let probe = MakeCredentialRequest {
         pin_uv_auth_param: Some(Vec::new()),
         ..registration()
     }
     .to_bytes();
-    for mut tag in [Tag::new(), Tag::held()] {
-        tag.tap(0);
-        assert_eq!(tag.send(0x80, &probe, 0), [0x35, 0x90, 0x00]);
-        assert_eq!(tag.auth.pending(), None);
-        assert_eq!(tag.auth.credentials().device().list().count(), 0);
-    }
+    // getInfo, the zero-length pinUvAuthParam touch probe, and
+    // authenticatorSelection, which is answered in the mode.
+    assert_eq!(tag.send(0x80, &[0x04], 1)[0], 0x00);
+    assert_eq!(tag.send(0x80, &probe, 2), [0x31, 0x90, 0x00]);
+    assert_eq!(tag.send(0x80, &[0x0B], 3), [0x00, 0x90, 0x00]);
+    // An unprompted up=false pre-flight for a credential that is not here,
+    // and a sign-in with nothing to sign in with.
+    let nothing = GetAssertionRequest::new("example.com").to_bytes();
+    assert_eq!(tag.send(0x80, &nothing, 4), [0x2E, 0x90, 0x00]);
+    assert!(tag.auth.is_nfc_mode(5));
+    assert_eq!(tag.auth.take_nfc_notice(), None);
+    // Dropping out of the field and tapping again does not end it either.
+    tag.field_off(6);
+    tag.tap(7);
+    assert!(tag.auth.is_nfc_mode(8));
+    let request = registration();
+    let first = tag.send(0x00, &request.to_bytes(), 8);
+    let _ = verify_attestation(&tag.drain(first, 8).0, &request);
 }
 
 #[test]
-fn the_touch_probe_neither_blocks_nor_spends_a_two_tap_approval() {
-    let mut tag = Tag::new();
-    let request = registration().to_bytes();
-    let probe = MakeCredentialRequest {
-        pin_uv_auth_param: Some(Vec::new()),
-        ..registration()
-    }
-    .to_bytes();
-    assert_eq!(tag.send(0x80, &request, 0), DENIED);
-    // While the prompt is up, and after it is approved.
-    assert_eq!(tag.send(0x80, &probe, 1), [0x35, 0x90, 0x00]);
-    tag.approve(2);
-    tag.field_off(3);
-    tag.tap(4);
-    assert_eq!(tag.send(0x80, &probe, 4), [0x35, 0x90, 0x00]);
-    assert!(tag.auth.is_armed(4));
-    let response = tag.send(0x80, &request, 4);
-    assert_eq!(tag.drain(response, 4).0[0], 0x00);
+fn nfc_mode_ends_on_its_timeout_and_a_selection_outside_it_is_refused() {
+    let mut tag = Tag::in_mode();
+    assert_eq!(tag.send(0x80, &[0x0B], 59_999), [0x00, 0x90, 0x00]);
+    assert_eq!(tag.send(0x80, &[0x0B], 60_000), DENIED);
+}
+
+#[test]
+fn a_sign_in_claims_uv_and_no_pick() {
+    let mut tag = Tag::in_mode();
+    let public_key = tag.vault_passkey(16);
+    let request = GetAssertionRequest::new("example.com");
+    let first = tag.send(0x80, &request.to_bytes(), 1);
+    let (response, _) = tag.drain(first, 1);
+    let assertion = verify_assertion(&response, &request, &public_key);
+    assert_eq!(assertion.flags & 0x04, 0x04, "UV");
+    assert!(!assertion.user_selected, "nobody picked it on the device");
+    assert!(matches!(
+        tag.auth.take_nfc_notice(),
+        Some(NfcNotice::Done {
+            operation: NfcOperation::SignIn,
+            outcome: NfcOutcome::Succeeded,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -400,16 +378,13 @@ fn an_extended_length_select_and_get_info_are_answered() {
 
 #[test]
 fn an_extended_length_request_is_answered_in_one_response() {
-    let mut tag = Tag::held();
+    let mut tag = Tag::in_mode();
     let public_key = tag.vault_passkey(780);
     let request = GetAssertionRequest::new("example.com");
-    let apdu = extended([0x80, 0x10, 0x80, 0x00], &request.to_bytes());
-    assert_eq!(tag.nfc.apdu(&mut tag.auth, &apdu, 0), WAITING);
-    let resolved = tag.approve(100);
-    let poll = [0x80, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00];
-    let mut response = tag.nfc.apdu(&mut tag.auth, &poll, 200);
+    let apdu = extended([0x80, 0x10, 0x00, 0x00], &request.to_bytes());
+    let mut response = tag.nfc.apdu(&mut tag.auth, &apdu, 0);
     assert_eq!(response.split_off(response.len() - 2), [0x90, 0x00]);
-    assert_eq!(response, resolved);
+    assert!(response.len() >= 900, "{}", response.len());
     let _ = verify_assertion(&response, &request, &public_key);
 }
 

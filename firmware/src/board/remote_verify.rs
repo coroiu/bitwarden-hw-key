@@ -103,6 +103,10 @@ impl InputSource for CompositeInput {
     fn button_held(&self) -> bool {
         self.encoder.button_held()
     }
+
+    fn take_extra_key(&mut self) -> bool {
+        self.encoder.take_extra_key()
+    }
 }
 
 /// `DisplaySurface` decorator retaining a copy of the last flushed frame,

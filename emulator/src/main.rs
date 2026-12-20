@@ -120,6 +120,7 @@ fn main() {
     let shutdown_signal = server.get_shutdown_signal();
     let input_queue = server.get_input_queue_ref();
     let button = server.get_button_ref();
+    let extra_key = server.get_extra_key_ref();
 
     // The headless screenshot surface has to be created here (before the
     // server is moved into its request-loop thread below) so the same
@@ -206,6 +207,8 @@ fn main() {
         println!("  POST /api/input - Inject a NavIntent (JSON; headless mode only takes effect)");
         println!("  POST /api/button - Select button level, \"down\" or \"up\" (headless mode only)");
         println!("  GET  /api/screenshot - PNG of the current framebuffer (headless mode only)");
+        println!("  POST /api/nfc/key - Press the extra button: Back, or NFC mode on the home menu (headless mode only)");
+        println!("  POST /api/nfc/mode - Start NFC mode with {{\"pin\":...}}, or stop it with {{\"end\":true}} (--fido-test-approve only)");
         println!("  GET  /api/typed - JSON array of captured typed text (M2 output seam)");
         println!("  POST /api/shutdown - Shutdown emulator");
         println!("  POST /api/nfc/field - NFC field on or off");
@@ -247,7 +250,7 @@ fn main() {
         // joins `storage`/`input_queue`/`surface` as a 4th `HostPlatform`
         // ingredient.
         let surface_handle = surface.handle();
-        let mut platform = HostPlatform::new(surface, HttpInput::new(input_queue).with_button(button), kv_storage, vault_storage, keyboard, power)
+        let mut platform = HostPlatform::new(surface, HttpInput::new(input_queue).with_button(button).with_extra_key(extra_key), kv_storage, vault_storage, keyboard, power)
             .with_fido(fido);
         run_headless(
             &mut platform,

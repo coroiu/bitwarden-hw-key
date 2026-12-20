@@ -73,6 +73,8 @@ enum Purpose {
         account: Option<usize>,
     },
     Verify,
+    /// Starts NFC mode with the PIN; leaving it ends NFC mode's screens.
+    NfcMode,
     Set,
     Change,
 }
@@ -159,6 +161,12 @@ impl PinEntryView {
     #[must_use]
     pub fn verify(rng: PinRng, on_done: impl FnOnce(String) -> Action + 'static) -> Self {
         Self::new(Purpose::Verify, Step::Enter, rng, Some(Box::new(on_done)))
+    }
+
+    /// Verifies the PIN and turns NFC mode on with it.
+    #[must_use]
+    pub fn nfc_mode(rng: PinRng) -> Self {
+        Self::new(Purpose::NfcMode, Step::Enter, rng, None)
     }
 
     /// Sets the first PIN, entered twice.
@@ -254,6 +262,7 @@ impl PinEntryView {
                     },
                 }
             }
+            (Purpose::NfcMode, _) => self.submit(PinRequest::StartNfcMode(pin)),
             (_, Step::Enter | Step::Current) => {
                 self.submitted.clone_from(&pin);
                 self.submit(PinRequest::Verify(pin))
@@ -313,7 +322,7 @@ impl PinEntryView {
             other => self.message = Some(other.to_string()),
         }
         let step = match self.purpose {
-            Purpose::Approve { .. } | Purpose::Verify => Step::Enter,
+            Purpose::Approve { .. } | Purpose::Verify | Purpose::NfcMode => Step::Enter,
             Purpose::Set => Step::New,
             // Whatever refused it, the current PIN has to be entered again.
             Purpose::Change => Step::Current,
@@ -513,6 +522,9 @@ impl Widget for PinEntryView {
             NavIntent::Next => (true, 1),
             NavIntent::Prev => (false, 1),
             NavIntent::NextN(n) => (true, n),
+            NavIntent::Back if matches!(self.purpose, Purpose::NfcMode) => {
+                return Action::EndNfcMode;
+            }
             NavIntent::Back => return Action::PopView,
             NavIntent::Activate => return Action::None,
         };
@@ -581,6 +593,12 @@ impl Widget for PinEntryView {
             }
         }
     }
+}
+
+/// The interrupt screen that asks for the PIN to start NFC mode.
+#[must_use]
+pub fn nfc_pin_screen(view: PinEntryView) -> Screen {
+    Screen::new("NFC mode", vec![Box::new(view)]).with_hint(HINT_ENTRY)
 }
 
 /// The screen holding a [`PinEntryView`].
