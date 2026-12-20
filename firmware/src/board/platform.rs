@@ -62,8 +62,12 @@ impl<D: DisplaySurface, I: InputSource> BoardPlatform<D, I> {
     /// `?`) as unrecoverable boot failures rather than something this
     /// board adapter can degrade gracefully around.
     #[must_use]
-    pub fn new(display: D, input: I, storage: NvsStorage, vault_storage: VaultBlobStorage, power: BoardPowerControl) -> Self {
-        let keyboard = BleHidKeyboard::new().expect("failed to initialize the BLE HID keyboard actuator");
+    pub fn new(display: D, input: I, storage: NvsStorage, vault_storage: VaultBlobStorage, power: BoardPowerControl, ble: bool) -> Self {
+        let keyboard = if ble {
+            BleHidKeyboard::new().expect("failed to initialize the BLE HID keyboard actuator")
+        } else {
+            BleHidKeyboard::off()
+        };
         Self { display, input, clock: EspClock, storage, vault_storage, keyboard, power, fido: NoFido }
     }
 }

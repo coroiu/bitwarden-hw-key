@@ -31,9 +31,9 @@ use crate::board::nfc_pn532::{Error, Pn532};
 const SESSION_IDLE: Duration = Duration::from_secs(5);
 const BACKOFF_MIN_MS: u32 = 250;
 const BACKOFF_MAX_MS: u32 = 8_000;
-/// Fits the largest internal block left once every other thread is up (about
-/// 15 KB); the headroom is logged.
-const STACK_BYTES: usize = 12 * 1024;
+/// makeCredential used all but 2736 bytes of 12 KiB, and signing on approval
+/// goes deeper. Internal RAM, as this thread writes credentials to flash.
+const STACK_BYTES: usize = 24 * 1024;
 
 /// Volatile storage for [`standalone_authenticator`].
 #[derive(Default)]
@@ -98,8 +98,8 @@ pub fn standalone_authenticator() -> fido_core::Shared<RamStore, HardwareRng> {
 }
 
 /// Starts the NFC thread. Call with peripheral power (GPIO15) on, and after
-/// the other threads exist: internal RAM is nearly full. Failures are logged
-/// and leave the device without NFC.
+/// the other threads exist. Failures are logged and leave the device without
+/// NFC.
 pub fn spawn<S, R>(peripherals: NfcPeripherals, authenticator: fido_core::Shared<S, R>)
 where
     S: FidoStore + Send + 'static,

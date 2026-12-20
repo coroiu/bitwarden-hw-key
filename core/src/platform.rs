@@ -17,6 +17,7 @@ use crate::input::NavIntent;
 use std::time::Instant;
 
 pub use crate::fido::FidoLink;
+pub use crate::render::framebuffer::row_bands;
 pub use crate::render::FrameBuffer565;
 pub use embedded_graphics::primitives::Rectangle;
 

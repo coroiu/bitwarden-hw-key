@@ -552,6 +552,10 @@ fn main() -> Result<(), EspError> {
     );
     mem_report::stage("start");
     boot_guard::clear_crash_count_when_stable();
+    let optional = ::boot_guard::optional_subsystems(boot_report.crash_count, safe_requested);
+    if !(optional.ble && optional.nfc) {
+        log::warn!("safe mode: ble={} nfc={}", optional.ble, optional.nfc);
+    }
 
     // Decided here so that `Pong` reports it from the first reply. Composite
     // USB needs the serial link: without it nothing could reboot the device.
@@ -702,7 +706,7 @@ fn main() -> Result<(), EspError> {
 
     mem_report::stage("serial RX thread");
 
-    let mut platform = BoardPlatform::new(display, input, storage, vault_storage, BoardPowerControl::new(power_usb_link));
+    let mut platform = BoardPlatform::new(display, input, storage, vault_storage, BoardPowerControl::new(power_usb_link), optional.ble);
     mem_report::stage("BLE");
 
     // PSRAM placement diagnostic (bead ai-bitwarden-hw-key-gty.9 PSRAM
@@ -741,11 +745,12 @@ fn main() -> Result<(), EspError> {
     // live from here on (see that module's doc comment).
     app.set_idle_power(idle_power);
 
-    // After the RX thread and BLE, so they get their internal RAM first:
-    // spawned before them, the RX thread's 48 KiB stack no longer fits.
-    // The display has raised GPIO15 (peripheral power) by now.
+    // After the RX thread, which must exist whatever happens here. The
+    // display has raised GPIO15 (peripheral power) by now.
     #[cfg(feature = "nfc")]
-    nfc_task::spawn(peripherals.nfc, nfc_task::standalone_authenticator());
+    if optional.nfc {
+        nfc_task::spawn(peripherals.nfc, nfc_task::standalone_authenticator());
+    }
     mem_report::stage("NFC");
 
     // The PHY switch is the last init step: everything above (NFC included)
@@ -763,7 +768,6 @@ fn main() -> Result<(), EspError> {
     }
 
     mem_report::stage("before main loop");
-    mem_report::register_thread("main-loop");
     log::info!("Entering main loop");
     // `Some(bhk_core::power::DEFAULT_IDLE_TIMEOUT)`/deep-sleep-armed-gated
     // `Option<Duration>`, NOT `idle_power.idle_timeout()`/

@@ -29,6 +29,25 @@ pub fn usb_safe_mode(crash_count: u8, safe_requested: bool) -> bool {
     safe_requested || crash_count >= SAFE_MODE_CRASHES
 }
 
+/// What a boot starts besides the parts needed to reflash the device (the
+/// display, storage and the serial link).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Optional {
+    pub ble: bool,
+    pub nfc: bool,
+}
+
+/// Safe mode leaves NFC out. BLE typing stays when safe mode was only asked
+/// for (by the host, or the USB watchdog), and goes on a crash loop: then
+/// anything that can fail at startup is suspect.
+#[must_use]
+pub fn optional_subsystems(crash_count: u8, safe_requested: bool) -> Optional {
+    Optional {
+        ble: crash_count < SAFE_MODE_CRASHES,
+        nfc: !usb_safe_mode(crash_count, safe_requested),
+    }
+}
+
 /// Marks an initialised record. Change it whenever the layout changes.
 const MAGIC: u32 = 0x4248_4B01;
 /// Room for [`MAX_LAST_PANIC_CHARS`] characters of any UTF-8 width.
@@ -230,6 +249,16 @@ mod tests {
         assert!(usb_safe_mode(SAFE_MODE_CRASHES, false));
         assert!(usb_safe_mode(u8::MAX, false));
         assert!(usb_safe_mode(0, true));
+    }
+
+    #[test]
+    fn safe_mode_leaves_out_what_could_keep_it_from_booting() {
+        let healthy = optional_subsystems(SAFE_MODE_CRASHES - 1, false);
+        let requested = optional_subsystems(0, true);
+        let looping = optional_subsystems(SAFE_MODE_CRASHES, false);
+        assert_eq!(healthy, Optional { ble: true, nfc: true });
+        assert_eq!(requested, Optional { ble: true, nfc: false });
+        assert_eq!(looping, Optional { ble: false, nfc: false });
     }
 
     #[test]
