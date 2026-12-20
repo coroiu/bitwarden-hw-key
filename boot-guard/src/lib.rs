@@ -35,16 +35,20 @@ pub fn usb_safe_mode(crash_count: u8, safe_requested: bool) -> bool {
 pub struct Optional {
     pub ble: bool,
     pub nfc: bool,
+    /// Loading the persisted vault. Skipping it leaves storage untouched.
+    pub vault: bool,
 }
 
 /// Safe mode leaves NFC out. BLE typing stays when safe mode was only asked
 /// for (by the host, or the USB watchdog), and goes on a crash loop: then
-/// anything that can fail at startup is suspect.
+/// anything that can fail at startup is suspect, the stored vault included (a
+/// large one can exhaust internal RAM).
 #[must_use]
 pub fn optional_subsystems(crash_count: u8, safe_requested: bool) -> Optional {
     Optional {
         ble: crash_count < SAFE_MODE_CRASHES,
         nfc: !usb_safe_mode(crash_count, safe_requested),
+        vault: crash_count < SAFE_MODE_CRASHES,
     }
 }
 
@@ -256,9 +260,9 @@ mod tests {
         let healthy = optional_subsystems(SAFE_MODE_CRASHES - 1, false);
         let requested = optional_subsystems(0, true);
         let looping = optional_subsystems(SAFE_MODE_CRASHES, false);
-        assert_eq!(healthy, Optional { ble: true, nfc: true });
-        assert_eq!(requested, Optional { ble: true, nfc: false });
-        assert_eq!(looping, Optional { ble: false, nfc: false });
+        assert_eq!(healthy, Optional { ble: true, nfc: true, vault: true });
+        assert_eq!(requested, Optional { ble: true, nfc: false, vault: true });
+        assert_eq!(looping, Optional { ble: false, nfc: false, vault: false });
     }
 
     #[test]

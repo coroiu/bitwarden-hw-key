@@ -72,6 +72,8 @@ Each of these is an exit criterion of a spike:
 - a SafeUsb reboot was requested;
 - the host bus-reset the device but it was not mounted within 15 s.
 
+Safe mode also leaves NFC out. After a crash loop (not a mere SafeUsb request) it additionally leaves BLE off and does not load the stored vault, which stays in storage.
+
 The feature stays behind `usb-otg`, off by default, until the hardware tests pass.
 
 **Reboot (D9):** for Download the device acknowledges, tears down TinyUSB, hands the PHY back to USB-Serial-JTAG, sets the force-download bit and restarts. The command is unauthenticated. This is no regression, since any host process can already reflash over USB-Serial-JTAG; it is noted for M4.
