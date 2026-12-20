@@ -1,7 +1,7 @@
 ---
 name: merge-supervisor
 description: Git merge conflict resolution - analyzes both sides, preserves intent
-model: opus
+model: sonnet
 tools:
   - Read
   - Write

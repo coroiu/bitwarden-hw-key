@@ -64,10 +64,10 @@ IS_EPIC_CHILD="false"
 [[ "$BEAD_ID_FROM_RESPONSE" == *"."* ]] && IS_EPIC_CHILD="true"
 
 # Check 2: Comment required
-HAS_COMMENT=$(grep -c '"bd comment\|"command":"bd comment' "$AGENT_TRANSCRIPT" 2>/dev/null) || HAS_COMMENT=0
+HAS_COMMENT=$(grep -cE 'bd[[:space:]]+comments?[[:space:]]' "$AGENT_TRANSCRIPT" 2>/dev/null) || HAS_COMMENT=0
 if [[ "$HAS_COMMENT" -lt 1 ]]; then
   cat << 'EOF'
-{"decision":"block","reason":"Work verification failed: no comment on bead.\n\nRun: bd comment {BEAD_ID} \"Completed: [summary]\""}
+{"decision":"block","reason":"Work verification failed: no comment on bead.\n\nRun: bd comments add {BEAD_ID} \"Completed: [summary]\""}
 EOF
   exit 0
 fi
@@ -105,13 +105,10 @@ EOF
   fi
 fi
 
-# Check 6: Bead status
-BEAD_STATUS=$(bd show "$BEAD_ID_FROM_RESPONSE" --json 2>/dev/null | jq -r '.[0].status // "unknown"')
-EXPECTED_STATUS="inreview"
-# Epic children also use inreview (done status not supported in bd)
-if [[ "$BEAD_STATUS" != "$EXPECTED_STATUS" ]]; then
+# Check 6: Handoff comment (bead stays in_progress; no custom "inreview" status)
+if ! bd comments "$BEAD_ID_FROM_RESPONSE" 2>/dev/null | grep -q "READY_FOR_REVIEW"; then
   cat << EOF
-{"decision":"block","reason":"Work verification failed: bead status is '${BEAD_STATUS}'.\n\nRun: bd update ${BEAD_ID_FROM_RESPONSE} --status ${EXPECTED_STATUS}"}
+{"decision":"block","reason":"Work verification failed: no handoff comment.\n\nRun: bd comments add ${BEAD_ID_FROM_RESPONSE} \"READY_FOR_REVIEW: bd-${BEAD_ID_FROM_RESPONSE}\""}
 EOF
   exit 0
 fi

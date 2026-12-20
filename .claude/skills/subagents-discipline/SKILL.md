@@ -96,7 +96,7 @@ Before claiming you can't fully test:
 If you deviated from the orchestrator's suggestion, found a better path, or made a choice future maintainers might question:
 
 ```bash
-bd comment {BEAD_ID} "APPROACH: Used X instead of Y because Z"
+bd comments add {BEAD_ID} "APPROACH: Used X instead of Y because Z"
 ```
 
 When to log:
