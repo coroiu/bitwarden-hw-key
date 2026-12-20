@@ -3994,6 +3994,7 @@ dependencies = [
  "bitwarden-auth",
  "bitwarden-core",
  "bitwarden-crypto",
+ "bitwarden-encoding",
  "bitwarden-sync",
  "bitwarden-vault",
  "chrono",
