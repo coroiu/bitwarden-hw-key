@@ -799,7 +799,13 @@ def back_home(emu, depth):
     press(emu, "back-home", *["Back"] * depth, "Prev", "Prev")
 
 
+# The device ignores input for 750 ms after a request screen goes away
+# (INPUT_DELAY in core/src/fido_request_view.rs). This is that plus a margin.
+INPUT_GUARD_SECONDS = 0.9
+
+
 def open_clear_all(emu, label):
+    time.sleep(INPUT_GUARD_SECONDS)
     press(emu, f"{label}-settings", "Next", "Next", "Activate")
     return press(emu, f"{label}-clear-confirm", "Next", "Activate")
 
@@ -874,13 +880,11 @@ def isolation(emu):
     time.sleep(0.5)
     emu.home = emu._png()
     emu.shot("4b-home-after-clear")
-    # ai-bitwarden-hw-key-pti: the sync source still holds the push and hands
-    # it straight back. Either outcome keeps the contract (no vault passkey
-    # without a pushed vault that has it), so report which one this is.
-    present = emu.state()["vault_credentials"] == 1
-    if present:
-        print("    NOTE: Clear all did not stick, the pushed vault is back (pti)")
-    check("4b-cleared", in_vault=present)
+    emu.wait_state(lambda s: s["vault_credentials"] == 0, "no vault passkeys after Clear all")
+    check("4b-cleared", in_vault=False)
+    # The sync source and its saved copy are cleared too.
+    emu.restart()
+    check("4b-restarted", in_vault=False)
     push(emu, [])
     check("4c-emptied", in_vault=False)
 

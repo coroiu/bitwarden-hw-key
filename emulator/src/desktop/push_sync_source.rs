@@ -18,6 +18,7 @@
 //! meaningfully recover from), so `Error = Infallible`.
 
 use crate::credentials::ToVaultItem;
+use crate::desktop::DesktopStorage;
 use bhk_core::{SyncSource, VaultItem};
 use push_protocol::Credential;
 use std::convert::Infallible;
@@ -25,6 +26,8 @@ use std::sync::{Arc, Mutex};
 
 pub struct PushSyncSource {
     credentials: Arc<Mutex<Vec<Credential>>>,
+    /// The server's on-disk copy of the buffer, which it loads at startup.
+    store: Option<Arc<Mutex<DesktopStorage>>>,
 }
 
 impl PushSyncSource {
@@ -35,7 +38,14 @@ impl PushSyncSource {
     /// into the same `Mutex` concurrently).
     #[must_use]
     pub fn new(credentials: Arc<Mutex<Vec<Credential>>>) -> Self {
-        Self { credentials }
+        Self { credentials, store: None }
+    }
+
+    /// As [`Self::new`], for a buffer also saved to `store`, so that
+    /// `clear` deletes that copy too.
+    #[must_use]
+    pub fn with_store(credentials: Arc<Mutex<Vec<Credential>>>, store: Arc<Mutex<DesktopStorage>>) -> Self {
+        Self { credentials, store: Some(store) }
     }
 }
 
@@ -45,6 +55,17 @@ impl SyncSource for PushSyncSource {
     fn sync(&mut self) -> Result<Vec<VaultItem>, Self::Error> {
         let credentials = self.credentials.lock().unwrap();
         Ok(credentials.iter().map(Credential::to_vault_item).collect())
+    }
+
+    fn clear(&mut self) {
+        // Held across the delete so a push cannot save in between.
+        let mut credentials = self.credentials.lock().unwrap();
+        credentials.clear();
+        if let Some(store) = &self.store {
+            if let Err(error) = store.lock().unwrap().clear() {
+                eprintln!("Failed to clear stored credentials: {error}");
+            }
+        }
     }
 }
 

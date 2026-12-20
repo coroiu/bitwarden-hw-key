@@ -1,4 +1,4 @@
-use crate::desktop::DesktopStorage;
+use crate::desktop::{DesktopStorage, PushSyncSource};
 use crate::fido::{FidoEndpoints, Rejection};
 use crate::loopback;
 use crate::platform::{CapturingKeyboard, HeadlessSurface};
@@ -89,6 +89,13 @@ impl SyncServer {
 
     pub fn get_credentials_ref(&self) -> Arc<Mutex<Vec<Credential>>> {
         self.credentials.clone()
+    }
+
+    /// The app's view of the pushed credentials. Clearing it also deletes
+    /// the saved copy `new` loads.
+    #[must_use]
+    pub fn sync_source(&self) -> PushSyncSource {
+        PushSyncSource::with_store(self.credentials.clone(), self.storage.clone())
     }
 
     /// Overwrites the shared credential handle with `credentials`, but

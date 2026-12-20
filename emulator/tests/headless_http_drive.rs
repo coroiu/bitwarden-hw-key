@@ -40,6 +40,10 @@ const HEIGHT: u32 = 170;
 /// `NavIntent`, not incidental sync churn.
 struct FixedSyncSource(Vec<VaultItem>);
 impl SyncSource for FixedSyncSource {
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
     type Error = Infallible;
     fn sync(&mut self) -> Result<Vec<VaultItem>, Self::Error> {
         Ok(self.0.clone())

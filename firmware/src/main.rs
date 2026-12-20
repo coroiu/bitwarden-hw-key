@@ -205,6 +205,11 @@ impl SyncSource for DemoSeedSyncSource {
     fn sync(&mut self) -> Result<Vec<VaultItem>, Self::Error> {
         Ok(self.items.clone())
     }
+
+    // The next boot seeds the placeholders again.
+    fn clear(&mut self) {
+        self.items.clear();
+    }
 }
 
 /// `VaultItem -> device_link::Credential` (a `push_protocol::Credential`

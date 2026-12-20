@@ -82,12 +82,32 @@ impl SyncSource for SerialSyncSource {
         let credentials = self.vault.lock().unwrap();
         Ok(credentials.iter().map(to_vault_item).collect())
     }
+
+    // Also the receiver's buffer, which is this same handle. Only a completed
+    // transfer writes to it again.
+    fn clear(&mut self) {
+        self.vault.lock().unwrap().clear();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use uuid::Uuid;
+
+    #[test]
+    fn clear_empties_the_shared_buffer_until_it_is_written_again() {
+        // The handle a receiver is seeded through and pushes into.
+        let shared = Arc::new(Mutex::new(vec![credential("GitHub")]));
+        let mut source = SerialSyncSource::new(shared.clone());
+
+        source.clear();
+
+        assert!(source.sync().unwrap().is_empty());
+        assert!(shared.lock().unwrap().is_empty());
+        shared.lock().unwrap().push(credential("Pushed"));
+        assert_eq!(source.sync().unwrap().len(), 1);
+    }
 
     fn credential(name: &str) -> Credential {
         Credential {

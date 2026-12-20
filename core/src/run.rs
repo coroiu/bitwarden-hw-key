@@ -415,8 +415,8 @@ pub(crate) fn serve_security_key(fido: &mut impl FidoLink, app: &mut App) {
 /// Every iteration, after the vault-persist-on-change check below, `run`
 /// checks `App::take_vault_clear_requested()` (set by the Settings
 /// screen's destructive "Clear everything" confirm) and, only on `true`,
-/// calls `App::clear_vault(platform.vault_storage())` — which wipes both
-/// the in-RAM `VaultStore` and the persisted blob (`crate::
+/// calls `App::clear_vault(sync, platform.vault_storage())` — which wipes
+/// the sync source's buffer, the in-RAM `VaultStore` and the persisted blob (`crate::
 /// vault_persistence::clear_all`). A core widget can't do this itself
 /// (core is platform-free, no `Storage` access), hence the flag — mirrors
 /// the settings-dirty seam immediately above it. A clear failure is
@@ -641,7 +641,7 @@ pub fn run<P: Platform, S: SyncSource>(
         // see this function's doc comment ("Clear-all-items") and
         // `App::clear_vault`'s doc comment.
         if app.take_vault_clear_requested() {
-            if let Err(error) = app.clear_vault(platform.vault_storage()) {
+            if let Err(error) = app.clear_vault(sync, platform.vault_storage()) {
                 log::warn!("failed to clear persisted vault from storage: {error:?}");
             }
             // Vault passkeys go with the vault; device passkeys stay (see the
@@ -984,6 +984,8 @@ mod tests {
 
     struct EmptySyncSource;
     impl SyncSource for EmptySyncSource {
+        fn clear(&mut self) {}
+
         type Error = Infallible;
         fn sync(&mut self) -> Result<Vec<VaultItem>, Self::Error> {
             Ok(Vec::new())
@@ -999,6 +1001,10 @@ mod tests {
     /// helper.
     struct FixedSyncSource(Vec<VaultItem>);
     impl SyncSource for FixedSyncSource {
+        fn clear(&mut self) {
+            self.0.clear();
+        }
+
         type Error = Infallible;
         fn sync(&mut self) -> Result<Vec<VaultItem>, Self::Error> {
             Ok(self.0.clone())
@@ -1014,6 +1020,10 @@ mod tests {
     /// the display.
     struct ScriptedSyncSource(std::collections::VecDeque<Vec<VaultItem>>);
     impl SyncSource for ScriptedSyncSource {
+        fn clear(&mut self) {
+            self.0.clear();
+        }
+
         type Error = Infallible;
         fn sync(&mut self) -> Result<Vec<VaultItem>, Self::Error> {
             let next = if self.0.len() > 1 { self.0.pop_front() } else { self.0.front().cloned() };
@@ -2094,7 +2104,8 @@ mod tests {
         let mut iterations = 0;
         run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, None, || {
             iterations += 1;
-            iterations <= 6
+            // Well past the confirm: the source must not replay the vault.
+            iterations <= 20
         });
 
         assert_eq!(app.vault_items().len(), 0, "the in-RAM store must be emptied");
