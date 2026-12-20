@@ -23,7 +23,7 @@ use esp_idf_svc::sys::{
 
 /// A build that lets serial commands approve requests keeps its throwaway
 /// credentials away from the real ones.
-const NAMESPACE: &CStr = if cfg!(any(feature = "remote-verify", feature = "fido-test-approve")) { c"fido-test" } else { c"fido" };
+const NAMESPACE: &CStr = if cfg!(feature = "fido-test-approve") { c"fido-test" } else { c"fido" };
 
 pub struct BoardFidoStore {
     /// `None` if the namespace could not be opened: everything then reads as

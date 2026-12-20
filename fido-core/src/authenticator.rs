@@ -209,8 +209,6 @@ pub struct Authenticator<S, R> {
     /// The host asked the user to be shown which device this is.
     wink: bool,
     timing: Option<Timing>,
-    /// See [`Authenticator::refuse_vault_passkeys`].
-    vault_refused: bool,
 }
 
 fn status_response(status: Status) -> Vec<u8> {
@@ -228,7 +226,6 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
             usb_mounted: false,
             wink: false,
             timing: None,
-            vault_refused: false,
             credentials: CredentialSet::new(DeviceCredentialStore::open(storage)),
             pin,
             rng,
@@ -247,17 +244,7 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
 
     /// Replaces the vault passkeys. Never touches device passkeys.
     pub fn set_vault_passkeys(&mut self, records: Vec<CredentialRecord>) {
-        if self.vault_refused {
-            return;
-        }
         self.credentials.set_vault_passkeys(records);
-    }
-
-    /// Keeps vault passkeys out for good, for a build in which the host can
-    /// approve requests.
-    pub fn refuse_vault_passkeys(&mut self) {
-        self.vault_refused = true;
-        self.credentials.set_vault_passkeys(Vec::new());
     }
 
     #[must_use]

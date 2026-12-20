@@ -308,11 +308,11 @@ fn open_vault_storage(storage: &mut NvsStorage) -> BoardVaultStorage {
     vault_storage
 }
 
-/// The `fido-test-approve` stand-in: the stored vault is left as it is,
+/// The `fido-test-approve` (and so `remote-verify`) stand-in: the stored vault is left as it is,
 /// neither opened, scrubbed, loaded nor written.
 #[cfg(all(feature = "fido-test-approve", not(feature = "usb-link-echo")))]
 fn open_vault_storage(_storage: &mut NvsStorage) -> BoardVaultStorage {
-    log::warn!("fido-test-approve: the stored vault is not used; a synced vault stays in RAM");
+    log::warn!("test build (host can approve or press): the stored vault is not used; a synced vault stays in RAM");
     bhk_core::vault_persistence::NoPersistence
 }
 
@@ -684,11 +684,6 @@ fn main() -> Result<(), EspError> {
         HardwareRng,
         bhk_core::fido::now_ms(),
     )));
-    // Serial commands can approve requests in this build: not for real keys.
-    // Under `fido-test-approve` the stored vault is never loaded, so whatever
-    // vault passkeys exist were pushed by the host and may be used.
-    #[cfg(all(feature = "remote-verify", not(feature = "fido-test-approve")))]
-    fido.lock().unwrap_or_else(std::sync::PoisonError::into_inner).refuse_vault_passkeys();
     let mut storage = NvsStorage::new(nvs_partition)?;
     // Bead ai-bitwarden-hw-key-46o.3: see `open_vault_storage`'s doc comment.
     let vault_storage = open_vault_storage(&mut storage);
@@ -822,7 +817,7 @@ fn main() -> Result<(), EspError> {
     app.set_idle_power(idle_power);
     // Serial commands can press buttons or answer FIDO prompts in this build:
     // say so on every screen.
-    #[cfg(any(feature = "remote-verify", feature = "fido-test-approve"))]
+    #[cfg(feature = "fido-test-approve")]
     app.set_test_build(true);
 
     // The PHY switch is the last init step: everything above (NFC included)

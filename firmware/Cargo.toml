@@ -89,15 +89,17 @@ usb-link-echo = []
 # headless-over-HTTP protocol drives/observes the desktop build -- see
 # `board::remote_verify`'s module doc. Mirrors `demo-seed`'s posture:
 # must never be part of `default` -- this is a verification/testability
-# aid, not a product feature, and combining it with `demo-seed` or
+# aid, not a product feature. The host can press buttons in it, so it is a
+# superset of `fido-test-approve` (below) and follows the same vault rule: the
+# stored vault is never read or written. Combining it with `demo-seed` or
 # `usb-link-echo` is not a meaningful configuration (mirrors those two
 # features' own "not meaningful together" notes elsewhere in this file).
-remote-verify = ["bhk-core/test-banner"]
+remote-verify = ["fido-test-approve"]
 # TEST ONLY (M3-33), OFF by default, never part of `default`: the host answers
 # FIDO prompts over device-link (`devctl fido-decision`), and every screen
 # shows the test banner. Because no press is needed, such a build never reads
 # or writes the stored vault (a pushed one lives in RAM only) and keeps device
-# passkeys in the `fido-test` NVS namespace.
+# passkeys in the `fido-test` NVS namespace. `remote-verify` turns it on.
 fido-test-approve = ["bhk-core/test-banner"]
 # NFC FIDO (M3-40), OFF by default until M3-43: the PN532 as an ISO14443-4A
 # card on its own thread, answering CTAP2 through `fido-core`. ISO-DEP is done
