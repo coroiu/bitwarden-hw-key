@@ -12,6 +12,7 @@ use crate::fido::{now_ms, FidoLink, FidoStatus, Transport};
 use crate::input::NavIntent::{self, Activate, Back, Next, NextN, Prev};
 use crate::pin_entry::tests::{rng, typing};
 use crate::run::{run, serve_security_key};
+use crate::sync_source::SyncSource;
 use crate::vault_item::VaultItem;
 
 const LONG_SITE: &str = "secure.accounts.very-long-subdomain-name.login.example.com";
@@ -118,7 +119,7 @@ const APPROVE: PromptAnswer = PromptAnswer::Approve {
 };
 
 #[test]
-fn input_is_ignored_for_600_ms_after_the_screen_appears() {
+fn input_is_ignored_for_750_ms_after_the_screen_appears() {
     let at = |ms, intent| {
         press_after(
             request(PromptKind::SignIn),
@@ -127,10 +128,113 @@ fn input_is_ignored_for_600_ms_after_the_screen_appears() {
         )
     };
     assert_eq!(at(0, Activate), vec![]);
-    assert_eq!(at(599, Activate), vec![]);
-    assert_eq!(at(599, Back), vec![]);
-    assert_eq!(at(601, Activate), vec![APPROVE]);
-    assert_eq!(at(601, Back), vec![PromptAnswer::Deny]);
+    // A press begun before the screen, released just under the 500 ms hold
+    // time, is reported 150 ms later, plus up to a frame.
+    assert_eq!(at(683, Activate), vec![]);
+    assert_eq!(at(749, Activate), vec![]);
+    assert_eq!(at(749, Back), vec![]);
+    assert_eq!(at(751, Activate), vec![APPROVE]);
+    assert_eq!(at(751, Back), vec![PromptAnswer::Deny]);
+}
+
+/// A first sync that takes two seconds, like one followed by a flash save.
+struct SlowSync(Option<TestClock>);
+
+impl SyncSource for SlowSync {
+    type Error = Infallible;
+    fn sync(&mut self) -> Result<Vec<VaultItem>, Infallible> {
+        if let Some(clock) = self.0.take() {
+            clock.advance(Duration::from_secs(2));
+        }
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn the_input_delay_starts_when_the_screen_reaches_the_display() {
+    let (fido, mut app, mut platform) = asking(request(PromptKind::SignIn));
+    let mut sync = SlowSync(Some(platform.clock.clone()));
+    let input = platform.input.clone();
+    let mut i = 0;
+    run(
+        &mut platform,
+        &mut app,
+        &mut sync,
+        Duration::ZERO,
+        None,
+        None,
+        || {
+            i += 1;
+            if i == 2 {
+                input.0.borrow_mut().push(Activate);
+            }
+            i <= 2
+        },
+    );
+    assert!(fido.0.borrow().answers.is_empty());
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Ending {
+    Approved,
+    TimedOut,
+    HostCancel,
+}
+
+#[test]
+fn input_is_ignored_for_750_ms_after_the_interrupt_is_gone() {
+    for ending in [Ending::Approved, Ending::TimedOut, Ending::HostCancel] {
+        let (fido, mut app, mut platform) = asking(request(PromptKind::SignIn));
+        let script = fido.clone();
+        drive(
+            &mut platform,
+            &mut app,
+            &mut LiveSync::default(),
+            None,
+            5,
+            |i, clock| {
+                match (i, ending) {
+                    (2, Ending::Approved) => {
+                        clock.advance(INPUT_DELAY);
+                        return vec![Activate];
+                    }
+                    (2, Ending::TimedOut) => clock.advance(Duration::from_secs(30)),
+                    (2, Ending::HostCancel) => script.0.borrow_mut().prompt = None,
+                    // Home is back: these would open the vault.
+                    (3, _) => return vec![Activate],
+                    (4, _) => {
+                        clock.advance(INPUT_DELAY - Duration::from_millis(1));
+                        return vec![Activate];
+                    }
+                    _ => {}
+                }
+                Vec::new()
+            },
+        );
+        assert_eq!(app.navigator_depth(), 1, "{ending:?}");
+
+        // The window has passed.
+        fido.0.borrow_mut().prompt = Some(request(PromptKind::SignIn));
+        drive(
+            &mut platform,
+            &mut app,
+            &mut LiveSync::default(),
+            None,
+            5,
+            |i, clock| {
+                match i {
+                    2 => script.0.borrow_mut().prompt = None,
+                    3 => {
+                        clock.advance(INPUT_DELAY);
+                        return vec![Activate];
+                    }
+                    _ => {}
+                }
+                Vec::new()
+            },
+        );
+        assert_eq!(app.navigator_depth(), 2, "{ending:?}");
+    }
 }
 
 #[test]
@@ -369,9 +473,6 @@ fn cancel_in_the_same_batch_beats_an_approval() {
     fido.ask(7, "login.example.com");
     let mut app = App::new(320, 170, Vec::new());
     app.present_interrupt(fido_request_screen(&request(PromptKind::SignIn), None));
-    let start = Instant::now();
-    app.tick(start);
-    app.tick(start + INPUT_DELAY);
     app.handle_input(vec![Activate, Back]);
     serve_security_key(&mut fido, &mut app);
     assert_eq!(fido.0.borrow().answers, vec![(7, PromptAnswer::Deny)]);
