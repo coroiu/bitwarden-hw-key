@@ -202,12 +202,32 @@ impl Pn532 {
     /// field again.
     fn probe_as_reader(&mut self) -> String {
         let short = Some(Duration::from_millis(500));
-        // MaxRetries: ATR_RES default, PSL default, 5 passive activation tries.
-        let _ = self.command(&[0x32, 0x05, 0xFF, 0x01, 0x05], 2, short);
+        // MaxRetries: ATR_RES default, PSL default, passive activation retried until the timeout.
+        let _ = self.command(&[0x32, 0x05, 0xFF, 0x01, 0xFF], 2, short);
         let found = self.command(&[0x4A, 0x01, 0x00], 64, Some(Duration::from_secs(2)));
         // RFConfiguration: field off.
         let _ = self.command(&[0x32, 0x01, 0x00], 2, short);
         format!("{found:02x?}")
+    }
+
+    /// Coupling diagnostic: how often the CIU detects an external field
+    /// (`CIU_Status1.RFOn`) while we are silent, over three seconds.
+    fn watch_field(&mut self) -> String {
+        let start = Instant::now();
+        let (mut samples, mut on, mut bursts, mut was_on) = (0u32, 0u32, 0u32, false);
+        while start.elapsed() < Duration::from_secs(3) {
+            match self.command(&[0x06, 0x63, 0x37], 8, Some(Duration::from_millis(200))) {
+                Ok(value) => {
+                    let detected = value.first().is_some_and(|status| status & 0x04 != 0);
+                    samples += 1;
+                    on += u32::from(detected);
+                    bursts += u32::from(detected && !was_on);
+                    was_on = detected;
+                }
+                Err(e) => return format!("ReadRegister failed: {e}"),
+            }
+        }
+        format!("external field in {on}/{samples} samples, {bursts} burst(s)")
     }
 
     /// `TgInitAsTarget`, passive and PICC only. Waits [`TARGET_WAIT`] for a reader.
@@ -309,6 +329,8 @@ impl Card {
                 Err(e) if e == NOT_READY => {
                     let probe = self.nfc.pn532.probe_as_reader();
                     log::info!("nfc: no reader in {TARGET_WAIT:?}; probing as reader, InListPassiveTarget: {probe}");
+                    let field = self.nfc.pn532.watch_field();
+                    log::info!("nfc: {field}");
                 }
                 Err(e) => {
                     log::error!("nfc: TgInitAsTarget: {e}");
