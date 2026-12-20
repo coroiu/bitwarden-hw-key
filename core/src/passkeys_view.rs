@@ -98,9 +98,11 @@ impl Passkeys {
 }
 
 /// Which passkey a screen is about. A device passkey and its vault copy share
-/// the credential ID.
+/// the credential ID, and nothing stops two relying parties' vault passkeys
+/// from sharing one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Key {
+    rp_id: String,
     credential_id: Vec<u8>,
     device: bool,
 }
@@ -108,6 +110,7 @@ struct Key {
 impl Key {
     fn of(passkey: &PasskeyInfo) -> Self {
         Self {
+            rp_id: passkey.rp_id.clone(),
             credential_id: passkey.credential_id.clone(),
             device: passkey.source == Source::Device,
         }
@@ -309,12 +312,12 @@ impl PasskeyDetailView {
                 else {
                     return Action::None;
                 };
-                let rp_id = passkeys.list[index].rp_id.clone();
+                let passkey = passkeys.list[index].clone();
                 let credential_id = self.key.credential_id.clone();
                 Action::PushView(Box::new(move || {
                     pin_entry_screen(PinEntryView::verify(rng, move |pin| {
                         Action::ReplaceView(Box::new(move || {
-                            delete_confirm_screen(credential_id, &rp_id, pin)
+                            delete_confirm_screen(credential_id, &passkey, pin)
                         }))
                     }))
                 }))
@@ -460,9 +463,11 @@ fn no_pin_screen() -> Screen {
 /// "Delete passkey?", holding the PIN that was just accepted.
 struct DeleteConfirmView {
     view: ConfirmView,
-    /// Taken by the delete, dropped on sleep.
+    /// Taken by the delete, dropped on sleep and when the unlock window ends.
     pin: Rc<RefCell<Option<String>>>,
     waiting: bool,
+    /// The delete was refused and the screen says so, which needs no PIN.
+    refused: bool,
 }
 
 impl Widget for DeleteConfirmView {
@@ -492,11 +497,26 @@ impl Widget for DeleteConfirmView {
 
     fn on_sleep(&mut self) {
         self.pin.borrow_mut().take();
+        self.refused = false;
     }
 
-    /// Whoever wakes the display may not be who entered the PIN.
+    fn wants_fido_status(&self) -> bool {
+        true
+    }
+
+    /// The PIN is held no longer than the unlock window it opened, with or
+    /// without screen sleep.
+    fn on_fido_status(&mut self, status: &FidoStatus, _now: std::time::Instant) -> bool {
+        if !status.pin_unlocked {
+            self.pin.borrow_mut().take();
+        }
+        false
+    }
+
+    /// Without the PIN there is nothing left to confirm: whoever is here now
+    /// may not be who entered it.
     fn poll_action(&mut self) -> Action {
-        if self.pin.borrow().is_none() && !self.waiting {
+        if self.pin.borrow().is_none() && !self.waiting && !self.refused {
             Action::PopView
         } else {
             Action::None
@@ -510,8 +530,8 @@ impl Widget for DeleteConfirmView {
         match result {
             Ok(()) => Action::PopView,
             Err(error) => {
-                // Stays until dismissed, so it does not count as PIN-less.
-                *self.pin.borrow_mut() = Some(String::new());
+                // Stays until dismissed.
+                self.refused = true;
                 self.view = ConfirmView::new("Not deleted", vec![MenuItem::new("Back")])
                     .with_subline(error.to_string())
                     .on_activate_index(|_| Action::PopView);
@@ -522,10 +542,12 @@ impl Widget for DeleteConfirmView {
     }
 }
 
-fn delete_confirm_screen(credential_id: Vec<u8>, rp_id: &str, pin: String) -> Screen {
+fn delete_confirm_screen(credential_id: Vec<u8>, passkey: &PasskeyInfo, pin: String) -> Screen {
     let pin = Rc::new(RefCell::new(Some(pin)));
     let taken = Rc::clone(&pin);
-    let site = truncate_left(&font::username(), &visible_rp_id(rp_id), 300);
+    let small = font::username().with_ignore_unknown_chars(true);
+    let site = truncate_left(&small, &visible_rp_id(&passkey.rp_id), 300);
+    let user = truncate_right(&small, &user_of(passkey.user_name.as_deref()), 300);
     let view = ConfirmView::new(
         "Delete passkey?",
         vec![
@@ -534,6 +556,7 @@ fn delete_confirm_screen(credential_id: Vec<u8>, rp_id: &str, pin: String) -> Sc
         ],
     )
     .with_subline(site)
+    .with_subline(user)
     .on_activate_index(move |index| match index {
         0 => Action::PopView,
         _ => taken.borrow_mut().take().map_or(Action::None, |pin| {
@@ -547,6 +570,7 @@ fn delete_confirm_screen(credential_id: Vec<u8>, rp_id: &str, pin: String) -> Sc
         view,
         pin,
         waiting: false,
+        refused: false,
     };
     Screen::new("Passkey", vec![Box::new(view)]).with_hint("Press to select - Hold: cancel")
 }

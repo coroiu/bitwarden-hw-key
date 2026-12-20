@@ -58,6 +58,7 @@ fn fake(passkeys: Vec<PasskeyInfo>) -> FakeFido {
         state.device = passkeys;
         state.rng = Some(Rc::new(RefCell::new(ZeroRng)));
         state.status.pin_set = true;
+        state.status.pin_unlocked = true;
         state.status.pin_retries_left = 8;
     }
     fido
@@ -252,6 +253,133 @@ fn sleep_drops_the_accepted_pin_with_the_confirm_screen() {
     bench.enter_pin("1234");
     bench.app.sleep();
     bench.settle();
+    assert_eq!(bench.app.navigator_depth(), 3);
+    assert!(bench.deletes().is_empty());
+}
+
+#[test]
+fn the_end_of_the_unlock_window_drops_the_accepted_pin() {
+    let mut bench = Bench::new(vec![device(1, "device.example", "alice")]);
+    bench.open_list();
+    bench.send(&[Activate, Activate]);
+    bench.enter_pin("1234");
+    bench.settle();
+    assert_eq!(bench.app.navigator_depth(), 4, "open while unlocked");
+    bench.fido.0.borrow_mut().status.pin_unlocked = false;
+    bench.settle();
+    assert_eq!(bench.app.navigator_depth(), 3);
+    assert!(bench.deletes().is_empty());
+}
+
+#[test]
+fn a_refusal_stays_on_screen_after_the_unlock_window_ends() {
+    let mut bench = Bench::new(vec![device(1, "device.example", "alice")]);
+    bench.open_list();
+    bench.send(&[Activate, Activate]);
+    bench.enter_pin("1234");
+    bench
+        .fido
+        .0
+        .borrow_mut()
+        .refusals
+        .push_back(FidoError::Storage);
+    bench.send(&[Next, Activate]);
+    bench.fido.0.borrow_mut().status.pin_unlocked = false;
+    bench.settle();
+    assert_eq!(bench.app.navigator_depth(), 4);
+}
+
+#[test]
+fn the_delete_confirm_names_the_user() {
+    let frame = |user: &str| {
+        let mut bench = Bench::new(vec![device(1, "device.example", user)]);
+        bench.open_list();
+        bench.send(&[Activate, Activate]);
+        bench.enter_pin("1234");
+        let pixels: Vec<_> = bench.app.render().pixels().collect();
+        pixels
+    };
+    assert_ne!(frame("alice"), frame("bob"));
+}
+
+#[test]
+fn passkeys_sharing_a_credential_id_can_all_be_selected() {
+    let fido = fake(vec![
+        vault(1, "alpha.example", "amy"),
+        vault(1, "bravo.example", "bob"),
+        vault(2, "charlie.example", "cat"),
+    ]);
+    let mut link = fido.clone();
+    let shared = Rc::new(RefCell::new(Passkeys::default()));
+    shared.borrow_mut().refresh(&mut link);
+    let mut view = PasskeyListView::new(Rc::clone(&shared));
+    for expected in 1..3 {
+        view.on_intent(Next);
+        assert_eq!(view.index(&shared.borrow()), expected);
+    }
+}
+
+/// Puts a security key request over whatever is on screen, lets frames pass,
+/// and takes it away again.
+fn interrupted(bench: &mut Bench, meanwhile: impl FnOnce(&mut Bench)) {
+    let depth = bench.app.navigator_depth();
+    bench
+        .app
+        .present_interrupt(crate::fido_request_view::tap_again_screen(
+            Duration::from_secs(20),
+        ));
+    bench.settle();
+    assert_eq!(bench.app.navigator_depth(), depth + 1);
+    meanwhile(bench);
+    bench.app.dismiss_interrupt();
+    bench.settle();
+}
+
+#[test]
+fn an_interrupt_returns_to_each_passkeys_screen() {
+    let mut bench = Bench::new(vec![
+        device(1, "alpha.example", "amy"),
+        device(2, "bravo.example", "bob"),
+    ]);
+    bench.open_list();
+    bench.send(&[Next]);
+    interrupted(&mut bench, |_| {});
+    assert_eq!(bench.app.navigator_depth(), 2);
+    bench.send(&[Activate]);
+    interrupted(&mut bench, |_| {});
+    assert_eq!(bench.app.navigator_depth(), 3);
+    bench.send(&[Activate]);
+    interrupted(&mut bench, |_| {});
+    assert_eq!(bench.app.navigator_depth(), 4, "PIN entry");
+    bench.enter_pin("1234");
+    interrupted(&mut bench, |_| {});
+    assert_eq!(bench.app.navigator_depth(), 4, "confirm");
+    bench.send(&[Next, Activate]);
+    assert_eq!(bench.deletes(), [(vec![2], "1234".to_owned())]);
+}
+
+#[test]
+fn a_passkey_that_goes_away_under_an_interrupt_closes_its_detail() {
+    let mut bench = Bench::new(vec![vault(1, "vault.example", "alice")]);
+    bench.open_list();
+    bench.send(&[Activate]);
+    interrupted(&mut bench, |bench| {
+        bench.fido.0.borrow_mut().device.clear();
+        bench.fido.0.borrow_mut().revision += 1;
+        bench.settle();
+    });
+    assert_eq!(bench.app.navigator_depth(), 2);
+}
+
+#[test]
+fn an_unlock_window_ending_under_an_interrupt_closes_the_confirm() {
+    let mut bench = Bench::new(vec![device(1, "device.example", "alice")]);
+    bench.open_list();
+    bench.send(&[Activate, Activate]);
+    bench.enter_pin("1234");
+    interrupted(&mut bench, |bench| {
+        bench.fido.0.borrow_mut().status.pin_unlocked = false;
+    });
     assert_eq!(bench.app.navigator_depth(), 3);
     assert!(bench.deletes().is_empty());
 }
