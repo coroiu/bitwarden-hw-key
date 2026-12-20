@@ -33,7 +33,8 @@ enum Cmd {
     Ping,
     /// Print the device's log messages until interrupted.
     Monitor,
-    /// Restart the device.
+    /// Restart the device. `download` sets a bit that espflash never clears:
+    /// only the RESET button gets the app running again.
     Reboot { target: Target },
     /// Wait for the app with the given build id to answer.
     WaitApp {
@@ -51,10 +52,10 @@ enum Cmd {
 struct FlashArgs {
     elf: PathBuf,
     /// `espflash flash --before`.
-    #[arg(long, default_value = "default-reset")]
+    #[arg(long, default_value = "usb-reset")]
     before: String,
     /// `espflash flash --after`.
-    #[arg(long, default_value = "hard-reset")]
+    #[arg(long, default_value = "watchdog-reset")]
     after: String,
     /// Build id to wait for [default: the one embedded in the ELF].
     #[arg(long)]
@@ -65,9 +66,11 @@ struct FlashArgs {
     /// [default: bootloader.bin next to the ELF, if there is one]
     #[arg(long)]
     bootloader: Option<PathBuf>,
-    /// Do not ask the app to reboot into download mode first.
+    /// Ask the app to reboot into download mode first. On the USB-Serial-JTAG
+    /// firmware this leaves the board in download mode after flashing, until
+    /// someone presses RESET.
     #[arg(long)]
-    no_reboot: bool,
+    reboot: bool,
     /// Run `espflash reset` after flashing.
     #[arg(long)]
     reset_after: bool,
@@ -183,7 +186,7 @@ fn flash_options(args: FlashArgs, port: Option<String>) -> Result<FlashOptions, 
         after: args.after,
         partition_table: Some(partition_table),
         bootloader,
-        reboot: !args.no_reboot,
+        reboot: args.reboot,
         reset_after: args.reset_after,
         timeout: Duration::from_secs(args.timeout),
     })

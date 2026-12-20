@@ -1,5 +1,5 @@
-//! The unattended flash sequence: put the running app into download mode,
-//! run `espflash`, then wait for the new build to answer.
+//! The unattended flash sequence: run `espflash` (optionally after putting the
+//! running app into download mode), then wait for the new build to answer.
 
 use std::ffi::OsString;
 use std::path::PathBuf;

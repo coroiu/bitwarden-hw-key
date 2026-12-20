@@ -205,7 +205,7 @@ fn firmware_without_reboot_support_is_still_flashed() {
 }
 
 #[test]
-fn no_reboot_skips_the_reboot_and_reset_after_runs_espflash_reset() {
+fn without_reboot_skips_the_reboot_and_reset_after_runs_espflash_reset() {
     let board = Board::new(app("old"));
     let options = FlashOptions {
         reboot: false,
