@@ -411,10 +411,10 @@ fn clear_all_stays_cleared_while_the_source_held_the_vault_until_the_next_push()
     let fido = platform.fido.clone();
 
     // Settings, "Clear all items", "Clear everything", then idle frames.
-    let steps: [NavIntent; 6] = [Next, Next, Activate, Next, Activate, Next];
+    let steps: [NavIntent; 7] = [Next, Next, Next, Activate, Next, Activate, Next];
     drive(&mut platform, &mut app, &mut sync, None, 30, |i| match i {
-        1..=6 => input.0.borrow_mut().push(steps[i as usize - 1]),
-        7 => input.0.borrow_mut().push(Activate),
+        1..=7 => input.0.borrow_mut().push(steps[i as usize - 1]),
+        8 => input.0.borrow_mut().push(Activate),
         _ => {}
     });
 
