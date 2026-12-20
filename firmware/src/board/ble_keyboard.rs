@@ -298,6 +298,7 @@ fn typing_worker_loop(
     input_report: Arc<NimbleMutex<BLECharacteristic>>,
     boot_input: Arc<NimbleMutex<BLECharacteristic>>,
 ) -> ! {
+    super::mem_report::register_thread("ble-hid-typing");
     loop {
         let next = {
             let mut guard = queue.lock().unwrap_or_else(PoisonError::into_inner);

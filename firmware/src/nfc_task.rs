@@ -174,6 +174,7 @@ impl<S: FidoStore, R: CryptoRngCore> Task<S, R> {
 
     fn run(mut self) -> ! {
         log_heap("in the NFC thread");
+        crate::board::mem_report::register_thread("nfc");
         if let Err(e) = self.pn532.listen() {
             // Waits then fall back to polling the ready byte.
             log::error!("nfc: IRQ setup failed: {e}");

@@ -68,6 +68,7 @@ pub fn stop(link: &SharedUsbLink) {
 }
 
 fn watch() {
+    super::mem_report::register_thread("usb-watchdog");
     let started = Instant::now();
     let mut watchdog = UsbWatchdog::new(HOST_DEADMAN);
     loop {
