@@ -19,10 +19,11 @@
 //!
 //! # Blob framing
 //!
-//! This module owns turning a payload into "what goes on flash" (erase
-//! the sectors that need erasing, write a word-aligned header+payload)
-//! and back; the pure `{magic, version, len, crc32}` header format itself
-//! -- including corruption/partial-write handling -- lives in the
+//! This module owns turning a payload into "what goes on flash" (erase,
+//! then write a word-aligned header+payload) and back; the pure
+//! `{magic, version, len, crc32}` header format itself -- including
+//! corruption/partial-write handling -- and the choice of what to erase so
+//! that no earlier vault bytes survive a rewrite or removal live in the
 //! dependency-free, host-unit-tested `vault_blob_framing` crate (see that
 //! crate's doc comment for why the split exists and exactly what counts
 //! as "corrupt").
@@ -70,7 +71,7 @@ use std::cell::RefCell;
 use bhk_core::platform::Storage;
 use esp_idf_svc::partition::EspPartition;
 use esp_idf_svc::sys::EspError;
-use vault_blob_framing::{encode_blob, validate_payload, BlobHeader, HEADER_LEN};
+use vault_blob_framing::{encode_blob, erase_for_rewrite, validate_payload, BlobHeader, Flash, HEADER_LEN};
 
 /// Errors from [`VaultBlobStorage::new`]/[`VaultBlobStorage::set`]/
 /// [`VaultBlobStorage::remove`]. `Storage::get` can't report errors (the
@@ -163,6 +164,32 @@ impl VaultBlobStorage {
     }
 }
 
+/// [`Flash`] over the `vault` partition, for [`erase_for_rewrite`].
+struct PartitionFlash<'a> {
+    partition: &'a mut EspPartition,
+    capacity: usize,
+}
+
+impl Flash for PartitionFlash<'_> {
+    type Error = EspError;
+
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn erase_size(&self) -> usize {
+        self.partition.erase_size()
+    }
+
+    fn read(&mut self, offset: usize, buf: &mut [u8]) -> Result<(), Self::Error> {
+        self.partition.read(offset, buf)
+    }
+
+    fn erase(&mut self, offset: usize, len: usize) -> Result<(), Self::Error> {
+        self.partition.erase(offset, len)
+    }
+}
+
 impl Storage for VaultBlobStorage {
     type Error = VaultBlobStorageError;
 
@@ -211,9 +238,9 @@ impl Storage for VaultBlobStorage {
     }
 
     /// Ignores `key` -- see this module's doc comment ("Single-blob
-    /// store"). Erases exactly the sectors the new framed blob needs
-    /// (rounded up to the partition's erase-block size), then writes the
-    /// header+payload in one call. See the module doc comment's "No A/B
+    /// store"). Erases the sectors the new framed blob needs plus any later
+    /// sector that is not blank (see [`erase_for_rewrite`]), then writes
+    /// the header+payload in one call. See the module doc comment's "No A/B
     /// buffering" section for what happens if power is lost mid-call.
     ///
     /// # Errors
@@ -243,15 +270,7 @@ impl Storage for VaultBlobStorage {
 
         let mut partition = self.partition.borrow_mut();
 
-        // Round the erase length up to a whole number of erase blocks
-        // (flash can only be erased a whole sector at a time), capped at
-        // the partition's total size so a would-be-oversized round-up
-        // near the capacity boundary can't ask for more than exists.
-        let erase_block = partition.erase_size().max(1);
-        let erase_len = framed.len().div_ceil(erase_block) * erase_block;
-        let erase_len = erase_len.min(self.capacity);
-
-        partition.erase(0, erase_len)?;
+        erase_for_rewrite(&mut PartitionFlash { partition: &mut partition, capacity: self.capacity }, framed.len())?;
         partition.write(0, &framed)?;
 
         Ok(())
@@ -259,9 +278,10 @@ impl Storage for VaultBlobStorage {
 
     /// Ignores `key` -- see this module's doc comment ("Single-blob
     /// store"). Overrides `Storage::remove`'s default ("overwrite with an
-    /// empty blob") to actually erase the header sector, so a later `get`
-    /// sees a bad magic (erased flash) rather than a validly-framed
-    /// empty payload -- mirrors `NvsStorage::remove`'s same override for
+    /// empty blob") to erase every non-blank sector of the partition (see
+    /// [`erase_for_rewrite`]), so no plaintext from any earlier blob stays
+    /// in flash and a later `get` sees a bad magic (erased flash) rather
+    /// than a validly-framed empty payload -- mirrors `NvsStorage::remove`'s same override for
     /// the same "actually free the slot" reasoning, though here there's
     /// only ever one slot to free.
     ///
@@ -272,8 +292,7 @@ impl Storage for VaultBlobStorage {
     fn remove(&mut self, key: &str) -> Result<(), Self::Error> {
         let _ = key;
         let mut partition = self.partition.borrow_mut();
-        let erase_block = partition.erase_size().max(1);
-        partition.erase(0, erase_block.min(self.capacity))?;
+        erase_for_rewrite(&mut PartitionFlash { partition: &mut partition, capacity: self.capacity }, 0)?;
         Ok(())
     }
 }
