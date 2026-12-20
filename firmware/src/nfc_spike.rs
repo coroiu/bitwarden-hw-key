@@ -79,11 +79,21 @@ pub fn prepare(p: NfcPeripherals, power: &mut AnyOutputPin) -> Nfc {
 
 /// Runs the card loop on its own thread. Call once GPIO15 is high.
 pub fn spawn(nfc: Nfc) {
+    log_heap("before the NFC thread");
     std::thread::Builder::new()
         .name("nfc-spike".into())
-        .stack_size(16 * 1024)
+        .stack_size(8 * 1024)
         .spawn(move || Card::new(nfc).run())
         .expect("nfc: failed to spawn the thread");
+}
+
+fn log_heap(when: &str) {
+    // SAFETY: plain heap queries, no preconditions.
+    let (free, largest) = unsafe {
+        use esp_idf_svc::sys::{heap_caps_get_free_size, heap_caps_get_largest_free_block, MALLOC_CAP_INTERNAL};
+        (heap_caps_get_free_size(MALLOC_CAP_INTERNAL), heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL))
+    };
+    log::info!("nfc: internal heap {when}: free={free} largest={largest}");
 }
 
 impl Pn532 {
@@ -149,7 +159,7 @@ impl Pn532 {
             let _ = self.write(&pn532_frame::ACK);
             return Err(e);
         }
-        let mut buf = [0; READ_BUF];
+        let mut buf = vec![0; READ_BUF];
         let len = (1 + reply_len + pn532_frame::OVERHEAD).min(READ_BUF);
         self.read(&mut buf[..len])?;
         let reply = pn532_frame::decode(&buf[1..len]).map_err(|e| format!("decode: {e:?}"))?;
@@ -248,6 +258,7 @@ impl Card {
     }
 
     fn run(mut self) -> ! {
+        log_heap("in the NFC thread");
         let mut version = loop {
             match self.nfc.pn532.init() {
                 Ok(version) => break version,
@@ -260,7 +271,9 @@ impl Card {
 
         loop {
             log::info!(
-                "nfc: waiting for a reader; PN532 IC=0x{:02x} fw={}.{} support=0x{:02x}; GPIO15-low probe: {}; IRQ at ready low={} high={}; delay={}ms",
+                "nfc: waiting for a reader; stack headroom={}; PN532 IC=0x{:02x} fw={}.{} support=0x{:02x}; GPIO15-low probe: {}; IRQ at ready low={} high={}; delay={}ms",
+                // SAFETY: null means the calling task.
+                unsafe { esp_idf_svc::sys::uxTaskGetStackHighWaterMark(std::ptr::null_mut()) },
                 version[0],
                 version[1],
                 version[2],

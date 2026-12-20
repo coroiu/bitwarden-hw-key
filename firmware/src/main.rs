@@ -510,9 +510,6 @@ fn main() -> Result<(), EspError> {
     )
     .expect("failed to initialize the ST7789 display");
 
-    #[cfg(feature = "nfc-spike")]
-    nfc_spike::spawn(nfc);
-
     let input = RotaryEncoderInput::new(peripherals.encoder_pin_a, peripherals.encoder_pin_b, peripherals.encoder_button)?;
 
     // WS5 (`remote-verify` feature, bead ai-bitwarden-hw-key-2ox.5): wrap
@@ -665,6 +662,11 @@ fn main() -> Result<(), EspError> {
     // comment) -- this is the one-time boot seed; `run` reads/persists it
     // live from here on (see that module's doc comment).
     app.set_idle_power(idle_power);
+
+    // Last, so the RX thread and BLE get their internal RAM first: spawned
+    // before them, the RX thread's 48 KiB stack no longer fits.
+    #[cfg(feature = "nfc-spike")]
+    nfc_spike::spawn(nfc);
 
     log::info!("Entering main loop");
     // `Some(bhk_core::power::DEFAULT_IDLE_TIMEOUT)`/deep-sleep-armed-gated
