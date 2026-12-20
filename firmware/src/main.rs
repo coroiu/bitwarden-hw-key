@@ -101,6 +101,8 @@ use std::sync::{Arc, Mutex};
 #[cfg(not(feature = "usb-link-echo"))]
 use std::time::Instant;
 #[cfg(not(feature = "usb-link-echo"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(feature = "usb-link-echo"))]
 use esp_idf_hal::gpio::{Gpio19, Gpio20};
 #[cfg(not(feature = "usb-link-echo"))]
 use esp_idf_hal::usb_serial::USB_SERIAL;
@@ -304,6 +306,11 @@ fn open_vault_storage(storage: &mut NvsStorage) -> VaultBlobStorage {
     vault_storage
 }
 
+/// Set when nothing can be saved this boot: a sync then goes unanswered rather
+/// than being acknowledged and lost.
+#[cfg(not(feature = "usb-link-echo"))]
+static SYNC_REFUSED: AtomicBool = AtomicBool::new(false);
+
 #[cfg(not(feature = "usb-link-echo"))]
 /// How long a single `write_timeout` attempt waits for TX ring-buffer
 /// space before [`write_reply_with_retry`] releases the link lock and
@@ -455,6 +462,8 @@ fn serial_sync_rx_loop(
                     }
                     #[cfg(feature = "remote-verify")]
                     MessageType::InputInject => remote_verify::inject_handler(&frame.payload, &injected),
+                    MessageType::SyncBegin | MessageType::SyncChunk | MessageType::SyncEnd
+                        if SYNC_REFUSED.load(Ordering::Relaxed) => {}
                     MessageType::FramebufferRequest => {
                         log::info!("serial-sync RX: framebuffer capture is deferred (ai-bitwarden-hw-key-zmu), ignoring");
                     }
@@ -581,10 +590,16 @@ fn main() -> Result<(), EspError> {
         log::warn!("safe mode: ble={} nfc={} vault={}", optional.ble, optional.nfc, optional.vault);
     }
 
+    // `false`: never erase on our own, the partition holds the passkeys and
+    // the PIN. BLE must stay off if this fails, as NimBLE's init erases it.
+    let nvs_partition = EspDefaultNvsPartition::take_with(false);
+
     // Decided here so that `Pong` reports it from the first reply. Composite
     // USB needs the serial link: without it nothing could reboot the device.
     #[cfg(feature = "usb-otg")]
-    let composite = shared_usb_link.is_some() && !::boot_guard::usb_safe_mode(boot_report.crash_count, safe_requested);
+    let composite = nvs_partition.is_ok()
+        && shared_usb_link.is_some()
+        && !::boot_guard::usb_safe_mode(boot_report.crash_count, safe_requested);
     #[cfg(feature = "usb-otg")]
     let usb_mode = if composite { "composite" } else { "safe" };
     #[cfg(not(feature = "usb-otg"))]
@@ -608,6 +623,24 @@ fn main() -> Result<(), EspError> {
 
     let input = RotaryEncoderInput::new(peripherals.encoder_pin_a, peripherals.encoder_pin_b, peripherals.encoder_button)?;
 
+    // Before anything that uses NVS, and before `input` can be injected into:
+    // only the person holding the device may erase.
+    let nvs_partition = match nvs_partition {
+        Ok(partition) => partition,
+        Err(error) => {
+            SYNC_REFUSED.store(true, Ordering::Relaxed);
+            if let Some(link) = shared_usb_link {
+                spawn_serial_sync_rx(
+                    SerialSyncReceiver::new(device_descriptor(boot_report, usb_mode)),
+                    link,
+                    #[cfg(feature = "remote-verify")]
+                    Arc::default(),
+                );
+            }
+            board::nvs_recovery::run(display, input, error)
+        }
+    };
+
     // WS5 (`remote-verify` feature, bead ai-bitwarden-hw-key-2ox.5): wrap
     // the real input in the agent verify-seam's injection decorator.
     // `injected` is created here (before the serial-sync block below,
@@ -625,7 +658,6 @@ fn main() -> Result<(), EspError> {
     #[cfg(feature = "remote-verify")]
     let input = CompositeInput::new(input, Arc::clone(&injected));
 
-    let nvs_partition = EspDefaultNvsPartition::take()?;
     // The security key, with the device passkeys. `run` hands it the vault's.
     let fido: board::platform::BoardFido = Arc::new(Mutex::new(fido_core::authenticator::Authenticator::new(
         BoardFidoStore::open(nvs_partition.clone()),
