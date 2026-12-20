@@ -50,9 +50,43 @@ The following steps are based on https://github.com/esp-rs/esp-idf-template#prer
 
 ## Building and flashing
 
-### Running on ESP32
+### Firmware (Lilygo T-Embed CC1101)
 
-In theory `cargo run` should be enough.
+The device is a composite USB device (CDC for sync and `devctl`, plus FIDO HID). Run from the workspace root:
+
+```bash
+. $HOME/export-esp.sh
+cargo build -p firmware
+cargo build -p devctl --target aarch64-apple-darwin   # your host triple
+./target/aarch64-apple-darwin/debug/devctl flash target/xtensa-esp32s3-espidf/debug/esp32
+```
+
+Use `devctl flash`, not `cargo run` or plain `espflash`: `espflash` cannot reset the composite device into download mode, and without `--partition-table partitions.csv` it writes a table that has no `vault` partition.
+
+`devctl ping` reports `usb_mode`: `composite`, `safe` (fell back to USB-Serial-JTAG) or `jtag` (built without `usb-otg`).
+
+#### Safe mode and recovery
+
+In safe mode USB stays on USB-Serial-JTAG (`303a:1001`), BLE typing keeps working unless the device is crash looping, and NFC is off. The device enters it:
+
+- after 3 crashes in a row,
+- if the host resets the USB bus but never configures the device within 15 s,
+- if the thread serving the serial link stops for 30 s,
+- on `devctl reboot safe`.
+
+`devctl reboot normal` or the RESET button leaves it.
+
+Last resort, when `devctl` gets no reply: hold the encoder button (BOOT), tap RESET, release, then `devctl flash`. If the app does not start afterwards, tap RESET with the button released. The battery keeps the board powered, so unplugging USB does not restart it.
+
+#### Building without composite USB
+
+USB stays on USB-Serial-JTAG and there is no USB FIDO:
+
+```bash
+cargo build -p firmware --no-default-features --features std,esp-idf-svc/native,esp-idf-svc/experimental
+```
+
+Add opt-in features to the same list (for example `,nfc`).
 
 ### Desktop emulator
 

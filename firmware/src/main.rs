@@ -19,7 +19,9 @@
 //! handle) is what `bhk_core::run` polls each frame -- see this module's
 //! `main` for the wiring. The same RX thread also answers `Reboot` (see
 //! `board::reboot`), so `devctl` can reflash every build but the
-//! `usb-link-echo` harness. Until a sync actually lands, the vault is
+//! `usb-link-echo` harness. With `usb-otg` (on by default) the same link moves
+//! from USB-Serial-JTAG to the composite device's CDC interface once board
+//! init is done, see `board::usb_composite`. Until a sync actually lands, the vault is
 //! honestly empty (the render pipeline stays real, the M0
 //! "empty-but-real" shell), not fake placeholder data.
 //!

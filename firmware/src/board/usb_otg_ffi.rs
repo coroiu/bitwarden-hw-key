@@ -1,6 +1,6 @@
 //! Hand-written declarations for the composite USB shim
 //! (`firmware/components/bhk_usb`, see `bhk_usb.h` for the contracts),
-//! gated behind the off-by-default `usb-otg` feature. Hand-written so that
+//! behind the `usb-otg` feature (on by default). Hand-written so that
 //! bindgen never sees a `TinyUSB` header (esp-rs/esp-idf-sys#377). Keep in
 //! step with `bhk_usb.h`; nothing checks the signatures.
 
