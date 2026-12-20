@@ -112,7 +112,7 @@ mod tests {
     #[test]
     fn extended_frames_round_trip() {
         let mut command = vec![0x8E];
-        command.extend((0..261).map(|i| i as u8));
+        command.extend((0u16..261).map(|i| i.to_le_bytes()[0]));
         let mut frame = encode(&command).unwrap();
         assert_eq!(&frame[..8], [0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x01, 0x07, 0xF8]);
         // Turn it into a response: flip the TFI and fix the data checksum.
