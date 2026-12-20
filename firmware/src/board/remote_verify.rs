@@ -95,6 +95,10 @@ impl InputSource for CompositeInput {
         intents.extend(self.injected.lock().unwrap().drain(..));
         intents
     }
+
+    fn button_held(&self) -> bool {
+        self.encoder.button_held()
+    }
 }
 
 /// `DisplaySurface` decorator retaining a copy of the last flushed frame,

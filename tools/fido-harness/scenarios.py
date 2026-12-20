@@ -991,3 +991,53 @@ def run(names):
                 emu.stop()
     print(f"scenarios passed: {passed}/{len(selected)}")
     return 0 if passed == len(selected) else 1
+
+
+def hold_button(emu, seconds):
+    """The select button's level; presses and long presses are /api/input."""
+    emu.post("/api/button", b'"down"')
+    time.sleep(seconds)
+    emu.post("/api/button", b'"up"')
+
+
+@scenario("settings-security", pin=PIN)
+def settings_security(emu):
+    """Settings, Security key: the NFC switch persists, and the reset takes a
+    2 s hold and spares the vault."""
+    device = emu.hid_device()
+    # python-fido2's own client would want a PIN protocol once a PIN is set.
+    site = Site("device.example", device, BuiltinUvClient)
+    approved(emu, site.registration("alice", resident="required"), "register", "Register")
+    device.close()
+    passkey, _ = vault_passkey("vault.example")
+    push(emu, [vault_item([passkey])])
+    emu.wait_state(lambda s: s["vault_credentials"] == 1, "the vault passkey")
+
+    def open_security(label):
+        time.sleep(INPUT_GUARD_SECONDS)
+        press(emu, f"{label}-settings", "Next", "Next", "Next", "Activate")
+        press(emu, f"{label}-security", "Next", "Next", "Activate")
+
+    open_security("1")
+    press(emu, "2-nfc-off", "Next", "Activate")
+    emu.wait_state(lambda s: not s["nfc_enabled"], "NFC switched off")
+    emu.restart()
+    assert not emu.state()["nfc_enabled"], "the NFC setting did not persist"
+
+    open_security("3")
+    press(emu, "4-reset-confirm", "Next", "Next", "Activate")
+    time.sleep(0.3)
+    hold_button(emu, 1.0)
+    time.sleep(1.5)
+    emu.shot("5-released-early")
+    state = emu.state()
+    assert state["pin_set"] and state["device_credentials"] == 1, state
+
+    # Still on "Reset security key".
+    press(emu, "6-reset-confirm", "Activate")
+    time.sleep(0.3)
+    hold_button(emu, 2.6)
+    state = emu.wait_state(lambda s: not s["pin_set"], "the reset")
+    assert state["device_credentials"] == 0, state
+    assert state["vault_credentials"] == 1, state
+    emu.shot("7-reset-done")

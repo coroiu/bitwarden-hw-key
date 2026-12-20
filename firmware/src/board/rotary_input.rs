@@ -79,7 +79,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bhk_core::{platform::InputSource, NavIntent};
-use button_driver::{Button, ButtonConfig};
+use button_driver::{Button, ButtonConfig, State};
 use esp_idf_hal::gpio::{Gpio0, Gpio4, Gpio5, Input, InterruptType, PinDriver, Pull};
 use esp_idf_hal::sys::{gpio_get_level, gpio_intr_enable, EspError};
 
@@ -362,5 +362,12 @@ impl InputSource for RotaryEncoderInput {
         }
 
         intents
+    }
+
+    fn button_held(&self) -> bool {
+        matches!(
+            self.button.raw_state(),
+            State::Down(_) | State::Pressed(_) | State::Held(_)
+        )
     }
 }

@@ -29,6 +29,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bhk_core::input::NavIntent;
@@ -108,6 +109,10 @@ impl InputSource for WindowedInput {
 
         intents
     }
+
+    fn button_held(&self) -> bool {
+        self.window.borrow().is_key_down(Key::Enter)
+    }
 }
 
 /// `InputSource` fed by `POST /api/input` (W5): drains whatever
@@ -122,6 +127,8 @@ impl InputSource for WindowedInput {
 /// uses for credentials.
 pub struct HttpInput {
     queue: Arc<Mutex<VecDeque<NavIntent>>>,
+    /// Set by `POST /api/button`.
+    button: Arc<AtomicBool>,
 }
 
 impl HttpInput {
@@ -131,13 +138,24 @@ impl HttpInput {
     /// `poll()` call, including intents injected after construction.
     #[must_use]
     pub fn new(queue: Arc<Mutex<VecDeque<NavIntent>>>) -> Self {
-        Self { queue }
+        Self { queue, button: Arc::default() }
+    }
+
+    /// Follows the button level `SyncServer::get_button_ref` hands out.
+    #[must_use]
+    pub fn with_button(mut self, button: Arc<AtomicBool>) -> Self {
+        self.button = button;
+        self
     }
 }
 
 impl InputSource for HttpInput {
     fn poll(&mut self) -> Vec<NavIntent> {
         self.queue.lock().unwrap().drain(..).collect()
+    }
+
+    fn button_held(&self) -> bool {
+        self.button.load(Ordering::Relaxed)
     }
 }
 

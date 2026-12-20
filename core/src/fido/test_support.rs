@@ -97,6 +97,8 @@ impl FidoLink for FakeFido {
             PinRequest::Delete { credential_id, pin } if outcome.is_ok() => {
                 self.delete_credential(credential_id, pin)
             }
+            PinRequest::SetNfc(enabled) if outcome.is_ok() => self.set_nfc_enabled(*enabled),
+            PinRequest::FactoryReset if outcome.is_ok() => self.factory_reset(),
             _ => outcome,
         }
     }
@@ -138,7 +140,8 @@ impl FidoLink for FakeFido {
         self.0.borrow_mut().destructive_calls += 1;
         Ok(())
     }
-    fn set_nfc_enabled(&mut self, _enabled: bool) -> Result<(), FidoError> {
+    fn set_nfc_enabled(&mut self, enabled: bool) -> Result<(), FidoError> {
+        self.0.borrow_mut().status.nfc_enabled = enabled;
         Ok(())
     }
     fn set_vault_passkeys(&mut self, items: &[VaultItem]) {
@@ -194,11 +197,18 @@ impl DisplaySurface for Display {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Input(pub Rc<RefCell<Vec<NavIntent>>>);
+pub(crate) struct Input(
+    pub Rc<RefCell<Vec<NavIntent>>>,
+    /// The select button's level.
+    pub Rc<std::cell::Cell<bool>>,
+);
 
 impl InputSource for Input {
     fn poll(&mut self) -> Vec<NavIntent> {
         std::mem::take(&mut self.0.borrow_mut())
+    }
+    fn button_held(&self) -> bool {
+        self.1.get()
     }
 }
 

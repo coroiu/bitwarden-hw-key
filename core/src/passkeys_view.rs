@@ -74,6 +74,12 @@ impl Passkeys {
         changed
     }
 
+    /// The security key's randomness; `None` until a platform with a security
+    /// key has been read.
+    pub(crate) fn rng(&self) -> Option<PinRng> {
+        self.rng.clone()
+    }
+
     #[must_use]
     pub fn len(&self) -> usize {
         self.list.len()

@@ -1,6 +1,7 @@
 //! `SettingsView`: the Settings screen's content widget (bead
 //! `ai-bitwarden-hw-key-gty.15`, Uma's design) — a "Screen sleep" toggle
-//! row + a "Clear all items" destructive-action row, rendered via the
+//! row, a "Clear all items" destructive-action row and a "Security key" row
+//! (see `crate::security_view`), rendered via the
 //! chip-less [`MenuList`] vocabulary (bead `ai-bitwarden-hw-key-gty.13`),
 //! not `VerticalList`'s two-line credential-row style.
 //!
@@ -50,7 +51,7 @@ impl SettingsView {
         Self { idle_power, selected: Cell::new(0), focused: Cell::new(false), on_activate_index: Rc::new(on_activate_index) }
     }
 
-    /// The two fixed rows, with the toggle row's trailing "On"/"Off"
+    /// The three fixed rows, with the toggle row's trailing "On"/"Off"
     /// label resolved live from `self.idle_power` on every call — never
     /// cached, for the same reason `HomeMenu::vault_sublabel` reads its
     /// store live (see the module doc).
@@ -65,6 +66,7 @@ impl SettingsView {
             // Default `Trailing::Caret` (unchanged from `MenuItem::new`):
             // this is a "press to drill in" row, not a toggle.
             MenuItem::new("Clear all items"),
+            MenuItem::new("Security key"),
         ]
     }
 
@@ -86,7 +88,7 @@ impl Widget for SettingsView {
         constraints
     }
 
-    /// Always `true`: the two Settings rows are fixed and never empty,
+    /// Always `true`: the Settings rows are fixed and never empty,
     /// mirroring `HomeMenu::is_focusable`.
     fn is_focusable(&self) -> bool {
         true
@@ -147,15 +149,16 @@ mod tests {
     }
 
     #[test]
-    fn next_and_prev_move_selection_and_clamp_across_the_two_fixed_rows() {
+    fn next_and_prev_move_selection_and_clamp_across_the_three_fixed_rows() {
         let mut settings = view(true, |_| Action::None);
         settings.on_intent(NavIntent::Prev); // clamp below zero
         assert_eq!(settings.selected.get(), 0);
 
         settings.on_intent(NavIntent::Next);
         assert_eq!(settings.selected.get(), 1);
+        settings.on_intent(NavIntent::Next);
         settings.on_intent(NavIntent::Next); // clamp at the end
-        assert_eq!(settings.selected.get(), 1);
+        assert_eq!(settings.selected.get(), 2);
     }
 
     #[test]

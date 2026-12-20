@@ -427,6 +427,24 @@ pub(crate) fn typing(seed: u64, digits: &str) -> Vec<NavIntent> {
     intents
 }
 
+/// The intents that type every entry of a flow into `shadow`, a view like the
+/// one under test and on an equal RNG. Every PIN is assumed accepted.
+pub(crate) fn typing_flow(mut shadow: PinEntryView, pins: &[&str]) -> Vec<NavIntent> {
+    let mut intents = Vec::new();
+    for pin in pins {
+        for target in pin.bytes().map(|d| d - b'0').chain([CONFIRM]) {
+            while shadow.selected != target {
+                shadow.on_intent(Next);
+                intents.push(Next);
+            }
+            intents.push(Activate);
+            shadow.press();
+        }
+        let _ = shadow.on_fido_result(Ok(()));
+    }
+    intents
+}
+
 /// Runs the loop, feeding one intent per iteration, then `spare` more.
 fn feed<F: FidoLink>(
     platform: &mut TestPlatform<F>,
