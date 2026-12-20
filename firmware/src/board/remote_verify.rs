@@ -8,6 +8,10 @@
 //! `emulator::platform::input::HttpInput`, the template
 //! [`CompositeInput`] mirrors).
 //!
+//! **Vault:** the host can press buttons here, so the feature turns on
+//! `fido-test-approve`: the stored vault is never read or written, and a
+//! pushed vault is lost at the next reset.
+//!
 //! **Injection** (active): [`CompositeInput`] wraps the real
 //! `RotaryEncoderInput` and drains a shared `VecDeque<NavIntent>` that
 //! [`inject_handler`] (called from the RX thread on a decoded

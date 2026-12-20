@@ -80,7 +80,7 @@ The feature stays behind `usb-otg`, off by default, until the hardware tests pas
 
 **Vault passkeys (D10):** `push_protocol::Credential` and core `VaultItem` gain `passkeys` (serde default, so old payloads and persisted blobs still load). They are replaced on every sync and cleared by "Clear all items". They are read-only on the device. web-companion decrypts them with `CipherView::get_fido2_credentials`. Only ECDSA P-256 is exported.
 
-**Test approval (D11):** the firmware feature `fido-test-approve` (never in default) adds a `FidoTestDecision` message that calls the same `resolve()` the UI calls, with no PIN bypass. A test banner shows on every screen. The emulator exposes `POST /api/fido/decision` when started with `--fido-test-approve`.
+**Test approval (D11):** the firmware feature `fido-test-approve` (never in default) adds a `FidoTestDecision` message that calls the same `resolve()` the UI calls, with no PIN bypass. A test banner shows on every screen. Such a build never reads or writes the stored vault (a pushed one is RAM-only); `remote-verify` turns the feature on, so the same holds there (qqo.49). The emulator exposes `POST /api/fido/decision` when started with `--fido-test-approve`.
 
 ### 3. Consent behavior
 

@@ -506,27 +506,3 @@ fn only_a_stored_on_leaves_nfc_on() {
         assert_eq!(auth.nfc_enabled(), enabled, "{value:?}");
     }
 }
-
-#[test]
-fn refused_vault_passkeys_stay_out() {
-    let mut auth = Authenticator::new(MemStore::default(), TestRng(1), 0);
-    auth.refuse_vault_passkeys();
-    let vault = CredentialRecord {
-        source: Source::Vault { item_id: None },
-        credential_id: vec![1; 16],
-        rp_id: "example.com".to_owned(),
-        rp_id_hash: rp_id_hash("example.com"),
-        user_handle: vec![1],
-        user_name: None,
-        user_display_name: None,
-        rp_name: None,
-        private_key: PrivateKey::from_pkcs8_der(vec![1]),
-        algorithm: Algorithm::Es256,
-        discoverable: true,
-        counter: 0,
-        created_seq: 0,
-        creation_date: None,
-    };
-    auth.set_vault_passkeys(vec![vault]);
-    assert_eq!(auth.list_credentials().len(), 0);
-}

@@ -20,6 +20,13 @@ proves that no-op is fail-safe; it does not capture a PNG. The "did the
 screen actually render correctly" question is answered by human visual
 acceptance in steps 5–6 instead.
 
+**The stored vault is not used.** A `remote-verify` build never reads or
+writes the stored vault: it boots with an empty list, a synced vault lives in
+RAM until the next reset or crash, and the stored one is untouched. It shows the
+test banner on every screen, keeps device passkeys in the `fido-test`
+namespace and accepts `devctl fido-decision`. This runbook therefore cannot
+check that a vault survives a reboot; use a default build for that.
+
 ---
 
 ## Host preconditions (already verified, do not re-run unless something changed)
@@ -82,8 +89,8 @@ This builds and then invokes the configured runner (`espflash flash
 --monitor`, per the workspace `.cargo/config.toml`), which flashes and opens
 a serial monitor. `remote-verify` is the exact feature name (verified against
 `firmware/Cargo.toml`); do NOT combine it with `demo-seed` or
-`usb-link-echo` — a real-vault acceptance run needs an honestly-empty vault
-until web-companion pushes real credentials, and the firmware build artifact
+`usb-link-echo` — a real-vault acceptance run needs an empty list until
+web-companion pushes real credentials, and the firmware build artifact
 path is shared across feature combos (a build with a different feature set
 silently overwrites the same binary — see `CLAUDE.md`), so double-check you
 flashed the `remote-verify`-only build if you rebuilt anything else in
@@ -166,14 +173,16 @@ but a LATER, larger real-vault sync in Step 5 fails or the device reboots
 unexpectedly, that matches the known heap-exhaustion issue tracked in bead
 `ai-bitwarden-hw-key-cts` (repeated/larger syncs within the same boot session
 can exhaust heap and crash+auto-reboot) — not a new bug, note it happened and
-move on; the device recovers on its own after the reboot.
+move on; the device recovers on its own after the reboot, with an empty vault,
+so sync again.
 
 ---
 
 ## Step 5 — Real vault sync from web-companion
 
 Reset the device first (Step 2's RESET) so Step 4's throwaway credential
-doesn't linger, then boot fresh for the real-vault run.
+is dropped, then boot fresh for the real-vault run. Do not reset between this
+step and Step 6: the synced vault is in RAM only.
 
 In one terminal:
 
