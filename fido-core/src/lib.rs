@@ -18,6 +18,9 @@
 //! (`python-fido2`) through the emulator.
 
 pub mod cbor;
+pub mod credential;
+pub mod credential_set;
 pub mod info;
 pub mod rng;
 pub mod status;
+pub mod store;
