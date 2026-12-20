@@ -39,6 +39,7 @@ pub mod board_config;
 pub mod boot_guard;
 pub mod clock;
 pub mod framed_log;
+#[cfg_attr(feature = "usb-link-echo", allow(dead_code))]
 pub mod mem_report;
 #[cfg(feature = "nfc")]
 pub mod nfc_pn532;
