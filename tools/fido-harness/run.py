@@ -2,6 +2,10 @@
 """python-fido2 against the security key, verified by fido2.server.Fido2Server.
 
     tools/fido-harness/run.py --target emulator [--scenario NAME ...]
+    tools/fido-harness/run.py --target hid --approver devctl [--scenario NAME ...]
+
+`hid` is the real board over USB with a fido-test-approve build (see
+board_scenarios.py for what differs there).
 
 Creates tools/fido-harness/.venv on first use. This file only does that and the
 command line, so it must stay valid for an old system python3.
@@ -41,7 +45,9 @@ def enter_venv():
 def main():
     enter_venv()
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--target", choices=["emulator"], default="emulator")
+    parser.add_argument("--target", choices=["emulator", "hid"], default="emulator")
+    parser.add_argument("--approver", choices=["devctl"], help="who answers the prompts (hid)")
+    parser.add_argument("--devctl", help="devctl binary (default: built with cargo)")
     parser.add_argument("--scenario", action="append", help="run only this one (repeatable)")
     parser.add_argument("--list", action="store_true", help="list the scenarios")
     parser.add_argument("--list-hid", action="store_true", help="list real FIDO HID devices")
@@ -57,6 +63,17 @@ def main():
             info = Ctap2(device).get_info()
             print(f"  getInfo: versions={info.versions} options={info.options}")
         return 0
+
+    if args.target == "hid":
+        if args.approver != "devctl":
+            parser.error("--target hid needs --approver devctl")
+        import board_scenarios
+
+        if args.list:
+            for name, _ in board_scenarios.SCENARIOS:
+                print(name)
+            return 0
+        return board_scenarios.run(args.scenario, args.devctl)
 
     import scenarios
 
