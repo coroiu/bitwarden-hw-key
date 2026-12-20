@@ -2,6 +2,7 @@
 
 use ecdsa::hazmat::{bits2field, SignPrimitive};
 use p256::ecdsa::{Signature, SigningKey};
+use p256::elliptic_curve::zeroize::Zeroizing;
 use p256::elliptic_curve::ALGORITHM_OID;
 use p256::pkcs8::{
     AlgorithmIdentifierRef, AssociatedOid, DecodePrivateKey, PrivateKeyInfo, SecretDocument,
@@ -62,14 +63,13 @@ impl PrivateKey {
     /// Returns [`KeyError`] if the key cannot be encoded.
     pub fn from_signing_key(key: &SigningKey) -> Result<Self, KeyError> {
         let secret = p256::SecretKey::from(key);
-        let mut scalar = secret.to_bytes();
+        let scalar = Zeroizing::new(secret.to_bytes());
         let point = key.verifying_key().to_encoded_point(false);
         let ec_key = SecretDocument::encode_msg(&EcPrivateKey {
             private_key: &scalar,
             parameters: None,
             public_key: Some(point.as_bytes()),
         });
-        scalar.fill(0);
         let ec_key = ec_key.map_err(|_| KeyError)?;
         let algorithm = AlgorithmIdentifierRef {
             oid: ALGORITHM_OID,
@@ -121,8 +121,8 @@ impl Signer {
     pub fn sign(&self, message: &[u8]) -> Result<Signature, KeyError> {
         let digest = Sha256::digest(message);
         let z = bits2field::<NistP256>(&digest).map_err(|_| KeyError)?;
-        let scalar = self.0.to_nonzero_scalar();
-        SignPrimitive::<NistP256>::try_sign_prehashed_rfc6979::<Sha256>(&*scalar, &z, &[])
+        let scalar = Zeroizing::new(self.0.to_nonzero_scalar());
+        SignPrimitive::<NistP256>::try_sign_prehashed_rfc6979::<Sha256>(&**scalar, &z, &[])
             .map(|(signature, _)| signature)
             .map_err(|_| KeyError)
     }
