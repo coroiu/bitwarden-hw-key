@@ -9,4 +9,5 @@
 
 pub mod credentials;
 pub mod desktop;
+pub mod fido;
 pub mod platform;

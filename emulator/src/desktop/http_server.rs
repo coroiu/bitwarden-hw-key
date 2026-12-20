@@ -1,9 +1,11 @@
 use crate::desktop::DesktopStorage;
+use crate::fido::{FidoEndpoints, Rejection};
 use crate::platform::{CapturingKeyboard, HeadlessSurface};
 use bhk_core::input::NavIntent;
 use push_protocol::{Credential, SyncRequest, SyncResponse};
 use std::collections::VecDeque;
 use std::error::Error;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,6 +32,8 @@ pub struct SyncServer {
     /// `KeyboardOutput` capability is a `SharedCapturingKeyboard` in both.
     /// See `emulator::platform::keyboard::SharedCapturingKeyboard`.
     typed_keyboard: Option<Arc<Mutex<CapturingKeyboard>>>,
+    /// Serves `/api/nfc/*` and `/api/fido/*`; 404 without it.
+    fido: Option<FidoEndpoints>,
 }
 
 impl SyncServer {
@@ -54,6 +58,7 @@ impl SyncServer {
             input_queue: Arc::new(Mutex::new(VecDeque::new())),
             screenshot_surface: None,
             typed_keyboard: None,
+            fido: None,
         })
     }
 
@@ -120,6 +125,12 @@ impl SyncServer {
         self.typed_keyboard = Some(keyboard);
     }
 
+    /// Registers the security key endpoints. Call before moving the server
+    /// into its request-loop thread.
+    pub fn set_fido(&mut self, fido: FidoEndpoints) {
+        self.fido = Some(fido);
+    }
+
     /// The address the server actually bound to. Useful when binding to
     /// port 0 (an ephemeral port), e.g. in tests that don't want to
     /// hardcode/collide on 8080.
@@ -145,10 +156,45 @@ impl SyncServer {
             (&Method::Get, "/api/screenshot") => self.handle_screenshot(request),
             (&Method::Get, "/api/typed") => self.handle_typed(request),
             (&Method::Post, "/api/shutdown") => self.handle_shutdown(request),
+            (_, "/api/nfc/field" | "/api/nfc/apdu" | "/api/fido/decision" | "/api/fido/state") => {
+                self.handle_fido(request)
+            }
             _ => request
                 .respond(Response::from_string("Not Found").with_status_code(StatusCode(404)))
                 .map_err(|e| e.into()),
         }
+    }
+
+    /// The security key endpoints (bead `ai-bitwarden-hw-key-qqo.22`), see
+    /// `crate::fido::FidoEndpoints`. No CORS headers on purpose: a web page
+    /// must not be able to drive the key.
+    fn handle_fido(&self, mut request: tiny_http::Request) -> Result<(), Box<dyn Error>> {
+        /// Far above any short APDU or decision.
+        const MAX_BODY: u64 = 1024;
+        let Some(fido) = &self.fido else {
+            return request
+                .respond(Response::from_string("No security key registered").with_status_code(StatusCode(404)))
+                .map_err(Into::into);
+        };
+        let mut body = Vec::new();
+        request.as_reader().take(MAX_BODY).read_to_end(&mut body)?;
+
+        let json = |value: serde_json::Value| (value.to_string().into_bytes(), "application/json");
+        let reply: Result<(Vec<u8>, &str), Rejection> = match (request.method(), request.url()) {
+            (&Method::Post, "/api/nfc/field") => fido.set_field(&body).map(json),
+            (&Method::Post, "/api/nfc/apdu") => fido.apdu(&body).map(|r| (r, "application/octet-stream")),
+            (&Method::Post, "/api/fido/decision") => fido.decide(&body).map(json),
+            (&Method::Get, "/api/fido/state") => Ok(json(fido.state())),
+            _ => Err((405, "Method Not Allowed".to_string())),
+        };
+        match reply {
+            Ok((data, content_type)) => {
+                let header = format!("Content-Type: {content_type}").parse::<Header>().unwrap();
+                request.respond(Response::from_data(data).with_header(header))
+            }
+            Err((status, message)) => request.respond(Response::from_string(message).with_status_code(StatusCode(status))),
+        }
+        .map_err(Into::into)
     }
 
     fn handle_sync(&self, mut request: tiny_http::Request) -> Result<(), Box<dyn Error>> {

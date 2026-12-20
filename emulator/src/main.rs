@@ -26,6 +26,17 @@
 //! drives and observes the shell with no window and no hardware; see
 //! `.planning/decisions/2026-08-11-three-mode-testability.md`.
 //!
+//! # Security key
+//!
+//! Both modes serve `CTAPHID` (raw 64-byte reports) on `127.0.0.1:8081` and,
+//! over HTTP, `POST /api/nfc/field` (`on`/`off`), `POST /api/nfc/apdu` (raw
+//! APDU in and out), `GET /api/fido/state` and `POST /api/fido/decision`
+//! (`{"decision":"approve","account":0,"pin":"1234"}` or
+//! `{"decision":"deny"}`). The last one needs `--fido-test-approve`, which
+//! also shows the test build banner. Passkeys persist in `./data/fido.json`.
+//! `--http-addr` and `--ctaphid-addr` override the listen addresses (port 0
+//! picks a free one; the bound addresses are printed).
+//!
 //! The HTTP push server (`POST /api/sync`, `/api/status`, `/api/clear`,
 //! `/api/input`, `GET /api/screenshot`, `GET /api/typed`, `/api/shutdown`)
 //! keeps running in both modes exactly as before — it's how a companion
@@ -49,6 +60,7 @@ use std::time::Duration;
 use bhk_core::{run, App, IdlePowerSetting, SyncSource};
 use emulator::credentials::vault_item_to_credential;
 use emulator::desktop::{DesktopStorage, PushSyncSource, SyncServer};
+use emulator::fido::{self, EmulatorFido, FidoEndpoints};
 use emulator::platform::{
     FileStorage, HeadlessSurface, HostPlatform, HttpInput, MinifbSurface, RecordingPowerControl, SharedCapturingKeyboard,
     SharedHeadlessSurface, WindowedInput,
@@ -66,6 +78,9 @@ struct Args {
     headless: bool,
     dump_png: Option<String>,
     frames: u32,
+    http_addr: String,
+    ctaphid_addr: String,
+    fido_test_approve: bool,
 }
 
 fn parse_args() -> Args {
@@ -82,7 +97,16 @@ fn parse_args() -> Args {
         .and_then(|i| raw.get(i + 1))
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
-    Args { headless, dump_png, frames }
+    let value = |name: &str, default: &str| {
+        raw.iter()
+            .position(|a| a == name)
+            .and_then(|i| raw.get(i + 1))
+            .map_or_else(|| default.to_string(), Clone::clone)
+    };
+    let http_addr = value("--http-addr", "127.0.0.1:8080");
+    let ctaphid_addr = value("--ctaphid-addr", "127.0.0.1:8081");
+    let fido_test_approve = raw.iter().any(|a| a == "--fido-test-approve");
+    Args { headless, dump_png, frames, http_addr, ctaphid_addr, fido_test_approve }
 }
 
 fn main() {
@@ -91,7 +115,7 @@ fn main() {
     println!("Starting desktop emulator ({} mode)...", if args.headless { "headless" } else { "windowed" });
 
     let storage_backend = Arc::new(Mutex::new(DesktopStorage::new().expect("Failed to create credential storage")));
-    let mut server = SyncServer::new("127.0.0.1:8080", storage_backend).expect("Failed to start HTTP server");
+    let mut server = SyncServer::new(&args.http_addr, storage_backend).expect("Failed to start HTTP server");
     let credentials_ref = server.get_credentials_ref();
     let shutdown_signal = server.get_shutdown_signal();
     let input_queue = server.get_input_queue_ref();
@@ -165,8 +189,14 @@ fn main() {
     let idle_timeout = Some(bhk_core::DEFAULT_IDLE_TIMEOUT);
     let deep_sleep_timeout = if bhk_core::power::DEEP_SLEEP_ARMED { Some(bhk_core::DEFAULT_DEEP_SLEEP_TIMEOUT) } else { None };
 
+    let fido = fido::open("./data/fido.json").expect("Failed to open the passkey store");
+    server.set_fido(FidoEndpoints::new(fido.clone(), args.fido_test_approve));
+    let ctaphid_addr = fido::spawn_ctaphid(&args.ctaphid_addr, fido.clone()).expect("Failed to start the CTAPHID listener");
+    println!("CTAPHID listening on {ctaphid_addr}");
+
+    let http_addr = server.local_addr();
     std::thread::spawn(move || {
-        println!("HTTP server running on http://127.0.0.1:8080");
+        println!("HTTP server running on http://{http_addr}");
         println!("Endpoints:");
         println!("  POST /api/sync - Sync credentials (CBOR)");
         println!("  GET  /api/status - Get server status");
@@ -175,6 +205,10 @@ fn main() {
         println!("  GET  /api/screenshot - PNG of the current framebuffer (headless mode only)");
         println!("  GET  /api/typed - JSON array of captured typed text (M2 output seam)");
         println!("  POST /api/shutdown - Shutdown emulator");
+        println!("  POST /api/nfc/field - NFC field on or off");
+        println!("  POST /api/nfc/apdu - One raw APDU, response raw");
+        println!("  GET  /api/fido/state - Pending security key prompt and counts");
+        println!("  POST /api/fido/decision - Answer the prompt (--fido-test-approve only)");
         loop {
             if let Err(e) = server.handle_request() {
                 eprintln!("HTTP server error: {e}");
@@ -191,6 +225,7 @@ fn main() {
     // sleep" row reflects it (and can toggle it) from the very first
     // frame -- see `App::set_idle_power`'s doc comment.
     app.set_idle_power(idle_power);
+    app.set_test_build(args.fido_test_approve);
 
     // The `PowerControl` capability, per `HostPlatform`'s doc comment: one
     // `RecordingPowerControl`, shared by both run modes the same way
@@ -210,7 +245,8 @@ fn main() {
         // joins `storage`/`input_queue`/`surface` as a 4th `HostPlatform`
         // ingredient.
         let surface_handle = surface.handle();
-        let mut platform = HostPlatform::new(surface, HttpInput::new(input_queue), kv_storage, vault_storage, keyboard, power);
+        let mut platform = HostPlatform::new(surface, HttpInput::new(input_queue), kv_storage, vault_storage, keyboard, power)
+            .with_fido(fido);
         run_headless(
             &mut platform,
             &mut app,
@@ -222,7 +258,7 @@ fn main() {
             deep_sleep_timeout,
         );
     } else {
-        run_windowed(&mut app, &mut sync_source, kv_storage, vault_storage, &shutdown_signal, keyboard, power, idle_timeout, deep_sleep_timeout);
+        run_windowed(&mut app, &mut sync_source, kv_storage, vault_storage, fido, &shutdown_signal, keyboard, power, idle_timeout, deep_sleep_timeout);
     }
 
     println!("Emulator closed.");
@@ -263,6 +299,7 @@ fn run_windowed(
     sync_source: &mut PushSyncSource,
     storage: FileStorage,
     vault_storage: FileStorage,
+    fido: EmulatorFido,
     shutdown_signal: &Arc<std::sync::atomic::AtomicBool>,
     keyboard: SharedCapturingKeyboard,
     power: RecordingPowerControl,
@@ -284,7 +321,7 @@ fn run_windowed(
 
     let display = MinifbSurface::new(Rc::clone(&window), WIDTH, HEIGHT, WINDOW_SCALE);
     let input = WindowedInput::new(Rc::clone(&window));
-    let mut platform = HostPlatform::new(display, input, storage, vault_storage, keyboard, power);
+    let mut platform = HostPlatform::new(display, input, storage, vault_storage, keyboard, power).with_fido(fido);
 
     println!("Emulator started!");
 

@@ -14,7 +14,8 @@
 //! — is W7's job.
 
 use bhk_core::platform::{DisplaySurface, InputSource, Platform};
-use bhk_core::NoFido;
+
+use crate::fido::{self, EmulatorFido};
 
 use super::clock::HostClock;
 use super::keyboard::SharedCapturingKeyboard;
@@ -53,9 +54,10 @@ pub struct HostPlatform<D: DisplaySurface, I: InputSource> {
     /// [`RecordingPowerControl`]'s doc comment for why the host's
     /// implementation is a recording/no-op stub rather than anything that
     /// actually sleeps the process.
-    /// Replaced by the real authenticator once this platform has one.
-    fido: NoFido,
     power: RecordingPowerControl,
+    /// The `FidoLink` capability: in memory unless [`HostPlatform::with_fido`]
+    /// supplies the one the transports share.
+    fido: EmulatorFido,
 }
 
 impl<D: DisplaySurface, I: InputSource> HostPlatform<D, I> {
@@ -68,7 +70,14 @@ impl<D: DisplaySurface, I: InputSource> HostPlatform<D, I> {
         keyboard: SharedCapturingKeyboard,
         power: RecordingPowerControl,
     ) -> Self {
-        Self { display, input, clock: HostClock::new(), storage, vault_storage, keyboard, power, fido: NoFido }
+        Self { display, input, clock: HostClock::new(), storage, vault_storage, keyboard, power, fido: fido::in_memory() }
+    }
+
+    /// Uses `fido` as the security key.
+    #[must_use]
+    pub fn with_fido(mut self, fido: EmulatorFido) -> Self {
+        self.fido = fido;
+        self
     }
 }
 
@@ -79,7 +88,7 @@ impl<D: DisplaySurface, I: InputSource> Platform for HostPlatform<D, I> {
     type Storage = FileStorage;
     type Keyboard = SharedCapturingKeyboard;
     type Power = RecordingPowerControl;
-    type Fido = NoFido;
+    type Fido = EmulatorFido;
     type VaultStorage = FileStorage;
 
     fn display(&mut self) -> &mut Self::Display {
