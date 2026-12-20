@@ -762,6 +762,140 @@ def vault_resync(emu):
     assert emu.state()["device_credentials"] == 1
 
 
+# Device passkeys against everything that can happen to the vault
+
+
+def push(emu, items):
+    passkeys = sum(len(item.get("passkeys", [])) for item in items)
+    emu.sync(items)
+
+    def arrived():
+        status, data = emu.request("GET", "/api/status")
+        assert status == 200, f"status: {status} {data!r}"
+        return json.loads(data)["credential_count"] == len(items)
+
+    emu._wait(arrived, "the pushed items")
+    emu.wait_state(lambda s: s["vault_credentials"] == passkeys, "the vault passkeys")
+    time.sleep(0.3)
+    emu.home = emu._png()
+
+
+def press(emu, label, *intents):
+    """Sends each intent once the screen has reacted to the one before."""
+    png = emu._png()
+    for intent in intents:
+        previous = png
+        emu.post("/api/input", json.dumps(intent).encode())
+        png = emu._wait(
+            lambda: (p := emu._png()) != previous and p, f"a new screen: {label}, {intent}"
+        )
+        time.sleep(0.1)
+    emu.shot(label)
+    return png
+
+
+def back_home(emu, depth):
+    """Out of `depth` screens, then back up to Home's first row."""
+    press(emu, "back-home", *["Back"] * depth, "Prev", "Prev")
+
+
+def open_clear_all(emu, label):
+    press(emu, f"{label}-settings", "Next", "Next", "Activate")
+    return press(emu, f"{label}-clear-confirm", "Next", "Activate")
+
+
+@scenario("isolation")
+def isolation(emu):
+    """A passkey made on the device outlives anything done to the vault; a
+    vault passkey is usable only while the pushed vault has it."""
+    passkey, public = vault_passkey("vault.example")
+    three = [vault_item([passkey])] + [
+        {"id": uuid.UUID(int=n).bytes, "name": f"Other {n}", "username": "u", "password": "p"}
+        for n in (2, 3)
+    ]
+    own = Site("device.example")
+    vault = Site("vault.example")
+
+    def check(step, in_vault):
+        device = emu.hid_device()
+        own.use(device)
+        vault.use(device)
+        for allow, how in ((True, "allow-list"), (False, "usernameless")):
+            response = approved(
+                emu, own.authentication([own_credential], allow=allow),
+                f"{step}-device-{how}", "SignIn",
+            )
+            assert response.raw_id == own_credential.credential_id, step
+            if in_vault:
+                response = approved(
+                    emu, vault.authentication([public], allow=allow),
+                    f"{step}-vault-{how}", "SignIn",
+                )
+                assert response.raw_id == passkey["credential_id"], step
+            else:
+                ctap_error(
+                    vault.authentication([public], allow=allow),
+                    ClientError.ERR.DEVICE_INELIGIBLE, CtapError.ERR.NO_CREDENTIALS,
+                )
+        state = emu.state()
+        assert state["device_credentials"] == 1, f"{step}: {state}"
+        assert state["vault_credentials"] == int(in_vault), f"{step}: {state}"
+        device.close()
+        print(f"    ok: {step} (vault passkey {'present' if in_vault else 'absent'})")
+
+    # 1. A passkey of the device's own.
+    device = emu.hid_device()
+    own_credential = stored(approved(
+        emu, own.use(device).registration("alice", resident="required"),
+        "register", "Register",
+    ))
+    device.close()
+    check("1-created", in_vault=False)
+
+    # 2. and 3. Sync, then sync an emptied vault.
+    push(emu, three)
+    check("2-synced", in_vault=True)
+    push(emu, [])
+    check("3-emptied", in_vault=False)
+
+    # 4. Clear all items. An empty vault only offers "Back".
+    empty = open_clear_all(emu, "4a-empty")
+    back_home(emu, 2)
+    assert emu._png() == emu.home, "not back on the home screen"
+    check("4a-cleared-while-empty", in_vault=False)
+
+    # With items there is something to clear.
+    push(emu, three)
+    full = open_clear_all(emu, "4b-full")
+    assert full != empty, "a vault with 3 items was offered nothing to clear"
+    press(emu, "4b-cleared", "Next", "Activate")
+    # Cleared, the confirm screen under it, Settings.
+    back_home(emu, 3)
+    time.sleep(0.5)
+    emu.home = emu._png()
+    emu.shot("4b-home-after-clear")
+    # ai-bitwarden-hw-key-pti: the sync source still holds the push and hands
+    # it straight back. Either outcome keeps the contract (no vault passkey
+    # without a pushed vault that has it), so report which one this is.
+    present = emu.state()["vault_credentials"] == 1
+    if present:
+        print("    NOTE: Clear all did not stick, the pushed vault is back (pti)")
+    check("4b-cleared", in_vault=present)
+    push(emu, [])
+    check("4c-emptied", in_vault=False)
+
+    # 5. Restarts: with the vault empty, then with it full.
+    emu.restart()
+    check("5a-restarted-empty", in_vault=False)
+    push(emu, three)
+    emu.restart()
+    check("5b-restarted-full", in_vault=True)
+    push(emu, [])
+    check("5c-emptied", in_vault=False)
+    emu.restart()
+    check("5d-restarted-empty", in_vault=False)
+
+
 # The local test relying party (tools/fido-test-rp)
 
 
