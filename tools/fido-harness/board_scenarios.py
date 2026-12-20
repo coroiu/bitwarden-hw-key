@@ -1,8 +1,9 @@
 """The non-NFC scenarios against the real board.
 
 The board cannot report its state or its screen, so a prompt is detected by the
-UPNEEDED keepalive and "nothing was stored" by asking for a passkey of that
-site. Relying party ids carry a per-run suffix, as device passkeys stay in the
+UPNEEDED keepalive and "nothing was stored" by asking for any passkey of that
+site, which finds discoverable ones only: every registration that must not be
+stored asks for a resident key. Relying party ids carry a per-run suffix, as device passkeys stay in the
 `fido-test` namespace between runs.
 """
 
@@ -38,8 +39,11 @@ from scenarios import (
 
 RUN = os.urandom(3).hex()
 SCENARIOS = []
-# Not part of a plain run: one needs an empty store, one another build.
-ON_REQUEST = {"usb-storage-full", "production-ignores-decision"}
+# Not part of a plain run.
+ON_REQUEST = {
+    "usb-storage-full": "only when named: needs an empty store",
+    "production-ignores-decision": "only when named: needs a build without fido-test-approve",
+}
 
 SKIPPED = {
     "usb-uv-pin": "a device PIN can only be set on the device",
@@ -101,6 +105,8 @@ def no_credentials(call):
 
 
 def nothing_stored(where):
+    """No discoverable passkey for the site. It cannot see a non-resident one,
+    so the registration it vouches for has to be `resident="required"`."""
     probe = stored_nowhere()
     no_credentials(where.authentication([probe], allow=False))
 
@@ -196,12 +202,17 @@ def unknown(board):
 @scenario("usb-deny")
 def deny(board):
     where = site("deny", board.hid_device())
-    ceremony = prompted(where, where.registration("alice"), "register")
+    register = where.registration("alice", resident="required")
+    ceremony = prompted(where, register, "register")
     board.answer("deny")
     ctap_error(ceremony.join, ClientError.ERR.BAD_REQUEST, CtapError.ERR.OPERATION_DENIED)
     nothing_stored(where)
-    credential = stored(approved(board, where, where.registration("alice"), "register-2"))
-    ceremony = prompted(where, where.authentication([credential]), "sign-in")
+    credential = stored(approved(
+        board, where, where.registration("alice", resident="required"), "register-2"
+    ))
+    # Usernameless, as in nothing_stored(): a prompt here shows that the lookup
+    # does find a passkey once one is stored.
+    ceremony = prompted(where, where.authentication([credential], allow=False), "sign-in")
     board.answer("deny")
     ctap_error(ceremony.join, ClientError.ERR.BAD_REQUEST, CtapError.ERR.OPERATION_DENIED)
 
@@ -210,7 +221,8 @@ def deny(board):
 def timeout(board):
     where = site("timeout", board.hid_device())
     start = time.monotonic()
-    ceremony = prompted(where, where.registration("alice"), "register")
+    register = where.registration("alice", resident="required")
+    ceremony = prompted(where, register, "register")
     ctap_error(
         lambda: ceremony.join(45), ClientError.ERR.TIMEOUT, CtapError.ERR.USER_ACTION_TIMEOUT
     )
@@ -226,7 +238,7 @@ def timeout(board):
 def cancel(board):
     where = site("cancel", board.hid_device())
     event = threading.Event()
-    register = where.registration("alice")
+    register = where.registration("alice", resident="required")
     ceremony = prompted(where, lambda: register(event), "register")
     event.set()
     ctap_error(ceremony.join, ClientError.ERR.TIMEOUT, CtapError.ERR.KEEPALIVE_CANCEL)
@@ -241,14 +253,14 @@ def uv_without_pin(board):
     device = board.hid_device()
     where = site("nopin", device)
     try:
-        where.registration("alice", uv="required")()
+        where.registration("alice", uv="required", resident="required")()
         raise AssertionError("registered with uv required and no PIN")
     except ClientError as error:
         assert error.code == ClientError.ERR.CONFIGURATION_UNSUPPORTED, error
     try:
         Ctap2(device).make_credential(
             b"\0" * 32, {"id": where.rp_id}, {"id": b"a", "name": "a"},
-            [{"type": "public-key", "alg": -7}], options={"uv": True},
+            [{"type": "public-key", "alg": -7}], options={"uv": True, "rk": True},
         )
         raise AssertionError("the authenticator accepted uv with no PIN")
     except CtapError as error:
@@ -269,6 +281,9 @@ def probe(board):
                 b"\0" * 32, {"id": where.rp_id, "name": where.rp_id},
                 {"id": b"dummy", "name": "dummy"},
                 [{"type": "public-key", "alg": -7}], pin_uv_param=b"",
+                # Not in selection()'s request: makes a wrongly stored
+                # passkey visible to nothing_stored().
+                options={"rk": True},
                 on_keepalive=lambda status: where.interaction.prompt_up(),
             )
         except CtapError as error:
@@ -509,17 +524,22 @@ def run(names, devctl=None):
     if unknown:
         print(f"unknown scenario(s): {', '.join(unknown)}")
         return 2
+    skipped = {n: why for n, why in SKIPPED.items() if not names or n in names}
+    if not names:
+        skipped.update(ON_REQUEST)
+    for name, why in skipped.items():
+        print(f"SKIP {name}: {why}")
     selected = names or [name for name, _ in SCENARIOS if name not in ON_REQUEST]
+    selected = [name for name in selected if name not in SKIPPED]
+    if not selected:
+        print(f"scenarios passed: 0/0, skipped {len(skipped)}: nothing ran")
+        return 1
     OUTPUT.mkdir(parents=True, exist_ok=True)
     board = Board(devctl)
     print(
         f"board: build {board.info['build_id']}, features {board.info['features']}, "
         f"usb {board.info['usb_mode']}, run {RUN}"
     )
-    for name, why in SKIPPED.items():
-        if not names or name in names:
-            print(f"SKIP {name}: {why}")
-    selected = [name for name in selected if name not in SKIPPED]
 
     passed = 0
     for name in selected:
@@ -543,6 +563,6 @@ def run(names, devctl=None):
             for line in board.timings[seen:]:
                 print(f"    timing: {line}")
             board.close_devices()
-    print(f"scenarios passed: {passed}/{len(selected)}")
+    print(f"scenarios passed: {passed}/{len(selected)}, skipped {len(skipped)}")
     print(f"device log: {board.log_path}")
     return 0 if passed == len(selected) else 1
