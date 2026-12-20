@@ -1,0 +1,544 @@
+//! The security key seam: what the device's own UI may ask of the FIDO
+//! authenticator ([`FidoLink`], the 8th [`crate::platform::Platform`]
+//! capability).
+//!
+//! `firmware` and `emulator` only have to build a [`fido_core::Shared`] (a
+//! `FidoStore` plus an RNG); the implementation for it is here. Their
+//! transports must pass [`now_ms`] as the `now_ms` of every `fido_core` call,
+//! so they and the UI agree on deadlines.
+//!
+//! # Isolation rule
+//!
+//! Device-created passkeys live in the authenticator's own store. A vault sync
+//! and "Clear all items" (`crate::vault_persistence::clear_all`) never touch
+//! it: the only thing they reach is [`FidoLink::set_vault_passkeys`], which
+//! replaces the read-only vault snapshot. Only [`FidoLink::delete_credential`]
+//! and [`FidoLink::factory_reset`], both started by the user on the device,
+//! remove device passkeys.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::{MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use fido_core::authenticator::{Authenticator, Decision, ResolveError};
+use fido_core::credential::{rp_id_hash, Algorithm, CredentialRecord, PrivateKey};
+use fido_core::store::{FidoStore, StoreError};
+use rand_core::{CryptoRngCore, RngCore};
+
+pub use fido_core::authenticator::{Account, Prompt, PromptKind, Transport};
+pub use fido_core::credential::Source;
+pub use fido_core::pin::{PinError, MAX_PIN_LEN, MIN_PIN_LEN};
+
+/// Randomness for the UI (where a PIN digit wheel starts).
+pub type PinRng = Rc<RefCell<dyn RngCore>>;
+
+use crate::vault_item::VaultItem;
+
+/// Milliseconds on the monotonic clock shared by the authenticator's users.
+#[must_use]
+pub fn now_ms() -> u64 {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    u64::try_from(ORIGIN.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The state of the security key, for status lines and Settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // independent facts, not a state
+pub struct FidoStatus {
+    pub usb_mounted: bool,
+    pub nfc_enabled: bool,
+    pub pin_set: bool,
+    /// Inside the unlock window a correct PIN opened.
+    pub pin_unlocked: bool,
+    /// No retries left: only a factory reset helps.
+    pub pin_locked: bool,
+    pub pin_retries_left: u8,
+    /// Zero when attempts are not currently refused.
+    pub pin_cooldown: Duration,
+    /// An NFC approval is waiting for the second tap.
+    pub nfc_armed: bool,
+    /// How long it still waits; zero without one.
+    pub nfc_arm_remaining: Duration,
+}
+
+/// A request waiting for the user, as of the moment it was polled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPrompt {
+    pub prompt: Prompt,
+    /// Time left to answer.
+    pub remaining: Duration,
+    /// So a `needs_pin` prompt can show a locked or cooling-down PIN.
+    pub status: FidoStatus,
+}
+
+/// The user's answer to a prompt. There is deliberately no "PIN was fine"
+/// flag: the link verifies the PIN itself. `Debug` never prints it.
+#[derive(Clone, PartialEq, Eq)]
+pub enum PromptAnswer {
+    Approve {
+        /// Index of the picked account, for prompts that offer several.
+        account: Option<usize>,
+        /// Needed for a `needs_pin` prompt unless the unlock window is open.
+        pin: Option<String>,
+    },
+    Deny,
+    Timeout,
+}
+
+impl std::fmt::Debug for PromptAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Approve { account, pin } => f
+                .debug_struct("Approve")
+                .field("account", account)
+                .field("pin", &pin.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            Self::Deny => f.write_str("Deny"),
+            Self::Timeout => f.write_str("Timeout"),
+        }
+    }
+}
+
+/// A PIN operation a widget asks the run loop for; the outcome comes back
+/// through [`crate::render::Widget::on_fido_result`]. `Debug` never prints a
+/// PIN.
+#[derive(Clone, PartialEq, Eq)]
+pub enum PinRequest {
+    Verify(String),
+    Set(String),
+    Change { current: String, new: String },
+    /// Delete a device passkey.
+    Delete { credential_id: Vec<u8>, pin: String },
+    /// The NFC switch. No PIN involved; it shares the PIN operations' path.
+    SetNfc(bool),
+    /// [`FidoLink::factory_reset`]. No PIN: it is the way out of a locked one.
+    FactoryReset,
+}
+
+impl std::fmt::Debug for PinRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Verify(_) => "Verify(<redacted>)",
+            Self::Set(_) => "Set(<redacted>)",
+            Self::Change { .. } => "Change(<redacted>)",
+            Self::Delete { .. } => "Delete(<redacted>)",
+            Self::SetNfc(true) => "SetNfc(true)",
+            Self::SetNfc(false) => "SetNfc(false)",
+            Self::FactoryReset => "FactoryReset",
+        })
+    }
+}
+
+/// One passkey as the UI lists it. No key material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasskeyInfo {
+    pub credential_id: Vec<u8>,
+    pub rp_id: String,
+    pub user_name: Option<String>,
+    pub user_display_name: Option<String>,
+    pub source: Source,
+    /// Device creation order; 0 for vault passkeys.
+    pub created_seq: u64,
+}
+
+/// Why a [`FidoLink`] operation failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FidoError {
+    /// The prompt is gone (answered, expired or withdrawn).
+    NoSuchPrompt,
+    /// Approval needs the PIN.
+    PinRequired,
+    NoSuchAccount,
+    Pin(PinError<()>),
+    /// No such device passkey.
+    NotFound,
+    Storage,
+    /// This platform has no security key.
+    Unavailable,
+}
+
+impl std::fmt::Display for FidoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoSuchPrompt => ResolveError::NoSuchPrompt.fmt(f),
+            Self::PinRequired => ResolveError::PinRequired.fmt(f),
+            Self::NoSuchAccount => ResolveError::NoSuchAccount.fmt(f),
+            Self::Pin(error) => error.fmt(f),
+            Self::NotFound => f.write_str("no such passkey"),
+            Self::Storage => f.write_str("storage failed"),
+            Self::Unavailable => f.write_str("no security key on this platform"),
+        }
+    }
+}
+
+impl std::error::Error for FidoError {}
+
+/// What the UI and the run loop can do with the authenticator.
+pub trait FidoLink {
+    /// The request waiting for the user, after ending an expired one. The run
+    /// loop calls this every iteration; without it an unanswered request would
+    /// keep the authenticator busy.
+    fn pending_prompt(&mut self) -> Option<PendingPrompt>;
+
+    /// # Errors
+    ///
+    /// [`FidoError`]; the prompt, if still there, stays pending.
+    fn resolve(&mut self, prompt_id: u32, answer: PromptAnswer) -> Result<(), FidoError>;
+
+    fn status(&mut self) -> FidoStatus;
+
+    /// Changes whenever [`Self::list_credentials`] may have.
+    fn credentials_revision(&mut self) -> u64;
+
+    /// Device passkeys, then vault passkeys.
+    fn list_credentials(&mut self) -> Vec<PasskeyInfo>;
+
+    /// Deletes a device passkey after verifying `pin`.
+    ///
+    /// # Errors
+    ///
+    /// [`FidoError`]; nothing is deleted.
+    fn delete_credential(&mut self, credential_id: &[u8], pin: &str) -> Result<(), FidoError>;
+
+    /// # Errors
+    ///
+    /// [`FidoError`].
+    fn set_pin(&mut self, pin: &str) -> Result<(), FidoError>;
+
+    /// # Errors
+    ///
+    /// [`FidoError`].
+    fn change_pin(&mut self, current: &str, new: &str) -> Result<(), FidoError>;
+
+    /// Opens the unlock window.
+    ///
+    /// # Errors
+    ///
+    /// [`FidoError`].
+    fn verify_pin(&mut self, pin: &str) -> Result<(), FidoError>;
+
+    /// Ends the unlock window (and drops a waiting NFC approval).
+    fn lock_pin(&mut self);
+
+    /// Withdraws the NFC approval waiting for its tap, if any.
+    fn cancel_arm(&mut self);
+
+    /// Carries out what a widget asked for.
+    ///
+    /// # Errors
+    ///
+    /// [`FidoError`].
+    fn apply_pin(&mut self, request: &PinRequest) -> Result<(), FidoError> {
+        match request {
+            PinRequest::Verify(pin) => self.verify_pin(pin),
+            PinRequest::Set(pin) => self.set_pin(pin),
+            PinRequest::Change { current, new } => self.change_pin(current, new),
+            PinRequest::Delete { credential_id, pin } => self.delete_credential(credential_id, pin),
+            PinRequest::SetNfc(enabled) => self.set_nfc_enabled(*enabled),
+            PinRequest::FactoryReset => self.factory_reset(),
+        }
+    }
+
+    /// The platform's randomness, if it has a security key.
+    fn pin_rng(&mut self) -> Option<PinRng>;
+
+    /// Wipes device passkeys and the PIN. Never vault items.
+    ///
+    /// # Errors
+    ///
+    /// [`FidoError::Storage`].
+    fn factory_reset(&mut self) -> Result<(), FidoError>;
+
+    /// # Errors
+    ///
+    /// [`FidoError`].
+    fn set_nfc_enabled(&mut self, enabled: bool) -> Result<(), FidoError>;
+
+    /// Replaces the vault passkeys with those of `items` (all of them).
+    fn set_vault_passkeys(&mut self, items: &[VaultItem]);
+}
+
+/// The link of a platform that has no security key (yet).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoFido;
+
+impl FidoLink for NoFido {
+    fn pending_prompt(&mut self) -> Option<PendingPrompt> {
+        None
+    }
+    fn resolve(&mut self, _prompt_id: u32, _answer: PromptAnswer) -> Result<(), FidoError> {
+        Err(FidoError::Unavailable)
+    }
+    fn status(&mut self) -> FidoStatus {
+        FidoStatus::default()
+    }
+    fn credentials_revision(&mut self) -> u64 {
+        0
+    }
+    fn list_credentials(&mut self) -> Vec<PasskeyInfo> {
+        Vec::new()
+    }
+    fn delete_credential(&mut self, _credential_id: &[u8], _pin: &str) -> Result<(), FidoError> {
+        Err(FidoError::Unavailable)
+    }
+    fn set_pin(&mut self, _pin: &str) -> Result<(), FidoError> {
+        Err(FidoError::Unavailable)
+    }
+    fn change_pin(&mut self, _current: &str, _new: &str) -> Result<(), FidoError> {
+        Err(FidoError::Unavailable)
+    }
+    fn verify_pin(&mut self, _pin: &str) -> Result<(), FidoError> {
+        Err(FidoError::Unavailable)
+    }
+    fn lock_pin(&mut self) {}
+    fn cancel_arm(&mut self) {}
+    fn pin_rng(&mut self) -> Option<PinRng> {
+        None
+    }
+    fn factory_reset(&mut self) -> Result<(), FidoError> {
+        Err(FidoError::Unavailable)
+    }
+    fn set_nfc_enabled(&mut self, _enabled: bool) -> Result<(), FidoError> {
+        Err(FidoError::Unavailable)
+    }
+    fn set_vault_passkeys(&mut self, _items: &[VaultItem]) {}
+}
+
+/// The authenticator records of every passkey in `items`.
+#[must_use]
+pub fn vault_records(items: &[VaultItem]) -> Vec<CredentialRecord> {
+    items
+        .iter()
+        .flat_map(|item| {
+            item.passkeys.iter().map(|passkey| CredentialRecord {
+                source: Source::Vault {
+                    item_id: Some(item.id.to_string()),
+                },
+                credential_id: passkey.credential_id.clone(),
+                rp_id: passkey.rp_id.clone(),
+                rp_id_hash: rp_id_hash(&passkey.rp_id),
+                user_handle: passkey.user_handle.clone(),
+                user_name: passkey.user_name.clone(),
+                user_display_name: passkey.user_display_name.clone(),
+                rp_name: passkey.rp_name.clone(),
+                private_key: PrivateKey::from_pkcs8_der(passkey.private_key.clone()),
+                algorithm: Algorithm::Es256,
+                discoverable: passkey.discoverable,
+                counter: passkey.counter,
+                created_seq: 0,
+                creation_date: passkey.creation_date,
+            })
+        })
+        .collect()
+}
+
+fn lock<S, R>(shared: &fido_core::Shared<S, R>) -> MutexGuard<'_, Authenticator<S, R>> {
+    // A panicked transport thread must not take the UI down with it.
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn store_error<E>(error: &StoreError<E>) -> FidoError {
+    match error {
+        StoreError::NotFound => FidoError::NotFound,
+        _ => FidoError::Storage,
+    }
+}
+
+#[allow(clippy::needless_pass_by_value)] // used as a `map_err` argument
+fn pin_error<E>(error: PinError<E>) -> FidoError {
+    FidoError::Pin(match error {
+        PinError::InvalidFormat => PinError::InvalidFormat,
+        PinError::NotSet => PinError::NotSet,
+        PinError::AlreadySet => PinError::AlreadySet,
+        PinError::Wrong { retries_left } => PinError::Wrong { retries_left },
+        PinError::Cooldown { remaining_ms } => PinError::Cooldown { remaining_ms },
+        PinError::Locked => PinError::Locked,
+        PinError::Store(_) => return FidoError::Storage,
+    })
+}
+
+fn status_of<S: FidoStore, R: CryptoRngCore>(
+    authenticator: &Authenticator<S, R>,
+    now: u64,
+) -> FidoStatus {
+    let pin = authenticator.pin();
+    FidoStatus {
+        usb_mounted: authenticator.usb_mounted(),
+        nfc_enabled: authenticator.nfc_enabled(),
+        pin_set: pin.is_set(),
+        pin_unlocked: pin.is_unlocked(now),
+        pin_locked: pin.is_locked(),
+        pin_retries_left: pin.retries_left(),
+        pin_cooldown: Duration::from_millis(pin.cooldown_remaining_ms(now)),
+        nfc_armed: authenticator.is_armed(now),
+        nfc_arm_remaining: Duration::from_millis(authenticator.arm_remaining_ms(now)),
+    }
+}
+
+/// [`FidoLink::pending_prompt`] at a given time.
+fn poll_at<S: FidoStore, R: CryptoRngCore>(
+    shared: &fido_core::Shared<S, R>,
+    now: u64,
+) -> Option<PendingPrompt> {
+    let mut authenticator = lock(shared);
+    // The response is also held for the transport's `take_response`.
+    let _ = authenticator.tick(now);
+    let prompt = authenticator.pending()?.clone();
+    Some(PendingPrompt {
+        remaining: Duration::from_millis(prompt.deadline_ms.saturating_sub(now)),
+        status: status_of(&authenticator, now),
+        prompt,
+    })
+}
+
+/// [`FidoLink::resolve`] at a given time.
+fn resolve_at<S: FidoStore, R: CryptoRngCore>(
+    shared: &fido_core::Shared<S, R>,
+    prompt_id: u32,
+    answer: PromptAnswer,
+    now: u64,
+) -> Result<(), FidoError> {
+    let mut authenticator = lock(shared);
+    let decision = match answer {
+        PromptAnswer::Approve { account, pin } => {
+            // A stale or expired answer must neither cost a PIN retry nor
+            // open the unlock window.
+            let _ = authenticator.tick(now);
+            if authenticator.pending().map(|p| p.id) != Some(prompt_id) {
+                return Err(FidoError::NoSuchPrompt);
+            }
+            let pin_ok = match pin {
+                Some(pin) => {
+                    authenticator.verify_pin(&pin, now).map_err(pin_error)?;
+                    true
+                }
+                None => false,
+            };
+            Decision::Approve { account, pin_ok }
+        }
+        PromptAnswer::Deny => Decision::Deny,
+        PromptAnswer::Timeout => Decision::Timeout,
+    };
+    authenticator
+        .resolve(prompt_id, decision, now)
+        .map(|_| ())
+        .map_err(|error| match error {
+            ResolveError::NoSuchPrompt => FidoError::NoSuchPrompt,
+            ResolveError::PinRequired => FidoError::PinRequired,
+            ResolveError::NoSuchAccount => FidoError::NoSuchAccount,
+        })
+}
+
+/// The authenticator's own RNG, for the UI.
+struct LinkRng<S, R>(fido_core::Shared<S, R>);
+
+impl<S: FidoStore, R: CryptoRngCore> RngCore for LinkRng<S, R> {
+    fn next_u32(&mut self) -> u32 {
+        let mut bytes = [0; 4];
+        self.fill_bytes(&mut bytes);
+        u32::from_le_bytes(bytes)
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut bytes = [0; 8];
+        self.fill_bytes(&mut bytes);
+        u64::from_le_bytes(bytes)
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        lock(&self.0).fill_random(dest);
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+impl<S: FidoStore + 'static, R: CryptoRngCore + 'static> FidoLink for fido_core::Shared<S, R> {
+    fn pending_prompt(&mut self) -> Option<PendingPrompt> {
+        poll_at(self, now_ms())
+    }
+
+    fn resolve(&mut self, prompt_id: u32, answer: PromptAnswer) -> Result<(), FidoError> {
+        resolve_at(self, prompt_id, answer, now_ms())
+    }
+
+    fn status(&mut self) -> FidoStatus {
+        status_of(&lock(self), now_ms())
+    }
+
+    fn credentials_revision(&mut self) -> u64 {
+        lock(self).credentials().revision()
+    }
+
+    fn list_credentials(&mut self) -> Vec<PasskeyInfo> {
+        lock(self)
+            .list_credentials()
+            .into_iter()
+            .map(|record| PasskeyInfo {
+                credential_id: record.credential_id.clone(),
+                rp_id: record.rp_id.clone(),
+                user_name: record.user_name.clone(),
+                user_display_name: record.user_display_name.clone(),
+                source: record.source.clone(),
+                created_seq: record.created_seq,
+            })
+            .collect()
+    }
+
+    fn delete_credential(&mut self, credential_id: &[u8], pin: &str) -> Result<(), FidoError> {
+        let mut authenticator = lock(self);
+        let now = now_ms();
+        authenticator.verify_pin(pin, now).map_err(pin_error)?;
+        authenticator
+            .delete_device_credential(credential_id, now)
+            .map_err(|error| match error {
+                fido_core::authenticator::DeleteError::PinRequired => FidoError::PinRequired,
+                fido_core::authenticator::DeleteError::Store(e) => store_error(&e),
+            })
+    }
+
+    fn set_pin(&mut self, pin: &str) -> Result<(), FidoError> {
+        lock(self).set_pin(pin).map_err(pin_error)
+    }
+
+    fn change_pin(&mut self, current: &str, new: &str) -> Result<(), FidoError> {
+        lock(self)
+            .change_pin(current, new, now_ms())
+            .map_err(pin_error)
+    }
+
+    fn verify_pin(&mut self, pin: &str) -> Result<(), FidoError> {
+        lock(self).verify_pin(pin, now_ms()).map_err(pin_error)
+    }
+
+    fn lock_pin(&mut self) {
+        lock(self).lock_pin();
+    }
+
+    fn cancel_arm(&mut self) {
+        lock(self).disarm();
+    }
+
+    fn pin_rng(&mut self) -> Option<PinRng> {
+        Some(Rc::new(RefCell::new(LinkRng(self.clone()))))
+    }
+
+    fn factory_reset(&mut self) -> Result<(), FidoError> {
+        lock(self).factory_reset().map_err(|e| store_error(&e))
+    }
+
+    fn set_nfc_enabled(&mut self, enabled: bool) -> Result<(), FidoError> {
+        lock(self)
+            .set_nfc_enabled(enabled)
+            .map_err(|e| store_error(&e))
+    }
+
+    fn set_vault_passkeys(&mut self, items: &[VaultItem]) {
+        lock(self).set_vault_passkeys(vault_records(items));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support;
+#[cfg(test)]
+mod tests;

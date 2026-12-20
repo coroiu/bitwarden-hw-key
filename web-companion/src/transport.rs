@@ -35,6 +35,7 @@ use std::fmt;
 use std::sync::Once;
 use std::time::{Duration, Instant};
 
+use device_link::usb::{COMPOSITE_PID, ESPRESSIF_VID, USJ_PID};
 use device_link::{
     encode_chunks, encode_frame, DeviceDescriptor as LinkDeviceDescriptor,
     MessageType, SyncBegin, SyncEnd, SyncNack,
@@ -273,13 +274,11 @@ impl TransportProvider for EmulatorTransportProvider {
 // against an in-memory `tokio::io::duplex` stream standing in for a real
 // serial port.
 
-/// USB VID for Espressif Systems (assigned by usb.org).
-const ESPRESSIF_USB_VID: u16 = 0x303A;
-
-/// USB PID for the ESP32-S3's built-in USB-Serial/JTAG controller -- what
-/// the T-Embed CC1101 (and plain T-Embed) expose over their USB-C port. See
-/// `device_link`'s crate docs for the link this filters for.
-const USB_SERIAL_JTAG_PID: u16 = 0x1001;
+/// Interface numbers of the composite device's CDC-ACM function: 0 is the
+/// communication interface (what Linux and Windows report for its serial
+/// port), 1 the data interface (what macOS reports). The order is fixed by the
+/// firmware's `bhk_usb.c` descriptor.
+const COMPOSITE_CDC_INTERFACES: [u8; 2] = [0, 1];
 
 /// Baud rate passed to `tokio_serial::new`. USB-Serial/JTAG is a native USB
 /// virtual serial port -- there is no real baud negotiation over USB, but
@@ -357,12 +356,17 @@ fn crc32_of(blob: &[u8]) -> u32 {
 }
 
 /// Pure filter: narrows a raw serial-port enumeration (as returned by
-/// `tokio_serial::available_ports`) down to ports that look like an
-/// Espressif USB-Serial/JTAG controller (see `ESPRESSIF_USB_VID`/
-/// `USB_SERIAL_JTAG_PID`). Factored out of
-/// `UsbSerialTransportProvider::list_targets`/`connect` so it is
-/// unit-testable without any real hardware or OS-level port enumeration --
-/// see the `usb_serial` test submodule.
+/// `tokio_serial::available_ports`) down to the ports the sync protocol can be
+/// spoken on. Factored out of `UsbSerialTransportProvider::list_targets`/
+/// `connect` so it is unit-testable without any real hardware or OS-level port
+/// enumeration -- see the `usb_serial` test submodule.
+///
+/// The device shows up in one of two ways (see `device_link::usb`): as the
+/// ESP32-S3's built-in USB-Serial/JTAG controller, or as the composite
+/// CDC-ACM + FIDO HID device, of which only the CDC port is accepted.
+///
+/// macOS lists each port twice, as `/dev/cu.*` and `/dev/tty.*`; only the
+/// former is kept, so one board is one entry.
 ///
 /// The returned `DeviceDescriptor::id` is the OS port name (e.g.
 /// `/dev/cu.usbmodemXXXX`, `COM3`) -- the same string `connect` receives
@@ -370,20 +374,33 @@ fn crc32_of(blob: &[u8]) -> u32 {
 fn usb_serial_targets(ports: &[SerialPortInfo]) -> Vec<DeviceDescriptor> {
     ports
         .iter()
+        .filter(|port| !port.port_name.starts_with("/dev/tty."))
         .filter_map(|port| {
             let SerialPortType::UsbPort(usb) = &port.port_type else {
                 return None;
             };
-            if usb.vid != ESPRESSIF_USB_VID || usb.pid != USB_SERIAL_JTAG_PID {
+            if usb.vid != ESPRESSIF_VID {
                 return None;
             }
-            let name = usb
-                .product
-                .clone()
-                .unwrap_or_else(|| "T-Embed (USB Serial/JTAG)".to_string());
+            let fallback_name = match usb.pid {
+                USJ_PID => "T-Embed (USB Serial/JTAG)",
+                // An unknown interface number is accepted: the composite
+                // device has only the one serial port.
+                COMPOSITE_PID
+                    if usb
+                        .interface
+                        .is_none_or(|n| COMPOSITE_CDC_INTERFACES.contains(&n)) =>
+                {
+                    "T-Embed (USB)"
+                }
+                _ => return None,
+            };
             Some(DeviceDescriptor {
                 id: port.port_name.clone(),
-                name,
+                name: usb
+                    .product
+                    .clone()
+                    .unwrap_or_else(|| fallback_name.to_string()),
                 kind: DeviceKind::UsbSerial,
             })
         })
@@ -734,6 +751,7 @@ mod tests {
                 password: "hunter2".to_string(),
                 uri: Some("https://github.com".to_string()),
                 notes: None,
+                passkeys: Vec::new(),
             }],
         }
     }
@@ -832,53 +850,119 @@ mod tests {
             }
         }
 
-        #[test]
-        fn usb_serial_targets_includes_espressif_vid_pid_matches() {
-            let ports = vec![SerialPortInfo {
-                port_name: "/dev/cu.usbmodem1101".to_string(),
+        fn usb_port(port_name: &str, vid: u16, pid: u16, interface: Option<u8>) -> SerialPortInfo {
+            SerialPortInfo {
+                port_name: port_name.to_string(),
                 port_type: SerialPortType::UsbPort(UsbPortInfo {
-                    vid: ESPRESSIF_USB_VID,
-                    pid: USB_SERIAL_JTAG_PID,
+                    vid,
+                    pid,
                     serial_number: None,
-                    manufacturer: Some("Espressif".to_string()),
-                    product: Some("USB JTAG/serial debug unit".to_string()),
-                    #[cfg(any(target_os = "linux", target_os = "android"))]
-                    interface: None,
+                    manufacturer: None,
+                    product: None,
+                    interface,
                 }),
-            }];
+            }
+        }
+
+        fn target_ids(ports: &[SerialPortInfo]) -> Vec<String> {
+            usb_serial_targets(ports)
+                .into_iter()
+                .map(|d| d.id)
+                .collect()
+        }
+
+        #[test]
+        fn usb_serial_targets_includes_the_usb_serial_jtag_port() {
+            let ports = [usb_port(
+                "/dev/cu.usbmodem1101",
+                ESPRESSIF_VID,
+                USJ_PID,
+                None,
+            )];
 
             let targets = usb_serial_targets(&ports);
 
             assert_eq!(targets.len(), 1);
             assert_eq!(targets[0].id, "/dev/cu.usbmodem1101");
-            assert_eq!(targets[0].name, "USB JTAG/serial debug unit");
+            assert_eq!(targets[0].name, "T-Embed (USB Serial/JTAG)");
             assert_eq!(targets[0].kind, DeviceKind::UsbSerial);
         }
 
         #[test]
+        fn usb_serial_targets_includes_the_composite_cdc_port() {
+            // 1 is what macOS reports, 0 Linux/Windows.
+            for interface in [Some(0), Some(1), None] {
+                let ports = [usb_port("COM3", ESPRESSIF_VID, COMPOSITE_PID, interface)];
+
+                let targets = usb_serial_targets(&ports);
+
+                assert_eq!(targets.len(), 1, "interface {interface:?}");
+                assert_eq!(targets[0].name, "T-Embed (USB)");
+            }
+        }
+
+        #[test]
+        fn usb_serial_targets_excludes_other_composite_interfaces() {
+            let ports = [usb_port("COM4", ESPRESSIF_VID, COMPOSITE_PID, Some(2))];
+
+            assert!(usb_serial_targets(&ports).is_empty());
+        }
+
+        #[test]
+        fn usb_serial_targets_prefers_the_usb_product_string() {
+            let mut port = usb_port("COM3", ESPRESSIF_VID, COMPOSITE_PID, Some(0));
+            let SerialPortType::UsbPort(usb) = &mut port.port_type else {
+                unreachable!("usb_port builds a USB port");
+            };
+            usb.product = Some("Bitwarden Key".to_string());
+
+            assert_eq!(usb_serial_targets(&[port])[0].name, "Bitwarden Key");
+        }
+
+        #[test]
+        fn usb_serial_targets_drops_tty_duplicates() {
+            for pid in [USJ_PID, COMPOSITE_PID] {
+                let ports = [
+                    usb_port("/dev/cu.usbmodem1101", ESPRESSIF_VID, pid, Some(1)),
+                    usb_port("/dev/tty.usbmodem1101", ESPRESSIF_VID, pid, Some(1)),
+                ];
+
+                assert_eq!(
+                    target_ids(&ports),
+                    ["/dev/cu.usbmodem1101"],
+                    "pid {pid:#06x}"
+                );
+            }
+        }
+
+        #[test]
+        fn usb_serial_targets_keeps_linux_tty_nodes() {
+            let ports = [usb_port(
+                "/dev/ttyACM0",
+                ESPRESSIF_VID,
+                COMPOSITE_PID,
+                Some(0),
+            )];
+
+            assert_eq!(target_ids(&ports), ["/dev/ttyACM0"]);
+        }
+
+        #[test]
         fn usb_serial_targets_excludes_non_espressif_and_non_usb_ports() {
-            let ports = vec![
-                SerialPortInfo {
-                    port_name: "/dev/cu.usbserial-other".to_string(),
-                    port_type: SerialPortType::UsbPort(UsbPortInfo {
-                        vid: 0x1234,
-                        pid: 0x5678,
-                        serial_number: None,
-                        manufacturer: None,
-                        product: None,
-                        #[cfg(any(target_os = "linux", target_os = "android"))]
-                        interface: None,
-                    }),
-                },
+            let ports = [
+                usb_port("/dev/cu.usbserial-other", 0x1234, 0x5678, None),
+                // Right product IDs, wrong vendor.
+                usb_port("/dev/cu.usbmodem1", 0x1234, USJ_PID, None),
+                usb_port("/dev/cu.usbmodem2", 0x1234, COMPOSITE_PID, Some(1)),
+                // Right vendor, unknown product.
+                usb_port("/dev/cu.usbmodem3", ESPRESSIF_VID, 0x0002, None),
                 SerialPortInfo {
                     port_name: "/dev/cu.Bluetooth-Incoming-Port".to_string(),
                     port_type: SerialPortType::Unknown,
                 },
             ];
 
-            let targets = usb_serial_targets(&ports);
-
-            assert!(targets.is_empty());
+            assert!(usb_serial_targets(&ports).is_empty());
         }
 
         #[test]
@@ -1254,6 +1338,7 @@ mod tests {
                     password: format!("Sup3r-S3cr3t-P@ssw0rd-Number-{i}-XyzAbc123"),
                     uri: Some(format!("https://service-{i}.example.com/login")),
                     notes: Some("Some notes text to pad out the payload a bit more.".to_string()),
+                    passkeys: Vec::new(),
                 })
                 .collect();
             let request = SyncRequest { credentials };

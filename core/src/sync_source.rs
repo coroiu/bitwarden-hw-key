@@ -64,4 +64,10 @@ pub trait SyncSource {
     ///
     /// Returns `Self::Error` if the vault could not be fetched.
     fn sync(&mut self) -> Result<Vec<VaultItem>, Self::Error>;
+
+    /// Forgets the buffered vault ("Clear all items"): `sync` returns nothing
+    /// until a new push arrives. Without this, the next `sync` would put the
+    /// cleared items straight back. An implementation that also keeps its
+    /// buffer on disk must delete that too.
+    fn clear(&mut self);
 }

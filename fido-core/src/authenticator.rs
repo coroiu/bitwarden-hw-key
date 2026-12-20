@@ -25,6 +25,7 @@ use crate::credential_set::CredentialSet;
 use crate::get_assertion::{GetAssertion, Signing};
 use crate::info::{self, MAX_MSG_SIZE};
 use crate::make_credential::MakeCredential;
+use crate::params;
 use crate::pin::{DevicePin, PinError};
 use crate::rng;
 use crate::status::Status;
@@ -39,6 +40,8 @@ pub use local::DeleteError;
 
 /// How long the user has to answer a prompt.
 pub const PROMPT_TIMEOUT_MS: u64 = 30 * 1000;
+
+const NFC_KEY: &str = "nfc";
 
 const CMD_MAKE_CREDENTIAL: u8 = 0x01;
 const CMD_GET_ASSERTION: u8 = 0x02;
@@ -72,7 +75,8 @@ pub enum PromptKind {
     SignIn,
     /// Sign in with one of several passkeys; approving picks one.
     SignInPick,
-    /// The host asks which authenticator the user means.
+    /// The host asks which authenticator the user means, by
+    /// `authenticatorSelection` or a zero-length `pinUvAuthParam`.
     Selection,
 }
 
@@ -183,6 +187,8 @@ pub struct Authenticator<S, R> {
     arm: Option<Arm>,
     /// The response of the last resolved prompt, until its transport takes it.
     response: Option<(u32, Vec<u8>)>,
+    nfc_enabled: bool,
+    usb_mounted: bool,
 }
 
 fn status_response(status: Status) -> Vec<u8> {
@@ -193,7 +199,10 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
     /// Loads whatever `storage` holds, with no vault passkeys.
     pub fn new(storage: S, rng: R, now_ms: u64) -> Self {
         let pin = DevicePin::load(&storage, now_ms);
+        let nfc_enabled = storage.get(NFC_KEY).map_or(true, |v| v != [0]);
         Self {
+            nfc_enabled,
+            usb_mounted: false,
             credentials: CredentialSet::new(DeviceCredentialStore::open(storage)),
             pin,
             rng,
@@ -218,6 +227,11 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
     #[must_use]
     pub fn pin(&self) -> &DevicePin {
         &self.pin
+    }
+
+    /// Random bytes from the authenticator's RNG, for its UI.
+    pub fn fill_random(&mut self, dest: &mut [u8]) {
+        self.rng.fill_bytes(dest);
     }
 
     /// See [`DevicePin::set`].
@@ -245,6 +259,64 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         result
     }
 
+    /// See [`DevicePin::change`]. A failure drops any NFC approval waiting
+    /// for its tap.
+    ///
+    /// # Errors
+    ///
+    /// As [`DevicePin::change`].
+    pub fn change_pin(
+        &mut self,
+        current: &str,
+        new: &str,
+        now_ms: u64,
+    ) -> Result<(), PinError<S::Error>> {
+        let storage = self.credentials.device_mut().storage_mut();
+        let result = self
+            .pin
+            .change(storage, current, new, now_ms, &mut self.rng);
+        if result.is_err() {
+            self.arm = None;
+        }
+        result
+    }
+
+    /// The user's NFC setting; on unless switched off. The NFC transport
+    /// obeys it, the engine does not.
+    #[must_use]
+    pub fn nfc_enabled(&self) -> bool {
+        self.nfc_enabled
+    }
+
+    /// Persists the NFC setting. Switching off drops an approval waiting for
+    /// its tap.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure; the setting is then unchanged.
+    pub fn set_nfc_enabled(&mut self, enabled: bool) -> Result<(), StoreError<S::Error>> {
+        let storage = self.credentials.device_mut().storage_mut();
+        storage
+            .set(NFC_KEY, vec![u8::from(enabled)])
+            .map_err(StoreError::Storage)?;
+        self.nfc_enabled = enabled;
+        if !enabled {
+            self.arm = None;
+        }
+        Ok(())
+    }
+
+    /// Whether the USB transport last reported being mounted by a host.
+    #[must_use]
+    pub fn usb_mounted(&self) -> bool {
+        self.usb_mounted
+    }
+
+    /// For the USB transport to report its state.
+    pub fn set_usb_mounted(&mut self, mounted: bool) {
+        self.usb_mounted = mounted;
+    }
+
     /// Ends the PIN unlock window, for example on sleep. An NFC approval
     /// waiting for its tap is dropped too.
     pub fn lock_pin(&mut self) {
@@ -262,6 +334,18 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
     #[must_use]
     pub fn is_armed(&self, now_ms: u64) -> bool {
         self.arm.as_ref().is_some_and(|arm| arm.is_live(now_ms))
+    }
+
+    /// How long the approval still waits for the second NFC tap; 0 without
+    /// one.
+    #[must_use]
+    pub fn arm_remaining_ms(&self, now_ms: u64) -> u64 {
+        self.arm.as_ref().map_or(0, |arm| arm.remaining_ms(now_ms))
+    }
+
+    /// Withdraws an approval waiting for its tap.
+    pub fn disarm(&mut self) {
+        self.arm = None;
     }
 
     /// Hands the response of a resolved prompt to the transport that began it,
@@ -285,6 +369,18 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
             .unwrap_or_else(|status| Outcome::Done(status_response(status)))
     }
 
+    /// [`Authenticator::begin`] for an NFC reader that cannot poll: it cannot
+    /// be held, so [`NfcConsent::HeldTap`] gives way to the default two-tap.
+    pub(crate) fn begin_nfc_without_polling(&mut self, request: &[u8], now_ms: u64) -> Outcome {
+        let configured = self.nfc_consent;
+        if configured == NfcConsent::HeldTap {
+            self.nfc_consent = NfcConsent::default();
+        }
+        let outcome = self.begin(request, Transport::Nfc, now_ms);
+        self.nfc_consent = configured;
+        outcome
+    }
+
     fn dispatch(
         &mut self,
         request: &[u8],
@@ -301,23 +397,27 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         }
         let (&command, params) = request.split_first().ok_or(Status::InvalidLength)?;
         match command {
-            CMD_MAKE_CREDENTIAL => self.make_credential(params, transport, now_ms),
-            CMD_GET_ASSERTION => self.get_assertion(params, transport, now_ms),
+            CMD_MAKE_CREDENTIAL => {
+                if params::touch_probe(params, 0x08, 0x09)? {
+                    self.probe(transport, now_ms)
+                } else {
+                    self.make_credential(params, transport, now_ms)
+                }
+            }
+            CMD_GET_ASSERTION => {
+                if params::touch_probe(params, 0x06, 0x07)? {
+                    self.probe(transport, now_ms)
+                } else {
+                    self.get_assertion(params, transport, now_ms)
+                }
+            }
             CMD_GET_INFO => {
                 let body = info::get_info(self.pin.is_set()).map_err(|_| Status::Other)?;
                 let response = [&[Status::Ok.code()], body.as_slice()].concat();
                 Ok(Outcome::Done(response))
             }
             CMD_SELECTION if params.is_empty() => {
-                let ask = Ask {
-                    kind: PromptKind::Selection,
-                    rp_id: String::new(),
-                    user_name: None,
-                    user_display_name: None,
-                    accounts: Vec::new(),
-                    request: Request::Selection,
-                };
-                self.ask(ask, transport, now_ms)
+                self.select_authenticator(Request::Selection, transport, now_ms)
             }
             CMD_SELECTION => Err(Status::InvalidLength),
             // Reset is only offered on the device, and the account is picked
@@ -325,6 +425,42 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
             CMD_RESET | CMD_GET_NEXT_ASSERTION => Err(Status::NotAllowed),
             _ => Err(Status::InvalidCommand),
         }
+    }
+
+    /// A zero-length `pinUvAuthParam`: the host wants a touch, then to hear
+    /// whether there is a PIN. Nothing is created or signed. Over NFC the tap
+    /// is the touch; a two-tap prompt here would answer the request the host
+    /// sends next with "busy".
+    fn probe(&mut self, transport: Transport, now_ms: u64) -> Result<Outcome, Status> {
+        match transport {
+            Transport::Usb => self.select_authenticator(Request::Probe, transport, now_ms),
+            Transport::Nfc => Err(self.probe_status()),
+        }
+    }
+
+    fn probe_status(&self) -> Status {
+        if self.pin.is_set() {
+            Status::PinInvalid
+        } else {
+            Status::PinNotSet
+        }
+    }
+
+    fn select_authenticator(
+        &mut self,
+        request: Request,
+        transport: Transport,
+        now_ms: u64,
+    ) -> Result<Outcome, Status> {
+        let ask = Ask {
+            kind: PromptKind::Selection,
+            rp_id: String::new(),
+            user_name: None,
+            user_display_name: None,
+            accounts: Vec::new(),
+            request,
+        };
+        self.ask(ask, transport, now_ms)
     }
 
     fn make_credential(
@@ -528,7 +664,7 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
                         .get(account.unwrap_or(0))
                         .ok_or(ResolveError::NoSuchAccount)?
                         .clone(),
-                    Request::Selection => Vec::new(),
+                    Request::Selection | Request::Probe => Vec::new(),
                 };
                 let verifies = !matches!(
                     pending.prompt.kind,
@@ -594,6 +730,7 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
                 self.sign_assertion(&request, account, kind == PromptKind::SignInPick)
             }
             (_, Request::Selection) => Ok(status_response(Status::Ok)),
+            (_, Request::Probe) => Err(self.probe_status()),
         };
         response.unwrap_or_else(status_response)
     }

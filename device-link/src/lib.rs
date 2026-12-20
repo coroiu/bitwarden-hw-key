@@ -39,6 +39,7 @@
 //!         password: "hunter2".into(),
 //!         uri: Some("https://github.com".into()),
 //!         notes: None,
+//!         passkeys: Vec::new(),
 //!     }],
 //! };
 //! let blob = message::to_cbor(&request).unwrap();
@@ -89,7 +90,7 @@ pub use message::{
 // re-exporting anything from `bhk-core` -- see `message::WireIntent`'s doc
 // comment and `Cargo.toml` for why this crate has no `bhk-core` dependency
 // at all.
-pub use push_protocol::{Credential, SyncRequest, SyncResponse};
+pub use push_protocol::{Credential, Passkey, SyncRequest, SyncResponse};
 
 /// Whole-blob CRC32 (CRC-32/ISO-HDLC), for producing/verifying
 /// [`message::SyncEnd::crc32_of_whole_blob`]. Distinct from `frame`'s own

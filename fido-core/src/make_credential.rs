@@ -49,8 +49,8 @@ fn offers_es256(params: &Value) -> Result<bool, Status> {
 impl MakeCredential {
     /// Parses the CBOR parameters that follow the command byte.
     ///
-    /// Extensions and `pinUvAuthParam` are ignored: there are none, and there
-    /// is no `clientPin`.
+    /// Extensions are ignored: there are none. `pinUvAuthParam` is screened
+    /// before this, by [`params::touch_probe`].
     pub(crate) fn parse(params: &[u8]) -> Result<Self, Status> {
         let value = params::decode(params)?;
         let request = as_map(&value)?;

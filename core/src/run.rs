@@ -117,6 +117,8 @@
 use std::time::Duration;
 
 use crate::app::App;
+use crate::fido::{FidoLink, PendingPrompt, PromptAnswer};
+use crate::fido_request_view::{fido_request_screen, tap_again_screen, InputGuard};
 use crate::platform::{Clock, DisplayPower, DisplaySurface, HidLinkState, InputSource, KeyboardOutput, Platform, PowerControl, Storage};
 use crate::sync_source::SyncSource;
 use crate::vault_persistence;
@@ -256,6 +258,78 @@ impl FrameTiming {
     }
 }
 
+/// What the security key has put above the user's screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Interrupt {
+    /// The request screen of this prompt.
+    Request(u32),
+    /// An NFC approval waits for its tap.
+    TapAgain,
+}
+
+/// Makes the interrupt screen match the security key: its pending prompt, else
+/// an NFC approval waiting for its tap, else nothing. Returns whether the
+/// screen changed.
+fn show_interrupt(
+    app: &mut App,
+    fido: &mut impl FidoLink,
+    pending: Option<&PendingPrompt>,
+    shown: &mut Option<Interrupt>,
+) -> bool {
+    let mut arm_remaining = Duration::ZERO;
+    let wanted = match pending {
+        Some(pending) => Some(Interrupt::Request(pending.prompt.id)),
+        None => {
+            let status = fido.status();
+            arm_remaining = status.nfc_arm_remaining;
+            status.nfc_armed.then_some(Interrupt::TapAgain)
+        }
+    };
+    if wanted == *shown {
+        if let Some(pending) = pending {
+            app.update_prompt(pending);
+        }
+        return false;
+    }
+    match (wanted, pending) {
+        (_, Some(pending)) => app.present_interrupt(fido_request_screen(pending, fido.pin_rng())),
+        (Some(_), None) => app.present_interrupt(tap_again_screen(arm_remaining)),
+        (None, None) => app.dismiss_interrupt(),
+    }
+    *shown = wanted;
+    true
+}
+
+/// Carries out what widgets asked of the security key and hands each outcome
+/// back to the widget on top. An outcome may lead to another request.
+pub(crate) fn serve_security_key(fido: &mut impl FidoLink, app: &mut App) {
+    loop {
+        let requests = app.take_pin_requests();
+        let answers = app.take_answers();
+        let disarm = app.take_disarm();
+        if requests.is_empty() && answers.is_empty() && !disarm {
+            return;
+        }
+        if disarm {
+            fido.cancel_arm();
+        }
+        for request in requests {
+            let result = fido.apply_pin(&request);
+            app.deliver_fido_result(result.as_ref().map(|&()| ()));
+        }
+        for (prompt_id, answer) in answers {
+            let approving = matches!(answer, PromptAnswer::Approve { .. });
+            let result = fido.resolve(prompt_id, answer);
+            if let Err(error) = &result {
+                log::warn!("security key answer not applied: {error}");
+            }
+            if approving {
+                app.deliver_fido_result(result.as_ref().map(|&()| ()));
+            }
+        }
+    }
+}
+
 /// Runs the app loop against `platform` until `should_continue` returns
 /// `false`. `frame_budget` is the target time per iteration (input poll +
 /// app step + render + flush); if an iteration finishes early, the
@@ -341,8 +415,8 @@ impl FrameTiming {
 /// Every iteration, after the vault-persist-on-change check below, `run`
 /// checks `App::take_vault_clear_requested()` (set by the Settings
 /// screen's destructive "Clear everything" confirm) and, only on `true`,
-/// calls `App::clear_vault(platform.vault_storage())` — which wipes both
-/// the in-RAM `VaultStore` and the persisted blob (`crate::
+/// calls `App::clear_vault(sync, platform.vault_storage())` — which wipes
+/// the sync source's buffer, the in-RAM `VaultStore` and the persisted blob (`crate::
 /// vault_persistence::clear_all`). A core widget can't do this itself
 /// (core is platform-free, no `Storage` access), hence the flag — mirrors
 /// the settings-dirty seam immediately above it. A clear failure is
@@ -398,11 +472,47 @@ pub fn run<P: Platform, S: SyncSource>(
     // doesn't re-fire it every subsequent iteration once eligible -- see
     // the module doc's "Deep sleep" section.
     let mut deep_sleep_triggered = false;
+    let mut shown: Option<Interrupt> = None;
+    let mut input_guard = InputGuard::default();
+
+    platform.fido().set_vault_passkeys(&app.vault_items());
 
     while should_continue() {
         let frame_start = platform.clock().now();
 
-        let intents = platform.input().poll();
+        let mut intents = platform.input().poll();
+
+        // Security key requests come before input: whatever was pressed in
+        // the iteration that changes the screen was aimed at the old one.
+        let pending = platform.fido().pending_prompt();
+        let was_shown = shown;
+        if show_interrupt(app, platform.fido(), pending.as_ref(), &mut shown) {
+            input_guard.arm();
+        }
+        let guarded = input_guard.blocks(frame_start);
+        if guarded {
+            intents.clear();
+        }
+        // Unknown, not up, while input is not reaching the screen: a hold must
+        // never see a release that did not happen.
+        let button_held = (!guarded && power_state == PowerState::Active)
+            .then(|| platform.input().button_held());
+        app.set_button_held(button_held);
+        // A held button is the user being here.
+        if button_held == Some(true) {
+            last_input = frame_start;
+        }
+        if shown.is_some() || was_shown.is_some() {
+            last_input = frame_start;
+        }
+        // Unlike a sync, a new request for the user wakes the display.
+        if shown.is_some() && shown != was_shown && power_state == PowerState::Asleep {
+            match platform.display().set_power(DisplayPower::On) {
+                Ok(()) => power_errors.on_ok(),
+                Err(error) => power_errors.on_err(&error),
+            }
+            power_state = PowerState::Active;
+        }
 
         // Published every iteration, asleep or not, and before this
         // iteration's own input is dispatched below (bead
@@ -429,6 +539,12 @@ pub fn run<P: Platform, S: SyncSource>(
         let deep_sleep_timeout = if idle_power_enabled { deep_sleep_timeout } else { None };
 
         if intents.is_empty() {
+            // Never sleeps while a request is waiting, nor before a changed
+            // screen is flushed: asleep, nothing flushes, and the input guard
+            // would drop the input that wakes the display.
+            let may_sleep = shown.is_none() && !input_guard.awaits_flush();
+            let idle_timeout = idle_timeout.filter(|_| may_sleep);
+            let deep_sleep_timeout = deep_sleep_timeout.filter(|_| may_sleep);
             if let Some(idle_timeout) = idle_timeout {
                 if power_state == PowerState::Active && frame_start.saturating_duration_since(last_input) >= idle_timeout {
                     match platform.display().set_power(DisplayPower::Off) {
@@ -436,6 +552,9 @@ pub fn run<P: Platform, S: SyncSource>(
                         Err(error) => power_errors.on_err(&error),
                     }
                     power_state = PowerState::Asleep;
+                    // The PIN unlock window ends with the screen.
+                    platform.fido().lock_pin();
+                    app.sleep();
                 }
             }
 
@@ -483,6 +602,8 @@ pub fn run<P: Platform, S: SyncSource>(
                     // above): the wake-triggering intent is never forwarded
                     // to `app.handle_input`, so it can never itself produce
                     // output.
+                    serve_security_key(platform.fido(), app);
+
                     for request in app.take_output() {
                         if platform.keyboard().type_text(request) {
                             keyboard_errors.on_ok();
@@ -517,9 +638,11 @@ pub fn run<P: Platform, S: SyncSource>(
         // (a sync landing while blanked must still be saved, even though
         // it isn't rendered until the next wake).
         if app.step(sync) {
-            if let Err(error) = vault_persistence::save(platform.vault_storage(), &app.vault_items()) {
+            let items = app.vault_items();
+            if let Err(error) = vault_persistence::save(platform.vault_storage(), &items) {
                 log::warn!("failed to persist synced vault to storage: {error:?}");
             }
+            platform.fido().set_vault_passkeys(&items);
         }
 
         // Bead ai-bitwarden-hw-key-gty.15: the Settings screen's "Clear
@@ -528,10 +651,24 @@ pub fn run<P: Platform, S: SyncSource>(
         // see this function's doc comment ("Clear-all-items") and
         // `App::clear_vault`'s doc comment.
         if app.take_vault_clear_requested() {
-            if let Err(error) = app.clear_vault(platform.vault_storage()) {
+            if let Err(error) = app.clear_vault(sync, platform.vault_storage()) {
                 log::warn!("failed to clear persisted vault from storage: {error:?}");
             }
+            // Vault passkeys go with the vault; device passkeys stay (see the
+            // isolation rule in `crate::fido`).
+            platform.fido().set_vault_passkeys(&app.vault_items());
         }
+
+        // After input, so that a screen just pushed starts from the truth.
+        if app.wants_fido_status() {
+            let status = platform.fido().status();
+            app.deliver_fido_status(&status, frame_start);
+        }
+
+        app.refresh_passkeys(platform.fido());
+        app.tick(frame_start);
+        // Time alone can answer a request.
+        serve_security_key(platform.fido(), app);
 
         // Blanked while `Asleep`: skip render+flush entirely rather than
         // rendering into a framebuffer nothing will show. `app.dirty()`
@@ -542,6 +679,7 @@ pub fn run<P: Platform, S: SyncSource>(
             #[cfg(feature = "frame-timing")]
             let render_start = platform.clock().now();
 
+            let region = app.flush_region();
             let framebuffer = app.render();
 
             #[cfg(feature = "frame-timing")]
@@ -556,9 +694,23 @@ pub fn run<P: Platform, S: SyncSource>(
             // either: `FlushErrorTracker` makes a persistent failure
             // visible over serial (rate-limited) instead of looking like
             // an inexplicable frozen screen (bead ai-bitwarden-hw-key-mqk).
-            match platform.display().flush(framebuffer) {
-                Ok(()) => flush_errors.on_ok(),
-                Err(error) => flush_errors.on_err(&error),
+            let result = match region {
+                Some(region) => platform.display().flush_region(framebuffer, region),
+                None => platform.display().flush(framebuffer),
+            };
+            match result {
+                Ok(()) => {
+                    flush_errors.on_ok();
+                    input_guard.flushed(platform.clock().now());
+                }
+                Err(error) => {
+                    flush_errors.on_err(&error);
+                    // A lost region would stay stale: send everything next.
+                    // So would a new screen that input still waits for.
+                    if region.is_some() || input_guard.awaits_flush() {
+                        app.mark_dirty();
+                    }
+                }
             }
 
             #[cfg(feature = "frame-timing")]
@@ -581,6 +733,12 @@ pub fn run<P: Platform, S: SyncSource>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fido::NoFido;
+
+    /// `NoFido` is zero-sized, so leaking one per call allocates nothing.
+    fn no_fido() -> &'static mut NoFido {
+        Box::leak(Box::new(NoFido))
+    }
     use crate::power::IdlePowerSetting;
     use crate::input::NavIntent;
     use crate::platform::FrameBuffer565;
@@ -754,6 +912,7 @@ mod tests {
         type Keyboard = RecordingKeyboard;
         type Power = RecordingPower;
         type VaultStorage = StubStorage;
+        type Fido = NoFido;
 
         fn display(&mut self) -> &mut Self::Display {
             &mut self.display
@@ -769,6 +928,9 @@ mod tests {
         }
         fn storage(&mut self) -> &mut Self::Storage {
             &mut self.storage
+        }
+        fn fido(&mut self) -> &mut Self::Fido {
+            no_fido()
         }
         fn power(&mut self) -> &mut Self::Power {
             &mut self.power
@@ -803,6 +965,7 @@ mod tests {
         type Keyboard = RecordingKeyboard;
         type Power = RecordingPower;
         type VaultStorage = StubStorage;
+        type Fido = NoFido;
 
         fn display(&mut self) -> &mut Self::Display {
             &mut self.display
@@ -822,6 +985,9 @@ mod tests {
         fn vault_storage(&mut self) -> &mut Self::VaultStorage {
             &mut self.storage
         }
+        fn fido(&mut self) -> &mut Self::Fido {
+            no_fido()
+        }
         fn power(&mut self) -> &mut Self::Power {
             &mut self.power
         }
@@ -829,6 +995,8 @@ mod tests {
 
     struct EmptySyncSource;
     impl SyncSource for EmptySyncSource {
+        fn clear(&mut self) {}
+
         type Error = Infallible;
         fn sync(&mut self) -> Result<Vec<VaultItem>, Self::Error> {
             Ok(Vec::new())
@@ -844,6 +1012,10 @@ mod tests {
     /// helper.
     struct FixedSyncSource(Vec<VaultItem>);
     impl SyncSource for FixedSyncSource {
+        fn clear(&mut self) {
+            self.0.clear();
+        }
+
         type Error = Infallible;
         fn sync(&mut self) -> Result<Vec<VaultItem>, Self::Error> {
             Ok(self.0.clone())
@@ -859,6 +1031,10 @@ mod tests {
     /// the display.
     struct ScriptedSyncSource(std::collections::VecDeque<Vec<VaultItem>>);
     impl SyncSource for ScriptedSyncSource {
+        fn clear(&mut self) {
+            self.0.clear();
+        }
+
         type Error = Infallible;
         fn sync(&mut self) -> Result<Vec<VaultItem>, Self::Error> {
             let next = if self.0.len() > 1 { self.0.pop_front() } else { self.0.front().cloned() };
@@ -885,8 +1061,8 @@ mod tests {
             power: RecordingPower::new(false),
         };
         let items = vec![
-            VaultItem { id: Uuid::new_v4(), name: "a".into(), username: "a".into(), password: String::new(), uri: None, notes: None },
-            VaultItem { id: Uuid::new_v4(), name: "b".into(), username: "b".into(), password: String::new(), uri: None, notes: None },
+            VaultItem { id: Uuid::new_v4(), name: "a".into(), username: "a".into(), password: String::new(), uri: None, notes: None, passkeys: Vec::new() },
+            VaultItem { id: Uuid::new_v4(), name: "b".into(), username: "b".into(), password: String::new(), uri: None, notes: None, passkeys: Vec::new() },
         ];
         let mut app = App::new(320, 170, items);
         let mut sync = EmptySyncSource;
@@ -942,8 +1118,8 @@ mod tests {
             power: RecordingPower::new(false),
         };
         let items = vec![
-            VaultItem { id: Uuid::new_v4(), name: "a".into(), username: "a".into(), password: String::new(), uri: None, notes: None },
-            VaultItem { id: Uuid::new_v4(), name: "b".into(), username: "b".into(), password: String::new(), uri: None, notes: None },
+            VaultItem { id: Uuid::new_v4(), name: "a".into(), username: "a".into(), password: String::new(), uri: None, notes: None, passkeys: Vec::new() },
+            VaultItem { id: Uuid::new_v4(), name: "b".into(), username: "b".into(), password: String::new(), uri: None, notes: None, passkeys: Vec::new() },
         ];
         let mut app = App::new(320, 170, items);
         let mut sync = EmptySyncSource;
@@ -1031,6 +1207,7 @@ mod tests {
         type Keyboard = RecordingKeyboard;
         type Power = RecordingPower;
         type VaultStorage = StubStorage;
+        type Fido = NoFido;
 
         fn display(&mut self) -> &mut Self::Display {
             &mut self.display
@@ -1049,6 +1226,9 @@ mod tests {
         }
         fn vault_storage(&mut self) -> &mut Self::VaultStorage {
             &mut self.storage
+        }
+        fn fido(&mut self) -> &mut Self::Fido {
+            no_fido()
         }
         fn power(&mut self) -> &mut Self::Power {
             &mut self.power
@@ -1144,8 +1324,8 @@ mod tests {
     fn waking_input_is_swallowed_but_the_next_input_reaches_the_app() {
         let idle_timeout = Duration::from_secs(120);
         let items = vec![
-            VaultItem { id: Uuid::new_v4(), name: "a".into(), username: "a".into(), password: String::new(), uri: None, notes: None },
-            VaultItem { id: Uuid::new_v4(), name: "b".into(), username: "b".into(), password: String::new(), uri: None, notes: None },
+            VaultItem { id: Uuid::new_v4(), name: "a".into(), username: "a".into(), password: String::new(), uri: None, notes: None, passkeys: Vec::new() },
+            VaultItem { id: Uuid::new_v4(), name: "b".into(), username: "b".into(), password: String::new(), uri: None, notes: None, passkeys: Vec::new() },
         ];
 
         // Iteration 1: no input (fresh render). Iteration 2: no input, but
@@ -1230,7 +1410,7 @@ mod tests {
         // No input, ever -- only the sync source changes.
         let RecordingSetup { mut platform, clock, power_calls, flush_count, keyboard_calls: _, power: _ } = recording_platform(vec![Vec::new(); 4]);
         let mut app = App::new(320, 170, Vec::new());
-        let item = VaultItem { id: Uuid::new_v4(), name: "a".into(), username: "a".into(), password: String::new(), uri: None, notes: None };
+        let item = VaultItem { id: Uuid::new_v4(), name: "a".into(), username: "a".into(), password: String::new(), uri: None, notes: None, passkeys: Vec::new() };
         // Iteration 1: unchanged (empty -> empty). Iteration 2: still
         // unchanged, but the clock jumps past the timeout first -> Off.
         // Iteration 3+: the vault gains an item -> `App::step` marks
@@ -1371,6 +1551,7 @@ mod tests {
         type Keyboard = SettableLinkKeyboard;
         type Power = RecordingPower;
         type VaultStorage = StubStorage;
+        type Fido = NoFido;
 
         fn display(&mut self) -> &mut Self::Display {
             &mut self.display
@@ -1389,6 +1570,9 @@ mod tests {
         }
         fn vault_storage(&mut self) -> &mut Self::VaultStorage {
             &mut self.storage
+        }
+        fn fido(&mut self) -> &mut Self::Fido {
+            no_fido()
         }
         fn power(&mut self) -> &mut Self::Power {
             &mut self.power
@@ -1473,6 +1657,7 @@ mod tests {
         type Keyboard = SettableLinkKeyboard;
         type Power = RecordingPower;
         type VaultStorage = StubStorage;
+        type Fido = NoFido;
 
         fn display(&mut self) -> &mut Self::Display {
             &mut self.display
@@ -1491,6 +1676,9 @@ mod tests {
         }
         fn vault_storage(&mut self) -> &mut Self::VaultStorage {
             &mut self.storage
+        }
+        fn fido(&mut self) -> &mut Self::Fido {
+            no_fido()
         }
         fn power(&mut self) -> &mut Self::Power {
             &mut self.power
@@ -1714,6 +1902,7 @@ mod tests {
         type Keyboard = RecordingKeyboard;
         type Power = RecordingPower;
         type VaultStorage = RecordingStorage;
+        type Fido = NoFido;
 
         fn display(&mut self) -> &mut Self::Display {
             &mut self.display
@@ -1733,6 +1922,9 @@ mod tests {
         fn vault_storage(&mut self) -> &mut Self::VaultStorage {
             &mut self.storage
         }
+        fn fido(&mut self) -> &mut Self::Fido {
+            no_fido()
+        }
         fn power(&mut self) -> &mut Self::Power {
             &mut self.power
         }
@@ -1750,7 +1942,7 @@ mod tests {
             power: RecordingPower::new(false),
         };
         let mut app = App::new(320, 170, Vec::new());
-        let item = VaultItem { id: Uuid::new_v4(), name: "GitHub".into(), username: "octocat".into(), password: "s3cr3t".into(), uri: None, notes: None };
+        let item = VaultItem { id: Uuid::new_v4(), name: "GitHub".into(), username: "octocat".into(), password: "s3cr3t".into(), uri: None, notes: None, passkeys: Vec::new() };
         // Iteration 1: still empty (matches `App::new`'s initial empty
         // store) -- no items change. Iteration 2: a real item lands.
         let mut sync = ScriptedSyncSource(std::collections::VecDeque::from(vec![Vec::new(), vec![item.clone()]]));
@@ -1769,7 +1961,7 @@ mod tests {
     #[test]
     fn run_never_writes_to_storage_when_the_synced_item_set_never_changes() {
         let storage = RecordingStorage::default();
-        let item = VaultItem { id: Uuid::new_v4(), name: "GitHub".into(), username: "octocat".into(), password: "s3cr3t".into(), uri: None, notes: None };
+        let item = VaultItem { id: Uuid::new_v4(), name: "GitHub".into(), username: "octocat".into(), password: "s3cr3t".into(), uri: None, notes: None, passkeys: Vec::new() };
         let mut platform = RecordingStoragePlatform {
             display: StubDisplay { flush_count: Rc::new(RefCell::new(0)) },
             input: QueuedInput(vec![Vec::new(); 5]),
@@ -1809,7 +2001,7 @@ mod tests {
     fn run_live_reads_the_idle_power_setting_and_disables_the_screensaver_the_moment_its_toggled_off() {
         let idle_timeout = Duration::from_secs(120);
         let RecordingSetup { mut platform, clock, power_calls, flush_count: _, keyboard_calls: _, power: _ } = recording_platform(vec![
-            vec![NavIntent::Next, NavIntent::Next], // Home: Vault -> Pair device -> Settings
+            vec![NavIntent::Next; 3],                // Home -> Settings
             vec![NavIntent::Activate],              // push Settings (Screen sleep default-focused)
             vec![NavIntent::Activate],              // toggle Screen sleep OFF
             Vec::new(),
@@ -1844,7 +2036,7 @@ mod tests {
         let mut platform = RecordingStoragePlatform {
             display: StubDisplay { flush_count: Rc::new(RefCell::new(0)) },
             input: QueuedInput(vec![
-                vec![NavIntent::Next, NavIntent::Next], // Home -> Settings
+                vec![NavIntent::Next; 3],                // Home -> Settings
                 vec![NavIntent::Activate],              // push Settings
                 vec![NavIntent::Activate],              // toggle Screen sleep (row 0, default-focused)
             ]),
@@ -1895,7 +2087,7 @@ mod tests {
     #[test]
     fn run_clears_the_in_ram_store_and_the_persisted_vault_when_the_settings_confirm_requests_it() {
         let mut storage = RecordingStorage::default();
-        let item = VaultItem { id: Uuid::new_v4(), name: "GitHub".into(), username: "octocat".into(), password: "s3cr3t".into(), uri: None, notes: None };
+        let item = VaultItem { id: Uuid::new_v4(), name: "GitHub".into(), username: "octocat".into(), password: "s3cr3t".into(), uri: None, notes: None, passkeys: Vec::new() };
         // Seeded as if a previous boot had already persisted it -- proves
         // `run` actually REMOVES the key (via `App::clear_vault` ->
         // `vault_persistence::clear_all`), not just leaves the in-RAM
@@ -1905,7 +2097,7 @@ mod tests {
         let mut platform = RecordingStoragePlatform {
             display: StubDisplay { flush_count: Rc::new(RefCell::new(0)) },
             input: QueuedInput(vec![
-                vec![NavIntent::Next, NavIntent::Next], // Home -> Settings
+                vec![NavIntent::Next; 3],                // Home -> Settings
                 vec![NavIntent::Activate],              // push Settings
                 vec![NavIntent::Next],                  // Screen sleep -> Clear all items
                 vec![NavIntent::Activate],              // push confirm (Cancel default-focused)
@@ -1923,7 +2115,8 @@ mod tests {
         let mut iterations = 0;
         run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, None, || {
             iterations += 1;
-            iterations <= 6
+            // Well past the confirm: the source must not replay the vault.
+            iterations <= 20
         });
 
         assert_eq!(app.vault_items().len(), 0, "the in-RAM store must be emptied");
@@ -1934,13 +2127,13 @@ mod tests {
     #[test]
     fn run_does_not_clear_the_vault_when_the_settings_confirm_is_cancelled() {
         let mut storage = RecordingStorage::default();
-        let item = VaultItem { id: Uuid::new_v4(), name: "GitHub".into(), username: "octocat".into(), password: "s3cr3t".into(), uri: None, notes: None };
+        let item = VaultItem { id: Uuid::new_v4(), name: "GitHub".into(), username: "octocat".into(), password: "s3cr3t".into(), uri: None, notes: None, passkeys: Vec::new() };
         vault_persistence::save(&mut storage, std::slice::from_ref(&item)).unwrap();
 
         let mut platform = RecordingStoragePlatform {
             display: StubDisplay { flush_count: Rc::new(RefCell::new(0)) },
             input: QueuedInput(vec![
-                vec![NavIntent::Next, NavIntent::Next], // Home -> Settings
+                vec![NavIntent::Next; 3],                // Home -> Settings
                 vec![NavIntent::Activate],              // push Settings
                 vec![NavIntent::Next],                  // Screen sleep -> Clear all items
                 vec![NavIntent::Activate],              // push confirm (Cancel default-focused)

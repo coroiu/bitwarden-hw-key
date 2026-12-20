@@ -11,15 +11,17 @@
 //! before the push — no explicit save/restore step needed.
 
 use std::convert::Infallible;
+use std::time::Instant;
 
 use embedded_graphics::draw_target::DrawTarget;
-use embedded_graphics::geometry::OriginDimensions;
+use embedded_graphics::geometry::{OriginDimensions, Size};
 
 use super::chrome::compute_chrome;
 use super::framebuffer::FrameBuffer565;
-use super::screen::Screen;
+use super::screen::{Redraw, Screen};
 use super::theme::palette;
 use super::widget::Action;
+use crate::fido::{FidoError, FidoStatus, PendingPrompt, PinRequest, PromptAnswer};
 use crate::input::NavIntent;
 use crate::platform::OutputRequest;
 
@@ -31,6 +33,12 @@ pub struct Navigator {
     /// by [`Navigator::take_output`]; `App::handle_input` is the caller
     /// that does so, folding this into its own pending-output buffer.
     pending_output: Vec<OutputRequest>,
+    pending_answers: Vec<(u32, PromptAnswer)>,
+    pending_pin: Vec<PinRequest>,
+    pending_disarm: bool,
+    /// The stack depth below the interrupt screen, while one is shown.
+    interrupt_floor: Option<usize>,
+    test_build: bool,
 }
 
 impl Navigator {
@@ -39,7 +47,15 @@ impl Navigator {
     #[must_use]
     pub fn new(mut root: Screen) -> Self {
         root.initialize_focus();
-        Self { stack: vec![root], pending_output: Vec::new() }
+        Self {
+            stack: vec![root],
+            pending_output: Vec::new(),
+            pending_answers: Vec::new(),
+            pending_pin: Vec::new(),
+            pending_disarm: false,
+            interrupt_floor: None,
+            test_build: false,
+        }
     }
 
     /// The currently visible screen.
@@ -71,10 +87,30 @@ impl Navigator {
         self.stack.push(screen);
     }
 
-    /// Pops the current screen, unless it's the root. Returns whether a
-    /// pop happened.
+    /// Pushes `screen` above everything as an interrupt, replacing one that is
+    /// already shown. Only [`Navigator::dismiss_interrupt`] removes it:
+    /// neither `Back` nor `Action::PopView` can.
+    pub fn push_interrupt(&mut self, screen: Screen) {
+        self.dismiss_interrupt();
+        self.interrupt_floor = Some(self.stack.len());
+        self.push(screen);
+    }
+
+    /// Removes the interrupt screen and whatever it pushed, leaving the stack
+    /// as it was before. Returns whether there was one.
+    pub fn dismiss_interrupt(&mut self) -> bool {
+        let Some(floor) = self.interrupt_floor.take() else {
+            return false;
+        };
+        self.stack.truncate(floor);
+        true
+    }
+
+    /// Pops the current screen, unless it's the root or the interrupt.
+    /// Returns whether a pop happened.
     pub fn pop(&mut self) -> bool {
-        if self.stack.len() > 1 {
+        let floor = self.interrupt_floor.map_or(1, |floor| floor + 1);
+        if self.stack.len() > floor {
             self.stack.pop();
             true
         } else {
@@ -85,12 +121,19 @@ impl Navigator {
     fn apply_action(&mut self, action: Action) {
         match action {
             Action::PushView(builder) => self.push(builder()),
+            Action::ReplaceView(builder) => {
+                self.pop();
+                self.push(builder());
+            }
             Action::PopView | Action::Back => {
                 self.pop();
             }
             // Not a stack op: forwarded into `pending_output` rather than
             // consumed as navigation. See `Navigator::take_output`.
             Action::Emit(request) => self.pending_output.push(request),
+            Action::Answer { prompt_id, answer } => self.pending_answers.push((prompt_id, answer)),
+            Action::Pin(request) => self.pending_pin.push(request),
+            Action::Disarm => self.pending_disarm = true,
             Action::None => {}
         }
     }
@@ -104,6 +147,57 @@ impl Navigator {
     /// intents).
     pub fn take_output(&mut self) -> Vec<OutputRequest> {
         std::mem::take(&mut self.pending_output)
+    }
+
+    /// Drains the security key answers the user gave since the last call.
+    pub fn take_answers(&mut self) -> Vec<(u32, PromptAnswer)> {
+        std::mem::take(&mut self.pending_answers)
+    }
+
+    /// Drains the PIN operations widgets asked for since the last call.
+    pub fn take_pin_requests(&mut self) -> Vec<PinRequest> {
+        std::mem::take(&mut self.pending_pin)
+    }
+
+    /// Whether the user withdrew an NFC approval since the last call.
+    pub fn take_disarm(&mut self) -> bool {
+        std::mem::take(&mut self.pending_disarm)
+    }
+
+    /// Tells every screen that the display is going to sleep.
+    pub fn sleep(&mut self) {
+        for screen in &mut self.stack {
+            screen.sleep();
+        }
+    }
+
+    /// Whether the screen on top wants [`Navigator::fido_status`].
+    #[must_use]
+    pub fn wants_fido_status(&self) -> bool {
+        self.current().wants_fido_status()
+    }
+
+    /// See [`Widget::on_fido_status`](super::widget::Widget::on_fido_status).
+    pub fn fido_status(&mut self, status: &FidoStatus, now: Instant) -> bool {
+        self.current_mut().fido_status(status, now)
+    }
+
+    /// See [`Widget::on_fido_result`](super::widget::Widget::on_fido_result).
+    pub fn fido_result(&mut self, result: Result<(), &FidoError>) {
+        let action = self.current_mut().fido_result(result);
+        self.apply_action(action);
+    }
+
+    /// Passes `pending` to the interrupt screen and whatever it pushed.
+    pub fn prompt(&mut self, pending: &PendingPrompt) -> bool {
+        let Some(floor) = self.interrupt_floor else {
+            return false;
+        };
+        let mut changed = false;
+        for screen in &mut self.stack[floor..] {
+            changed |= screen.prompt(pending);
+        }
+        changed
     }
 
     /// Dispatches a semantic navigation intent to the current screen.
@@ -122,6 +216,21 @@ impl Navigator {
     /// widget to say "I consumed that, don't also refocus." Fixing that
     /// needs a "consumed" signal `Widget::on_intent` doesn't have today.
     /// Deferred — flagged here rather than silently shipped as correct.
+    /// See `Screen::tick`; `size` is the render target's.
+    pub fn tick(&mut self, now: Instant, size: Size) -> Redraw {
+        let chrome = compute_chrome(size);
+        let redraw = self.current_mut().tick(now, &chrome);
+        for action in self.current_mut().poll_actions() {
+            self.apply_action(action);
+        }
+        redraw
+    }
+
+    /// Shows the "TEST BUILD" banner on every screen.
+    pub fn set_test_build(&mut self, test_build: bool) {
+        self.test_build = test_build;
+    }
+
     pub fn dispatch(&mut self, intent: NavIntent) {
         match intent {
             NavIntent::Next | NavIntent::NextN(_) => {
@@ -139,7 +248,17 @@ impl Navigator {
                 self.apply_action(action);
             }
             NavIntent::Back => {
-                self.pop();
+                // Cancel wins over whatever the same input batch approved or
+                // asked of the security key but has not been carried out.
+                self.pending_answers
+                    .retain(|(_, answer)| !matches!(answer, PromptAnswer::Approve { .. }));
+                self.pending_pin.clear();
+                if self.current().focused_captures_back() {
+                    let action = self.current_mut().forward_to_focused(intent);
+                    self.apply_action(action);
+                } else {
+                    self.pop();
+                }
             }
         }
     }
@@ -166,7 +285,7 @@ impl Navigator {
     pub fn render(&self, target: &mut FrameBuffer565) -> Result<(), Infallible> {
         target.clear(palette::BACKGROUND)?;
         let chrome = compute_chrome(target.size());
-        self.current().render(&chrome, target)
+        self.current().render(&chrome, target, self.test_build)
     }
 }
 
@@ -174,7 +293,7 @@ impl Navigator {
 mod tests {
     use super::*;
     use crate::render::list::{ListItem, VerticalList};
-    use embedded_graphics::prelude::{OriginDimensions, Point, Size};
+    use embedded_graphics::prelude::Point;
 
     fn list_screen(title: &str, n: usize) -> Screen {
         let items = (0..n).map(|i| ListItem::new(format!("{title}-item-{i}"))).collect();

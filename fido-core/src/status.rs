@@ -43,6 +43,10 @@ pub enum Status {
     UserActionTimeout = 0x2F,
     /// `CTAP2_ERR_NOT_ALLOWED`
     NotAllowed = 0x30,
+    /// `CTAP2_ERR_PIN_INVALID`
+    PinInvalid = 0x31,
+    /// `CTAP2_ERR_PIN_NOT_SET`
+    PinNotSet = 0x35,
     /// `CTAP2_ERR_REQUEST_TOO_LARGE`
     RequestTooLarge = 0x39,
     /// `CTAP1_ERR_OTHER`
@@ -82,6 +86,8 @@ mod tests {
             (Status::NoCredentials, 0x2E),
             (Status::UserActionTimeout, 0x2F),
             (Status::NotAllowed, 0x30),
+            (Status::PinInvalid, 0x31),
+            (Status::PinNotSet, 0x35),
             (Status::RequestTooLarge, 0x39),
             (Status::Other, 0x7F),
         ];

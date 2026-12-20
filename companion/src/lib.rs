@@ -121,6 +121,7 @@ fn map_one_item(item: &Value) -> Option<Credential> {
         password,
         uri,
         notes,
+        passkeys: Vec::new(),
     })
 }
 

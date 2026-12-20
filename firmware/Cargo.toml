@@ -98,6 +98,18 @@ remote-verify = []
 # getInfo, logs every APDU and ramps the response delay to measure the reader's
 # per-command budget. See `src/nfc_spike.rs`.
 nfc-spike = ["dep:pn532-frame"]
+# Composite USB (CDC-ACM + FIDO HID) over USB-OTG, OFF by default: links the
+# `components/bhk_usb` C shim and declares it in `board::usb_otg_ffi`.
+# Nothing calls it yet.
+usb-otg = []
+
+# The C shim for composite USB. esp-idf-sys reads this only with
+# ESP_IDF_SYS_ROOT_CRATE=firmware (.cargo/config.toml), and it cannot make a
+# component conditional on a cargo feature: bhk_usb and espressif/tinyusb are
+# always compiled, but only the `usb-otg` feature references them, so the
+# linker drops them from other builds. No bindings_header on purpose.
+[[package.metadata.esp-idf-sys.extra_components]]
+component_dirs = ["components/bhk_usb"]
 
 [dependencies]
 bhk-core = { path = "../core" }

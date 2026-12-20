@@ -213,6 +213,7 @@ fn run_sync_smoke_test(io: &mut PortIo) -> ExitCode {
             password: "hunter2".to_string(),
             uri: None,
             notes: None,
+            passkeys: Vec::new(),
         }],
     };
     let blob = to_cbor(&request).expect("SyncRequest is always CBOR-encodable");

@@ -445,6 +445,7 @@ mod tests {
                     password: format!("hunter{i}"),
                     uri: Some(format!("https://service{i}.example.com")),
                     notes: None,
+                    passkeys: Vec::new(),
                 })
                 .collect(),
         }
@@ -480,6 +481,7 @@ mod tests {
             password: "hunter2".to_string(),
             uri: None,
             notes: None,
+            passkeys: Vec::new(),
         }];
         receiver.seed_vault(seeded.clone());
 
@@ -499,6 +501,7 @@ mod tests {
             password: "hunter2".to_string(),
             uri: None,
             notes: None,
+            passkeys: Vec::new(),
         }]);
 
         let request = sample_request(2);

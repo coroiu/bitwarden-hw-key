@@ -25,6 +25,9 @@ use std::convert::Infallible;
 use embedded_graphics::prelude::Size;
 use embedded_graphics::primitives::Rectangle;
 
+use std::time::Instant;
+
+use crate::fido::{FidoError, FidoStatus, PendingPrompt, PinRequest, PromptAnswer};
 use crate::input::NavIntent;
 use crate::platform::{HidLinkState, OutputRequest};
 
@@ -59,6 +62,8 @@ pub enum Action {
     /// Pop the current screen (e.g. "selection complete, return to the
     /// list that opened me").
     PopView,
+    /// Pop the current screen and push another in its place.
+    ReplaceView(Box<dyn FnOnce() -> Screen>),
     /// Semantic back-navigation, as distinct from `PopView`: a widget may
     /// want to signal "back" for reasons other than "I'm done" (e.g.
     /// cancelling an in-progress action). The `Navigator` currently treats
@@ -74,6 +79,14 @@ pub enum Action {
     /// forwards it into its own pending-output buffer instead of pushing/
     /// popping anything; see `Navigator::take_output`.
     Emit(OutputRequest),
+    /// The user answered a security key prompt. Accumulated like `Emit` and
+    /// forwarded by `crate::run::run` to `Platform::fido`.
+    Answer { prompt_id: u32, answer: PromptAnswer },
+    /// A PIN operation for `Platform::fido`. Accumulated like `Answer`; the
+    /// outcome goes to [`Widget::on_fido_result`].
+    Pin(PinRequest),
+    /// Withdraw the NFC approval waiting for its tap.
+    Disarm,
     /// No navigation-stack action.
     #[default]
     None,
@@ -188,6 +201,53 @@ pub trait Widget {
     /// screens.
     fn on_intent(&mut self, _intent: NavIntent) -> Action {
         Action::None
+    }
+
+    /// Time passed. Returns whether the widget now renders differently. Only
+    /// the screen on top is ticked, once per frame.
+    fn tick(&mut self, _now: Instant) -> bool {
+        false
+    }
+
+    /// Asked of every widget on the top screen after [`Widget::tick`]: what
+    /// passing time (not input) made it want.
+    fn poll_action(&mut self) -> Action {
+        Action::None
+    }
+
+    /// The display is going to sleep. Every widget on the stack hears it and
+    /// drops what must not reappear unasked: revealed secrets, typed digits.
+    fn on_sleep(&mut self) {}
+
+    /// Whether `NavIntent::Back` goes to [`Widget::on_intent`] instead of
+    /// popping the screen.
+    fn captures_back(&self) -> bool {
+        false
+    }
+
+    /// Whether this widget needs [`Widget::on_fido_status`] every frame. Only
+    /// the focused widget of the screen on top is asked.
+    fn wants_fido_status(&self) -> bool {
+        false
+    }
+
+    /// The security key's current state. Returns whether the widget now
+    /// renders differently.
+    fn on_fido_status(&mut self, _status: &FidoStatus, _now: Instant) -> bool {
+        false
+    }
+
+    /// The outcome of the [`Action::Pin`] or approving [`Action::Answer`] that
+    /// was just carried out, for the focused widget on top.
+    fn on_fido_result(&mut self, _result: Result<(), &FidoError>) -> Action {
+        Action::None
+    }
+
+    /// The request behind an interrupt screen, as of this frame, for the
+    /// interrupt and every screen pushed above it. Returns whether the widget
+    /// now renders differently.
+    fn on_prompt(&mut self, _pending: &PendingPrompt) -> bool {
+        false
     }
 
     /// This widget's contribution to the chrome (title bar + hint bar) for

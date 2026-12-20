@@ -20,6 +20,7 @@ fn credential(name: &str, username: &str) -> Credential {
         password: "hunter2".to_string(),
         uri: None,
         notes: None,
+        passkeys: Vec::new(),
     }
 }
 

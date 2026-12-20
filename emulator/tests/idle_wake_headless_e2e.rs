@@ -75,6 +75,10 @@ const TOTAL_ITERATIONS: u32 = 55;
 /// not incidental sync churn.
 struct FixedSyncSource(Vec<VaultItem>);
 impl SyncSource for FixedSyncSource {
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
     type Error = Infallible;
     fn sync(&mut self) -> Result<Vec<VaultItem>, Self::Error> {
         Ok(self.0.clone())
@@ -82,7 +86,7 @@ impl SyncSource for FixedSyncSource {
 }
 
 fn vault_item(name: &str) -> VaultItem {
-    VaultItem { id: uuid::Uuid::new_v4(), name: name.to_string(), username: String::new(), password: String::new(), uri: None, notes: None }
+    VaultItem { id: uuid::Uuid::new_v4(), name: name.to_string(), username: String::new(), password: String::new(), uri: None, notes: None, passkeys: Vec::new() }
 }
 
 fn is_all_black(image: &image::RgbImage) -> bool {

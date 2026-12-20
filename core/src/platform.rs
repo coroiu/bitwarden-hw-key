@@ -16,7 +16,9 @@
 use crate::input::NavIntent;
 use std::time::Instant;
 
+pub use crate::fido::FidoLink;
 pub use crate::render::FrameBuffer565;
+pub use embedded_graphics::primitives::Rectangle;
 
 /// Requested display power state, for the idle-screensaver seam (epic
 /// `ai-bitwarden-hw-key-dje`). `Off` means "blank the display to save
@@ -41,6 +43,17 @@ pub trait DisplaySurface {
     /// the underlying display (e.g. an SPI write failure on real hardware).
     fn flush(&mut self, framebuffer: &FrameBuffer565) -> Result<(), Self::Error>;
 
+    /// Transfers only `region` of the framebuffer, for frames where nothing
+    /// else changed. The default transfers everything.
+    ///
+    /// # Errors
+    ///
+    /// As [`DisplaySurface::flush`].
+    fn flush_region(&mut self, framebuffer: &FrameBuffer565, region: Rectangle) -> Result<(), Self::Error> {
+        let _ = region;
+        self.flush(framebuffer)
+    }
+
     /// Requests a display power transition (blank on idle / restore on
     /// wake). Same error-absorption contract as [`DisplaySurface::flush`]:
     /// a device-specific failure (e.g. an SPI write error toggling a
@@ -62,6 +75,12 @@ pub trait DisplaySurface {
 /// reaching this trait.
 pub trait InputSource {
     fn poll(&mut self) -> Vec<NavIntent>;
+
+    /// Whether the select button is down as of the last [`Self::poll`], for
+    /// hold-to-confirm. A source with no such level never is.
+    fn button_held(&self) -> bool {
+        false
+    }
 }
 
 /// Wall-clock access, injected so the app core never calls platform time
@@ -303,9 +322,9 @@ pub trait PowerControl {
     fn enter_deep_sleep(&mut self);
 }
 
-/// Capability bundle: groups the seven injected platform traits behind a
+/// Capability bundle: groups the eight injected platform traits behind a
 /// single generic parameter, so app-wiring code (the unified main loop,
-/// W7) can be generic over "a platform" instead of threading seven separate
+/// W7) can be generic over "a platform" instead of threading eight separate
 /// type parameters through every function signature.
 ///
 /// `Keyboard`/`keyboard()` (bead `ai-bitwarden-hw-key-gty.1`, M2 "Type it")
@@ -339,6 +358,7 @@ pub trait Platform {
     type Keyboard: KeyboardOutput;
     type Power: PowerControl;
     type VaultStorage: Storage;
+    type Fido: FidoLink;
 
     fn display(&mut self) -> &mut Self::Display;
     fn input(&mut self) -> &mut Self::Input;
@@ -352,4 +372,7 @@ pub trait Platform {
     /// each platform's boot-time `crate::vault_persistence::load` call use
     /// this instead of [`Platform::storage`] for the vault.
     fn vault_storage(&mut self) -> &mut Self::VaultStorage;
+
+    /// The security key (see [`crate::fido`]).
+    fn fido(&mut self) -> &mut Self::Fido;
 }

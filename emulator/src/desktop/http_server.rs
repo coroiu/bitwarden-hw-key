@@ -1,13 +1,40 @@
-use crate::desktop::DesktopStorage;
+use crate::desktop::{DesktopStorage, PushSyncSource};
+use crate::fido::{FidoEndpoints, Rejection};
+use crate::loopback;
 use crate::platform::{CapturingKeyboard, HeadlessSurface};
 use bhk_core::input::NavIntent;
 use push_protocol::{Credential, SyncRequest, SyncResponse};
 use std::collections::VecDeque;
 use std::error::Error;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
+
+/// The security key endpoints, see `crate::fido::FidoEndpoints`.
+const FIDO_ROUTES: [&str; 4] = ["/api/nfc/field", "/api/nfc/apdu", "/api/fido/decision", "/api/fido/state"];
+
+/// Refuses what a web page could send. Missing CORS headers would not do: a
+/// "simple" cross-origin POST takes effect even though its response is hidden.
+///
+/// The security key endpoints serve no browser at all: any `Origin` is
+/// refused, and so is a `Host` other than this machine (DNS rebinding). The
+/// endpoints that change the vault or drive the UI also accept pages served
+/// from this machine (the Web Vault dev server).
+fn is_forbidden(request: &tiny_http::Request) -> bool {
+    let values = |name: &'static str| {
+        request.headers().iter().filter(move |h| h.field.equiv(name)).map(|h| h.value.as_str())
+    };
+    if FIDO_ROUTES.contains(&request.url()) {
+        let mut hosts = values("Host").peekable();
+        return values("Origin").next().is_some()
+            || hosts.peek().is_none()
+            || !hosts.all(loopback::is_loopback_host);
+    }
+    matches!(request.url(), "/api/sync" | "/api/clear" | "/api/input" | "/api/button")
+        && !values("Origin").all(loopback::is_loopback_origin)
+}
 
 pub struct SyncServer {
     server: Server,
@@ -18,6 +45,8 @@ pub struct SyncServer {
     /// `emulator::platform::HttpInput` on every render-loop poll. See
     /// `.planning/decisions/2026-08-11-three-mode-testability.md`.
     input_queue: Arc<Mutex<VecDeque<NavIntent>>>,
+    /// The select button's level, set by `POST /api/button`.
+    button: Arc<AtomicBool>,
     /// The `HeadlessSurface` `GET /api/screenshot` reads from, if any.
     /// `None` in windowed mode (there is no `HeadlessSurface` to read);
     /// set via `set_screenshot_surface` before the server starts handling
@@ -30,11 +59,13 @@ pub struct SyncServer {
     /// `KeyboardOutput` capability is a `SharedCapturingKeyboard` in both.
     /// See `emulator::platform::keyboard::SharedCapturingKeyboard`.
     typed_keyboard: Option<Arc<Mutex<CapturingKeyboard>>>,
+    /// Serves `/api/nfc/*` and `/api/fido/*`; 404 without it.
+    fido: Option<FidoEndpoints>,
 }
 
 impl SyncServer {
     pub fn new(addr: &str, storage: Arc<Mutex<DesktopStorage>>) -> Result<Self, Box<dyn Error>> {
-        let server = Server::http(addr).map_err(|e| format!("Failed to start server: {}", e))?;
+        let server = Server::http(&loopback::resolve(addr)?[..]).map_err(|e| format!("Failed to start server: {}", e))?;
 
         // Load existing credentials from storage
         let loaded_creds = storage
@@ -52,13 +83,22 @@ impl SyncServer {
             storage,
             should_shutdown: Arc::new(AtomicBool::new(false)),
             input_queue: Arc::new(Mutex::new(VecDeque::new())),
+            button: Arc::default(),
             screenshot_surface: None,
             typed_keyboard: None,
+            fido: None,
         })
     }
 
     pub fn get_credentials_ref(&self) -> Arc<Mutex<Vec<Credential>>> {
         self.credentials.clone()
+    }
+
+    /// The app's view of the pushed credentials. Clearing it also deletes
+    /// the saved copy `new` loads.
+    #[must_use]
+    pub fn sync_source(&self) -> PushSyncSource {
+        PushSyncSource::with_store(self.credentials.clone(), self.storage.clone())
     }
 
     /// Overwrites the shared credential handle with `credentials`, but
@@ -99,6 +139,11 @@ impl SyncServer {
         self.input_queue.clone()
     }
 
+    /// The level `POST /api/button` sets, for `HttpInput::with_button`.
+    pub fn get_button_ref(&self) -> Arc<AtomicBool> {
+        self.button.clone()
+    }
+
     /// Registers the `HeadlessSurface` handle `GET /api/screenshot` reads
     /// from. Only meaningful in headless mode; windowed mode never calls
     /// this, so `/api/screenshot` responds 404 there. Must be called
@@ -120,6 +165,12 @@ impl SyncServer {
         self.typed_keyboard = Some(keyboard);
     }
 
+    /// Registers the security key endpoints. Call before moving the server
+    /// into its request-loop thread.
+    pub fn set_fido(&mut self, fido: FidoEndpoints) {
+        self.fido = Some(fido);
+    }
+
     /// The address the server actually bound to. Useful when binding to
     /// port 0 (an ephemeral port), e.g. in tests that don't want to
     /// hardcode/collide on 8080.
@@ -137,18 +188,57 @@ impl SyncServer {
     pub fn handle_request(&self) -> Result<(), Box<dyn Error>> {
         let request = self.server.recv()?;
 
+        if is_forbidden(&request) {
+            return request
+                .respond(Response::from_string("Forbidden").with_status_code(StatusCode(403)))
+                .map_err(Into::into);
+        }
+
         match (request.method(), request.url()) {
             (&Method::Post, "/api/sync") => self.handle_sync(request),
             (&Method::Get, "/api/status") => self.handle_status(request),
             (&Method::Post, "/api/clear") => self.handle_clear(request),
             (&Method::Post, "/api/input") => self.handle_input(request),
+            (&Method::Post, "/api/button") => self.handle_button(request),
             (&Method::Get, "/api/screenshot") => self.handle_screenshot(request),
             (&Method::Get, "/api/typed") => self.handle_typed(request),
             (&Method::Post, "/api/shutdown") => self.handle_shutdown(request),
+            (_, url) if FIDO_ROUTES.contains(&url) => self.handle_fido(request),
             _ => request
                 .respond(Response::from_string("Not Found").with_status_code(StatusCode(404)))
                 .map_err(|e| e.into()),
         }
+    }
+
+    /// The security key endpoints (bead `ai-bitwarden-hw-key-qqo.22`).
+    /// `is_forbidden` has already turned web pages away.
+    fn handle_fido(&self, mut request: tiny_http::Request) -> Result<(), Box<dyn Error>> {
+        /// Far above any short APDU or decision.
+        const MAX_BODY: u64 = 1024;
+        let Some(fido) = &self.fido else {
+            return request
+                .respond(Response::from_string("No security key registered").with_status_code(StatusCode(404)))
+                .map_err(Into::into);
+        };
+        let mut body = Vec::new();
+        request.as_reader().take(MAX_BODY).read_to_end(&mut body)?;
+
+        let json = |value: serde_json::Value| (value.to_string().into_bytes(), "application/json");
+        let reply: Result<(Vec<u8>, &str), Rejection> = match (request.method(), request.url()) {
+            (&Method::Post, "/api/nfc/field") => fido.set_field(&body).map(json),
+            (&Method::Post, "/api/nfc/apdu") => fido.apdu(&body).map(|r| (r, "application/octet-stream")),
+            (&Method::Post, "/api/fido/decision") => fido.decide(&body).map(json),
+            (&Method::Get, "/api/fido/state") => Ok(json(fido.state())),
+            _ => Err((405, "Method Not Allowed".to_string())),
+        };
+        match reply {
+            Ok((data, content_type)) => {
+                let header = format!("Content-Type: {content_type}").parse::<Header>().unwrap();
+                request.respond(Response::from_data(data).with_header(header))
+            }
+            Err((status, message)) => request.respond(Response::from_string(message).with_status_code(StatusCode(status))),
+        }
+        .map_err(Into::into)
     }
 
     fn handle_sync(&self, mut request: tiny_http::Request) -> Result<(), Box<dyn Error>> {
@@ -244,6 +334,25 @@ impl SyncServer {
                     ),
             )
             .map_err(|e| e.into())
+    }
+
+    /// `POST /api/button`: body `"down"` or `"up"`, the select button's
+    /// level, for hold-to-confirm screens. It sends no intent of its own; a
+    /// press or long press is still `POST /api/input`.
+    fn handle_button(&self, mut request: tiny_http::Request) -> Result<(), Box<dyn Error>> {
+        let level: String = serde_json::from_reader(request.as_reader())?;
+        let status = match level.as_str() {
+            "down" => {
+                self.button.store(true, Ordering::Relaxed);
+                200
+            }
+            "up" => {
+                self.button.store(false, Ordering::Relaxed);
+                200
+            }
+            _ => 400,
+        };
+        request.respond(Response::empty(status)).map_err(Into::into)
     }
 
     /// `POST /api/input`: enqueues a `NavIntent` for a headless
@@ -389,6 +498,7 @@ mod tests {
             password: "hunter2".to_string(),
             uri: None,
             notes: None,
+            passkeys: Vec::new(),
         }
     }
 

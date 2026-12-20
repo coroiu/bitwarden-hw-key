@@ -60,6 +60,8 @@ pub(super) enum Request {
         candidates: Vec<Vec<u8>>,
     },
     Selection,
+    /// The zero-length `pinUvAuthParam` touch probe.
+    Probe,
 }
 
 impl Request {
@@ -67,7 +69,7 @@ impl Request {
         match self {
             Self::MakeCredential(request) => request.uv,
             Self::GetAssertion { request, .. } => request.uv,
-            Self::Selection => false,
+            Self::Selection | Self::Probe => false,
         }
     }
 
@@ -75,7 +77,7 @@ impl Request {
         match self {
             Self::MakeCredential(request) => Some(rp_id_hash(&request.rp_id)),
             Self::GetAssertion { request, .. } => Some(rp_id_hash(&request.rp_id)),
-            Self::Selection => None,
+            Self::Selection | Self::Probe => None,
         }
     }
 
@@ -131,6 +133,10 @@ impl Arm {
         }
     }
 
+    pub(super) fn remaining_ms(&self, now_ms: u64) -> u64 {
+        self.expires_ms.saturating_sub(now_ms)
+    }
+
     pub(super) fn is_live(&self, now_ms: u64) -> bool {
         now_ms < self.expires_ms
     }
@@ -153,6 +159,8 @@ impl Arm {
                         && candidates.contains(&self.account)
                 }
                 Request::Selection => self.kind == PromptKind::Selection,
+                // Answered at once over NFC, so never armed.
+                Request::Probe => false,
             }
     }
 }

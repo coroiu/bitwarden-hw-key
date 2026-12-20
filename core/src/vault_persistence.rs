@@ -218,6 +218,7 @@ mod tests {
             password: "hunter2".to_string(),
             uri: Some(format!("https://{name}.example.com")),
             notes: None,
+            passkeys: Vec::new(),
         }
     }
 

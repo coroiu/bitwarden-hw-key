@@ -60,6 +60,8 @@ pub struct MakeCredentialRequest {
     pub rk: Option<bool>,
     pub uv: Option<bool>,
     pub up: Option<bool>,
+    pub pin_uv_auth_param: Option<Vec<u8>>,
+    pub pin_uv_auth_protocol: Option<u8>,
 }
 
 impl MakeCredentialRequest {
@@ -78,6 +80,8 @@ impl MakeCredentialRequest {
             rk: None,
             uv: None,
             up: None,
+            pin_uv_auth_param: None,
+            pin_uv_auth_protocol: None,
         }
     }
 
@@ -125,6 +129,12 @@ impl MakeCredentialRequest {
             }
         }
         request = request.entry(0x07, options);
+        if let Some(param) = &self.pin_uv_auth_param {
+            request = request.entry(0x08, Value::Bytes(param.clone()));
+        }
+        if let Some(protocol) = self.pin_uv_auth_protocol {
+            request = request.entry(0x09, protocol);
+        }
         let mut bytes = vec![0x01];
         bytes.extend(cbor::encode(request).expect("encodable request"));
         bytes
@@ -208,6 +218,8 @@ pub struct GetAssertionRequest {
     pub allow: Vec<Vec<u8>>,
     pub up: Option<bool>,
     pub uv: Option<bool>,
+    pub pin_uv_auth_param: Option<Vec<u8>>,
+    pub pin_uv_auth_protocol: Option<u8>,
 }
 
 impl GetAssertionRequest {
@@ -220,6 +232,8 @@ impl GetAssertionRequest {
             allow: Vec::new(),
             up: None,
             uv: None,
+            pin_uv_auth_param: None,
+            pin_uv_auth_protocol: None,
         }
     }
 
@@ -250,6 +264,12 @@ impl GetAssertionRequest {
             }
         }
         request = request.entry(0x05, options);
+        if let Some(param) = &self.pin_uv_auth_param {
+            request = request.entry(0x06, Value::Bytes(param.clone()));
+        }
+        if let Some(protocol) = self.pin_uv_auth_protocol {
+            request = request.entry(0x07, protocol);
+        }
         let mut bytes = vec![0x02];
         bytes.extend(cbor::encode(request).expect("encodable request"));
         bytes
@@ -313,4 +333,69 @@ pub fn verify_assertion(
         user_name: field("name").and_then(|v| v.into_text().ok()),
         user_selected: optional(6) == Some(Value::Bool(true)),
     }
+}
+
+/// The host side of `CTAPHID` framing: the reports carrying one message.
+///
+/// # Panics
+///
+/// If the payload does not fit the 16-bit length field.
+#[must_use]
+pub fn hid_packets(cid: u32, command: u8, payload: &[u8]) -> Vec<[u8; 64]> {
+    let len = u16::try_from(payload.len()).expect("a CTAPHID payload length");
+    let mut first = [0; 64];
+    first[..4].copy_from_slice(&cid.to_be_bytes());
+    first[4] = 0x80 | command;
+    first[5..7].copy_from_slice(&len.to_be_bytes());
+    let head = payload.len().min(57);
+    first[7..7 + head].copy_from_slice(&payload[..head]);
+    let mut packets = vec![first];
+    for (seq, chunk) in (0..).zip(payload[head..].chunks(59)) {
+        let mut packet = [0; 64];
+        packet[..4].copy_from_slice(&cid.to_be_bytes());
+        packet[4] = seq;
+        packet[5..5 + chunk.len()].copy_from_slice(chunk);
+        packets.push(packet);
+    }
+    packets
+}
+
+/// A message reassembled from input reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HidMessage {
+    pub cid: u32,
+    pub command: u8,
+    pub payload: Vec<u8>,
+}
+
+/// Splits a stream of input reports into messages.
+///
+/// # Panics
+///
+/// If the reports are not whole, well-formed messages.
+#[must_use]
+pub fn hid_messages(reports: &[[u8; 64]]) -> Vec<HidMessage> {
+    let mut reports = reports.iter();
+    let mut messages = Vec::new();
+    while let Some(first) = reports.next() {
+        assert_ne!(first[4] & 0x80, 0, "an initialization packet");
+        let cid = u32::from_be_bytes(first[..4].try_into().expect("a channel"));
+        let len = usize::from(u16::from_be_bytes([first[5], first[6]]));
+        let mut payload = first[7..].to_vec();
+        let mut seq = 0;
+        while payload.len() < len {
+            let next = reports.next().expect("a continuation packet");
+            assert_eq!(next[..4], first[..4], "one channel per message");
+            assert_eq!(next[4], seq, "sequence number");
+            payload.extend_from_slice(&next[5..]);
+            seq += 1;
+        }
+        payload.truncate(len);
+        messages.push(HidMessage {
+            cid,
+            command: first[4] & 0x7F,
+            payload,
+        });
+    }
+    messages
 }

@@ -21,6 +21,9 @@ path = "src/main.rs"
 [dependencies]
 bhk-core = { path = "../core" }
 push-protocol = { path = "../push-protocol" }
+# The security key (`src/fido.rs`); `getrandom` provides `OsRng`.
+fido-core = { path = "../fido-core" }
+rand_core = { version = "0.6", features = ["getrandom"] }
 # `remote_verify_cli` (WS5, bead ai-bitwarden-hw-key-2ox.5)'s host-side half
 # of the agent verify-seam: builds/decodes the same `device_link`-framed
 # `InputInject`/`FramebufferRequest`/`FramebufferData` messages the T-Embed's
@@ -39,3 +42,6 @@ minifb = "0.27"
 tiny_http = "0.12"
 chrono = "0.4"
 image = { version = "0.25.6", default-features = false, features = ["png"] }
+
+[dev-dependencies]
+fido-core = { path = "../fido-core", features = ["test-client"] }

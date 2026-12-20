@@ -35,6 +35,7 @@ fn full_item() -> VaultItem {
         password: "correct-horse-battery-staple".to_string(),
         uri: Some("https://vault.bitwarden.com".to_string()),
         notes: Some("2FA backup codes are in the safe.".to_string()),
+        passkeys: Vec::new(),
     }
 }
 
@@ -43,6 +44,8 @@ fn full_item() -> VaultItem {
 /// exactly the path a live sync would take in production.
 struct EmptyVault;
 impl SyncSource for EmptyVault {
+    fn clear(&mut self) {}
+
     type Error = Infallible;
     fn sync(&mut self) -> Result<Vec<VaultItem>, Self::Error> {
         Ok(vec![])

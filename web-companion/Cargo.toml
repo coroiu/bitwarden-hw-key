@@ -39,6 +39,10 @@ device-link = { path = "../device-link" }
 # `available_ports`/`SerialPortInfo`/`SerialPortType`/`UsbPortInfo`, used by
 # `crate::transport::usb_serial_targets` to filter by USB VID/PID.
 tokio-serial = "5.4"
+# Named only to turn on `UsbPortInfo::interface` in the `serialport` that
+# `tokio-serial` re-exports; `usb_serial_targets` picks the composite
+# device's CDC port with it.
+serialport = { version = "4", default-features = false, features = ["usbportinfo-interface"] }
 
 # Structured logging sink for frames the device sends unsolicited during a
 # handshake/push (`MessageType::Log`) -- see
@@ -113,6 +117,10 @@ bitwarden-vault = { git = "https://github.com/bitwarden/sdk-internal", rev = "99
 bitwarden-sync = { git = "https://github.com/bitwarden/sdk-internal", rev = "99ffb6ef5f07c1b344f0e8ceb4da37f27482e9f6" }
 bitwarden-api-api = { git = "https://github.com/bitwarden/sdk-internal", rev = "99ffb6ef5f07c1b344f0e8ceb4da37f27482e9f6" }
 bitwarden-crypto = { git = "https://github.com/bitwarden/sdk-internal", rev = "99ffb6ef5f07c1b344f0e8ceb4da37f27482e9f6" }
+
+# The SDK's own base64url type, for the string fields of a decrypted passkey
+# (`src/vault.rs`).
+bitwarden-encoding = { git = "https://github.com/bitwarden/sdk-internal", rev = "99ffb6ef5f07c1b344f0e8ceb4da37f27482e9f6" }
 
 # `bitwarden_sync::SyncHandler` is defined with `#[async_trait::async_trait]`
 # (see sdk-internal crates/bitwarden-sync/src/handler.rs) -- external

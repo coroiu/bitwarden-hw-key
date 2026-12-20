@@ -159,6 +159,7 @@ fn demo_vault_items() -> Vec<VaultItem> {
             password: "hunter2".to_string(),
             uri: None,
             notes: None,
+            passkeys: Vec::new(),
         }
     }
 
@@ -206,6 +207,11 @@ impl SyncSource for DemoSeedSyncSource {
     fn sync(&mut self) -> Result<Vec<VaultItem>, Self::Error> {
         Ok(self.items.clone())
     }
+
+    // The next boot seeds the placeholders again.
+    fn clear(&mut self) {
+        self.items.clear();
+    }
 }
 
 /// `VaultItem -> device_link::Credential` (a `push_protocol::Credential`
@@ -227,6 +233,23 @@ fn vault_item_to_credential(item: &VaultItem) -> device_link::Credential {
         password: item.password.clone(),
         uri: item.uri.clone(),
         notes: item.notes.clone(),
+        passkeys: item.passkeys.iter().map(to_wire_passkey).collect(),
+    }
+}
+
+#[cfg(not(any(feature = "usb-link-echo", feature = "demo-seed")))]
+fn to_wire_passkey(passkey: &bhk_core::VaultPasskey) -> device_link::Passkey {
+    device_link::Passkey {
+        credential_id: passkey.credential_id.clone(),
+        rp_id: passkey.rp_id.clone(),
+        user_handle: passkey.user_handle.clone(),
+        user_name: passkey.user_name.clone(),
+        user_display_name: passkey.user_display_name.clone(),
+        rp_name: passkey.rp_name.clone(),
+        private_key: passkey.private_key.clone(),
+        discoverable: passkey.discoverable,
+        counter: passkey.counter,
+        creation_date: passkey.creation_date,
     }
 }
 
@@ -239,9 +262,13 @@ fn vault_item_to_credential(item: &VaultItem) -> device_link::Credential {
 /// documented no-op if the key is already absent -- so this reclaims the
 /// stale NVS slot exactly once in practice (the first boot after this
 /// bead is flashed) without needing any actual "have I already done
-/// this" flag. Both steps are factored out of `main` to keep that
-/// function's line count down (`clippy::too_many_lines`), not because
-/// either is reused anywhere.
+/// this" flag. NVS removal only marks the entry deleted: the old bytes stay
+/// in the `nvs` partition until NVS happens to reuse that page.
+///
+/// It then scrubs the `vault` partition if it holds no valid blob (see
+/// [`VaultBlobStorage::scrub_if_invalid`]); a failure there is logged and
+/// boot continues. These steps are factored out of `main` to keep that
+/// function's line count down (`clippy::too_many_lines`).
 ///
 /// # Panics
 ///
@@ -257,9 +284,17 @@ fn open_vault_storage(storage: &mut NvsStorage) -> VaultBlobStorage {
         log::warn!("failed to remove stale NVS '{}' key: {e:?}", bhk_core::vault_persistence::VAULT_STORAGE_KEY);
     }
 
-    VaultBlobStorage::new().expect(
+    let mut vault_storage = VaultBlobStorage::new().expect(
         "failed to open the 'vault' partition -- see VaultBlobStorage::new's docs (bead ai-bitwarden-hw-key-46o.3): likely built/flashed against a partitions.csv missing the 46o.2 'vault' entry",
-    )
+    );
+
+    let started = std::time::Instant::now();
+    match vault_storage.scrub_if_invalid() {
+        Ok(outcome) => log::info!("vault partition scrub: {outcome:?} in {} ms", started.elapsed().as_millis()),
+        Err(e) => log::warn!("vault partition scrub failed: {e:?}"),
+    }
+
+    vault_storage
 }
 
 #[cfg(not(feature = "usb-link-echo"))]
@@ -493,6 +528,10 @@ fn main() -> Result<(), EspError> {
         boot_report.crash_count
     );
     boot_guard::clear_crash_count_when_stable();
+
+    // Link proof only: composite USB is not started yet.
+    #[cfg(feature = "usb-otg")]
+    board::usb_otg_ffi::keep_linked();
 
     // Probes the PN532 with GPIO15 still low, so it has to run before the
     // display takes that pin and raises it.

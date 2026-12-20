@@ -213,11 +213,15 @@ pub struct VaultCredentialStore {
 
 impl VaultCredentialStore {
     /// Replaces the retained credential set (e.g. after a vault sync),
-    /// zeroizing the passwords of whatever generation this replaces.
+    /// zeroizing the passwords and passkey private keys of whatever
+    /// generation this replaces.
     pub async fn replace(&self, new_credentials: Vec<Credential>) {
         let mut guard = self.credentials.lock().await;
         for credential in guard.iter_mut() {
             credential.password.zeroize();
+            for passkey in &mut credential.passkeys {
+                passkey.private_key.zeroize();
+            }
         }
         *guard = new_credentials;
     }

@@ -2536,6 +2536,7 @@ version = "0.1.0"
 dependencies = [
  "ciborium",
  "serde",
+ "serde_bytes",
  "uuid",
 ]
 
@@ -3993,6 +3994,7 @@ dependencies = [
  "bitwarden-auth",
  "bitwarden-core",
  "bitwarden-crypto",
+ "bitwarden-encoding",
  "bitwarden-sync",
  "bitwarden-vault",
  "chrono",
@@ -4005,6 +4007,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serial-sync-core",
+ "serialport",
  "tokio",
  "tokio-serial",
  "tower 0.4.13",

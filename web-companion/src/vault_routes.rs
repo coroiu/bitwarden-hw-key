@@ -36,7 +36,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::state::{AppState, Session};
-use crate::vault::{sync_and_decrypt, VaultSyncError};
+use crate::vault::{sync_and_decrypt, SyncedVault, VaultSyncError};
 
 #[derive(Serialize)]
 struct ErrorBody {
@@ -96,6 +96,10 @@ pub struct VaultStatus {
 struct VaultSyncResult {
     synced: bool,
     count: usize,
+    passkeys: usize,
+    /// Passkeys in the vault that will not reach the device. See
+    /// `crate::vault`.
+    passkeys_skipped: usize,
 }
 
 /// Returns the cloned `Client` out of an `Unlocked` session, or `None` if
@@ -138,12 +142,21 @@ pub async fn sync(State(state): State<AppState>) -> Response {
     };
 
     match sync_and_decrypt(&client).await {
-        Ok(credentials) => {
+        Ok(SyncedVault {
+            credentials,
+            passkeys_skipped,
+        }) => {
             let count = credentials.len();
+            let passkeys = credentials.iter().map(|c| c.passkeys.len()).sum();
+            eprintln!(
+                "web-companion: synced {count} items, {passkeys} passkeys, {passkeys_skipped} passkeys skipped"
+            );
             state.vault_credentials.replace(credentials).await;
             Json(VaultSyncResult {
                 synced: true,
                 count,
+                passkeys,
+                passkeys_skipped,
             })
             .into_response()
         }
@@ -199,6 +212,7 @@ mod tests {
             password: "hunter2".to_string(),
             uri: Some("https://github.com".to_string()),
             notes: Some("some notes".to_string()),
+            passkeys: Vec::new(),
         }
     }
 

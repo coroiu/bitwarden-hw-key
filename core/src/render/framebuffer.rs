@@ -18,6 +18,7 @@
 
 use std::convert::Infallible;
 
+use embedded_graphics::primitives::Rectangle;
 use embedded_graphics::{
     draw_target::DrawTarget,
     geometry::OriginDimensions,
@@ -135,6 +136,31 @@ impl FrameBuffer565 {
     }
 }
 
+impl FrameBuffer565 {
+    /// Like [`Self::write_be_bytes`] for the pixels of `region` only, row by
+    /// row, and returns how many bytes were written. `region` is first clipped
+    /// to the framebuffer.
+    ///
+    /// # Panics
+    ///
+    /// If `out` is shorter than the clipped region needs.
+    pub fn write_region_be_bytes(&self, region: Rectangle, out: &mut [u8]) -> usize {
+        let area = region.intersection(&Rectangle::new(Point::zero(), self.size()));
+        let colors: &[Rgb565] = &self.inner.data.0;
+        let stride = self.width() as usize;
+        let width = area.size.width as usize;
+        let (x, y) = (area.top_left.x.max(0) as usize, area.top_left.y.max(0) as usize);
+        let mut written = 0;
+        for row in y..y + area.size.height as usize {
+            for color in &colors[row * stride + x..row * stride + x + width] {
+                out[written..written + 2].copy_from_slice(&color.into_storage().to_be_bytes());
+                written += 2;
+            }
+        }
+        written
+    }
+}
+
 impl OriginDimensions for FrameBuffer565 {
     fn size(&self) -> Size {
         self.inner.size()
@@ -212,6 +238,18 @@ mod tests {
 
         let colors: Vec<Rgb565> = fb.pixels().map(|Pixel(_, c)| c).collect();
         assert_eq!(colors, vec![Rgb565::RED, Rgb565::GREEN, Rgb565::BLUE, Rgb565::WHITE]);
+    }
+
+    #[test]
+    fn write_region_be_bytes_copies_only_the_clipped_region() {
+        let mut fb = FrameBuffer565::new(3, 3);
+        fb.inner.set_color_at(Point::new(2, 2), Rgb565::new(31, 63, 31));
+        let mut out = [0x55; 18];
+
+        let written = fb.write_region_be_bytes(Rectangle::new(Point::new(1, 2), Size::new(9, 9)), &mut out);
+
+        assert_eq!(written, 4);
+        assert_eq!(out[..6], [0, 0, 0xFF, 0xFF, 0x55, 0x55]);
     }
 
     #[test]

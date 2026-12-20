@@ -36,8 +36,12 @@ uuid = { version = "1.8.0", features = ["v4", "serde"] }
 # permanent robustness property, not a diagnostic opt-in like
 # `frame-timing` below, which still uses this same dependency.
 log = { version = "0.4", default-features = false }
+# The CTAP2 engine behind `fido::FidoLink` (platform-free, like this crate).
+fido-core = { path = "../fido-core" }
+rand_core = { version = "0.6", default-features = false }
 
 [dev-dependencies]
+fido-core = { path = "../fido-core", features = ["test-client"] }
 image = { version = "0.25.6", default-features = false, features = ["png"] }
 
 [features]
