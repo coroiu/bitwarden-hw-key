@@ -49,11 +49,6 @@ use std::sync::{Arc, Mutex};
 /// build's logger install + serial-sync RX thread, which share this exact
 /// handle (there is only one `UsbSerialJtagLink` instance per process --
 /// see that module's "Exclusive ownership" doc comment).
-///
-/// `#[cfg_attr(feature = "demo-seed", allow(dead_code))]`: the `demo-seed`
-/// hardware-test aid never installs this logger (see `main.rs`'s doc
-/// comment).
-#[cfg_attr(feature = "demo-seed", allow(dead_code))]
 pub type SharedUsbLink = Arc<Mutex<UsbSerialJtagLink<'static>>>;
 
 /// Installs [`FramedUsbLogger`] as the global `log` sink.
@@ -69,7 +64,6 @@ pub type SharedUsbLink = Arc<Mutex<UsbSerialJtagLink<'static>>>;
 /// Returns [`log::SetLoggerError`] if a logger (this one or another) has
 /// already been installed for this process -- `log::set_logger` may only
 /// succeed once.
-#[cfg_attr(feature = "demo-seed", allow(dead_code))] // see `SharedUsbLink`'s doc comment
 pub fn install(link: SharedUsbLink, max_level: log::LevelFilter) -> Result<(), log::SetLoggerError> {
     let logger: &'static FramedUsbLogger = Box::leak(Box::new(FramedUsbLogger { link }));
     log::set_logger(logger)?;
@@ -77,7 +71,6 @@ pub fn install(link: SharedUsbLink, max_level: log::LevelFilter) -> Result<(), l
     Ok(())
 }
 
-#[cfg_attr(feature = "demo-seed", allow(dead_code))] // see `SharedUsbLink`'s doc comment
 struct FramedUsbLogger {
     link: SharedUsbLink,
 }

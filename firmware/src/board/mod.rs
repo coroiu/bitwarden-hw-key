@@ -34,6 +34,9 @@
 
 pub mod ble_keyboard;
 pub mod board_config;
+// Crash counter and last panic message across resets.
+#[cfg(not(feature = "usb-link-echo"))]
+pub mod boot_guard;
 pub mod clock;
 pub mod framed_log;
 pub mod nvs_storage;
@@ -43,6 +46,8 @@ pub mod platform;
 // comment, in particular the SAFETY note on why it is not armed by
 // default despite being part of every build.
 pub mod power;
+#[cfg(not(feature = "usb-link-echo"))]
+pub mod reboot;
 // WS5 (bead ai-bitwarden-hw-key-2ox.5), gated entirely behind the
 // off-by-default `remote-verify` cargo feature -- see the module's own
 // doc comment. Not part of the default build.

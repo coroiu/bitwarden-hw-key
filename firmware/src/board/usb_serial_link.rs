@@ -123,17 +123,10 @@ const RX_BUFFER_SIZE: usize = 4096;
 /// Constructed by both `main.rs`'s `#[cfg(feature = "usb-link-echo")]`
 /// harness (WS2 Phase B) and, since WS3b (bead ai-bitwarden-hw-key-2ox.3),
 /// the true-default build's real serial-sync RX thread wiring.
-///
-/// `#[cfg_attr(feature = "demo-seed", allow(dead_code))]`: the `demo-seed`
-/// hardware-test aid (credential-list scrolling, no sync transport) never
-/// constructs one -- see `main.rs`'s doc comment on why that build keeps
-/// the plain `EspLogger` instead.
-#[cfg_attr(feature = "demo-seed", allow(dead_code))]
 pub struct UsbSerialJtagLink<'d> {
     driver: UsbSerialDriver<'d>,
 }
 
-#[cfg_attr(feature = "demo-seed", allow(dead_code))]
 impl<'d> UsbSerialJtagLink<'d> {
     /// Installs the USB-Serial-JTAG driver and takes ownership of the
     /// peripheral (see this module's doc comment on exclusive ownership).

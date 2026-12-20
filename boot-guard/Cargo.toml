@@ -1,0 +1,13 @@
+[package]
+name = "boot-guard"
+version = "0.1.0"
+authors = ["Andreas Coroiu <andreas.coroiu@gmail.com>"]
+edition = "2021"
+rust-version = "1.77"
+
+# The pure logic behind the firmware's `board::boot_guard` (the record kept
+# in RTC no-init memory), separate from `firmware` so it is host-testable --
+# same split as `vault-blob-framing`.
+
+[dependencies]
+device-link = { path = "../device-link" }

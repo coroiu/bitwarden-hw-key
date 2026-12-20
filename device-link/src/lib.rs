@@ -67,6 +67,7 @@
 //! assert_eq!(reassembled.credentials.len(), 1);
 //! ```
 
+pub mod build_id;
 pub mod chunk;
 pub mod decoder;
 pub mod frame;
