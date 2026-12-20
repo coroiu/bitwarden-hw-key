@@ -230,14 +230,19 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         self.pin.set(storage, pin, &mut self.rng)
     }
 
-    /// See [`DevicePin::verify`].
+    /// See [`DevicePin::verify`]. A failure drops any NFC approval waiting
+    /// for its tap.
     ///
     /// # Errors
     ///
     /// As [`DevicePin::verify`].
     pub fn verify_pin(&mut self, pin: &str, now_ms: u64) -> Result<(), PinError<S::Error>> {
         let storage = self.credentials.device_mut().storage_mut();
-        self.pin.verify(storage, pin, now_ms)
+        let result = self.pin.verify(storage, pin, now_ms);
+        if result.is_err() {
+            self.arm = None;
+        }
+        result
     }
 
     /// Ends the PIN unlock window, for example on sleep. An NFC approval
@@ -541,6 +546,10 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         };
 
         let Pending { prompt, request } = self.pending.take().ok_or(ResolveError::NoSuchPrompt)?;
+        // A refusal also withdraws what was approved before.
+        if decision == Decision::Deny {
+            self.arm = None;
+        }
         if prompt.arm_only {
             if let Ok((account, user_verified)) = approved {
                 self.arm = Some(Arm::new(

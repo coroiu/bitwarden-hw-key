@@ -374,7 +374,7 @@ fn an_unmatched_tap_does_not_consume_the_approval() {
     for unmatched in [other.to_bytes(), registration(2).to_bytes(), vec![0x0B]] {
         let prompt = first_tap(&mut auth, &unmatched, 1);
         assert!(auth.is_armed(1));
-        auth.resolve(prompt.id, Decision::Deny, 1).unwrap();
+        auth.resolve(prompt.id, Decision::Cancel, 1).unwrap();
     }
     let _ = verify_assertion(&nfc(&mut auth, &message, 2), &request, &key);
 }
@@ -392,7 +392,7 @@ fn an_approval_is_bound_to_the_picked_account() {
         ..GetAssertionRequest::new(RP)
     };
     let prompt = first_tap(&mut auth, &only_second.to_bytes(), 1);
-    auth.resolve(prompt.id, Decision::Deny, 1).unwrap();
+    auth.resolve(prompt.id, Decision::Cancel, 1).unwrap();
 
     let response = nfc(&mut auth, &request.to_bytes(), 2);
     let assertion = verify_assertion(&response, &request, &first_key);
@@ -520,4 +520,120 @@ fn deleting_needs_the_pin() {
         auth.delete_device_credential(&id, 1),
         Err(DeleteError::Store(StoreError::NotFound))
     );
+}
+
+/// Approving a registration must not let the next tap sign in with a passkey
+/// whose ID the host chose as `user.id`.
+fn assert_no_sign_in_after(
+    auth: &mut Auth,
+    registration: &MakeCredentialRequest,
+    kind: PromptKind,
+) {
+    let victim = registration.user_id.clone();
+    let prompt = first_tap(auth, &registration.to_bytes(), 0);
+    assert_eq!(prompt.kind, kind);
+    auth.resolve(prompt.id, approve(None), 0).unwrap();
+    let request = GetAssertionRequest {
+        allow: vec![victim],
+        ..GetAssertionRequest::new(RP)
+    };
+    first_tap(auth, &request.to_bytes(), 1);
+    assert!(auth.is_armed(1), "not consumed");
+}
+
+fn victim_registration() -> MakeCredentialRequest {
+    MakeCredentialRequest {
+        rk: Some(true),
+        ..MakeCredentialRequest::new(RP, &[7; 16])
+    }
+}
+
+#[test]
+fn a_register_approval_does_not_sign() {
+    let mut auth = authenticator();
+    auth.set_vault_passkeys(vec![vault_passkey(7, "victim", 0)]);
+    assert_no_sign_in_after(&mut auth, &victim_registration(), PromptKind::Register);
+}
+
+#[test]
+fn an_excluded_match_approval_does_not_sign() {
+    let mut auth = authenticator();
+    auth.set_vault_passkeys(vec![vault_passkey(7, "victim", 0)]);
+    let request = MakeCredentialRequest {
+        exclude: vec![vec![7; 16]],
+        ..victim_registration()
+    };
+    assert_no_sign_in_after(&mut auth, &request, PromptKind::ExcludedMatch);
+}
+
+#[test]
+fn a_storage_full_approval_does_not_sign() {
+    let mut auth = authenticator();
+    for user in 0..crate::store::CAPACITY {
+        register(&mut auth, u8::try_from(user).unwrap() + 100);
+    }
+    auth.set_vault_passkeys(vec![vault_passkey(7, "victim", 0)]);
+    assert_no_sign_in_after(&mut auth, &victim_registration(), PromptKind::StorageFull);
+}
+
+#[test]
+fn a_registration_approval_covers_only_what_was_shown() {
+    let shown = registration(1);
+    let changed = [
+        MakeCredentialRequest {
+            rk: None,
+            ..shown.clone()
+        },
+        MakeCredentialRequest {
+            user_name: Some("mallory".to_owned()),
+            ..shown.clone()
+        },
+        MakeCredentialRequest {
+            user_display_name: Some("Mallory".to_owned()),
+            ..shown.clone()
+        },
+    ];
+    for request in changed {
+        let mut auth = authenticator();
+        arm(&mut auth, &shown.to_bytes(), None, 0);
+        first_tap(&mut auth, &request.to_bytes(), 1);
+        assert!(auth.is_armed(1));
+        assert!(auth.list_credentials().is_empty());
+    }
+}
+
+#[test]
+fn a_changed_retap_is_not_the_waiting_request() {
+    let mut auth = authenticator();
+    first_tap(&mut auth, &registration(1).to_bytes(), 0);
+    let changed = MakeCredentialRequest {
+        user_name: Some("mallory".to_owned()),
+        ..registration(1)
+    };
+    assert_eq!(nfc(&mut auth, &changed.to_bytes(), 1), [0x06]);
+}
+
+#[test]
+fn a_wrong_pin_drops_an_approval() {
+    let mut auth = authenticator();
+    register(&mut auth, 1);
+    auth.set_pin(PIN).unwrap();
+    arm(&mut auth, &GetAssertionRequest::new(RP).to_bytes(), None, 0);
+
+    assert!(auth.verify_pin("9999", 1).is_err());
+    assert!(!auth.is_armed(1));
+}
+
+#[test]
+fn a_later_deny_drops_an_approval() {
+    for transport in [Transport::Usb, Transport::Nfc] {
+        let mut auth = authenticator();
+        register(&mut auth, 1);
+        arm(&mut auth, &GetAssertionRequest::new(RP).to_bytes(), None, 0);
+
+        let _ = auth.begin(&[0x0B], transport, 1);
+        let id = auth.pending().expect("a prompt").id;
+        auth.resolve(id, Decision::Deny, 2).unwrap();
+        assert!(!auth.is_armed(2), "{transport:?}");
+    }
 }

@@ -32,6 +32,25 @@ impl Default for NfcConsent {
     }
 }
 
+/// What of a registration was shown to the user or decides what gets stored,
+/// beyond the relying party and user handle.
+#[derive(PartialEq, Eq)]
+struct Registration {
+    rk: bool,
+    user_name: Option<String>,
+    user_display_name: Option<String>,
+}
+
+impl Registration {
+    fn of(request: &MakeCredential) -> Self {
+        Self {
+            rk: request.rk,
+            user_name: request.user_name.clone(),
+            user_display_name: request.user_display_name.clone(),
+        }
+    }
+}
+
 /// A request that needs the user.
 pub(super) enum Request {
     MakeCredential(MakeCredential),
@@ -66,7 +85,7 @@ impl Request {
             && self.uv() == other.uv()
             && match (self, other) {
                 (Self::MakeCredential(a), Self::MakeCredential(b)) => {
-                    a.user_handle == b.user_handle
+                    a.user_handle == b.user_handle && Registration::of(a) == Registration::of(b)
                 }
                 (
                     Self::GetAssertion { candidates: a, .. },
@@ -84,6 +103,8 @@ pub(super) struct Arm {
     rp_id_hash: Option<[u8; 32]>,
     /// The user handle of a registration, or the picked credential ID.
     pub(super) account: Vec<u8>,
+    /// `Some` for a registration.
+    registration: Option<Registration>,
     /// The PIN was verified for the approval.
     uv: bool,
     expires_ms: u64,
@@ -101,6 +122,10 @@ impl Arm {
             kind,
             rp_id_hash: request.rp_id_hash(),
             account,
+            registration: match request {
+                Request::MakeCredential(request) => Some(Registration::of(request)),
+                _ => None,
+            },
             uv,
             expires_ms: now_ms.saturating_add(ARM_TIMEOUT_MS),
         }
@@ -117,9 +142,16 @@ impl Arm {
             && (self.uv || !request.uv())
             && match request {
                 Request::MakeCredential(request) => {
-                    self.kind == kind && self.account == request.user_handle
+                    self.kind == kind
+                        && self.account == request.user_handle
+                        && self.registration == Some(Registration::of(request))
                 }
-                Request::GetAssertion { candidates, .. } => candidates.contains(&self.account),
+                // A registration's account is a user handle the host chose, so
+                // it must never be read as a credential ID.
+                Request::GetAssertion { candidates, .. } => {
+                    matches!(self.kind, PromptKind::SignIn | PromptKind::SignInPick)
+                        && candidates.contains(&self.account)
+                }
                 Request::Selection => self.kind == PromptKind::Selection,
             }
     }
