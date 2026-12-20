@@ -1,5 +1,6 @@
 //! M3-08 spike (bead ai-bitwarden-hw-key-qqo.8, feature `nfc-spike`): the
-//! PN532 as an ISO14443-4A card. Answers the FIDO SELECT and a canned getInfo,
+//! PN532 as an ISO14443-4A card. ISO-DEP is done here, not by the PN532: its
+//! own emulation advertises FWI 9 (154 ms) and never asks for more time. Answers the FIDO SELECT and a canned getInfo,
 //! logs every APDU, and delays the FIDO responses in growing 100 ms steps to
 //! find how long the reader waits for one.
 //!
@@ -24,11 +25,15 @@ const NOT_READY: &str = "not ready in time";
 /// Longest response read: an extended `TgGetData` frame plus the ready byte.
 const READ_BUF: usize = 1 + pn532_frame::MAX_PAYLOAD + pn532_frame::OVERHEAD;
 
-const DELAY_STEP_MS: u64 = 100;
+const DELAY_STEP_MS: u64 = 300;
 const DELAY_MAX_MS: u64 = 3000;
 
 /// How long to wait for a reader before probing as one ourselves.
 const TARGET_WAIT: Duration = Duration::from_secs(30);
+
+/// RATS answer: TL, T0 (TA, TB, TC follow; FSC 64), TA (106 kbit/s only),
+/// TB (FWI 14, about 4.9 s; SFGI 0), TC (no CID, no NAD).
+const ATS: [u8; 5] = [0x05, 0x75, 0x00, 0xE0, 0x00];
 
 const FIDO_AID: [u8; 8] = [0xA0, 0x00, 0x00, 0x06, 0x47, 0x2F, 0x00, 0x01];
 
@@ -60,7 +65,7 @@ struct Pn532 {
 /// driven low. The pin is released again on return.
 pub fn prepare(p: NfcPeripherals, power: &mut AnyOutputPin) -> Nfc {
     let config = I2cConfig::new()
-        .baudrate(Hertz(100_000))
+        .baudrate(Hertz(400_000))
         .sda_enable_pullup(true)
         .scl_enable_pullup(true);
     let bus = I2cDriver::new(p.i2c, p.sda, p.scl, &config).expect("nfc: I2C0 init failed");
@@ -150,6 +155,7 @@ impl Pn532 {
     /// Polls the ready byte. `None` waits forever.
     fn wait_ready(&mut self, timeout: Option<Duration>) -> Result<(), String> {
         let start = Instant::now();
+        let mut yielded = start;
         loop {
             let mut status = [0];
             let irq_low = self.irq.is_low();
@@ -166,10 +172,13 @@ impl Pn532 {
             if timeout.is_some_and(|limit| waited > limit) {
                 return Err(NOT_READY.into());
             }
-            if waited < Duration::from_millis(100) {
-                Ets::delay_ms(1);
+            // Busy polling: RATS wants its answer within 5 ms and a tick is
+            // 10 ms. One tick off now and then feeds the idle task.
+            if yielded.elapsed() < Duration::from_millis(500) {
+                Ets::delay_us(100);
             } else {
                 FreeRtos::delay_ms(10);
+                yielded = Instant::now();
             }
         }
     }
@@ -220,8 +229,8 @@ impl Pn532 {
         let short = Some(Duration::from_millis(200));
         // SAMConfiguration: normal mode, 1 s virtual-card timeout, drive IRQ.
         self.command(&[0x14, 0x01, 0x14, 0x01], 2, short)?;
-        // SetParameters: automatic ATR_RES and ISO14443-4 PICC emulation.
-        self.command(&[0x12, 0x24], 2, short)?;
+        // SetParameters: automatic ATR_RES, no ISO14443-4 PICC emulation.
+        self.command(&[0x12, 0x04], 2, short)?;
         Ok(version)
     }
 
@@ -274,14 +283,14 @@ impl Pn532 {
         report
     }
 
-    /// `TgInitAsTarget`, passive and PICC only. Waits [`TARGET_WAIT`] for a reader.
+    /// `TgInitAsTarget`, passive only. Returns on the first frame, the RATS. Waits [`TARGET_WAIT`] for a reader.
     fn target_init(&mut self) -> Result<Vec<u8>, String> {
-        let mut command = vec![0x8C, 0x05];
+        let mut command = vec![0x8C, 0x01];
         command.extend_from_slice(&[0x04, 0x00, 0x12, 0x34, 0x56, 0x20]); // SENS_RES, NFCID1t, SEL_RES
         command.extend_from_slice(&[0; 18]); // FeliCa parameters
         command.extend_from_slice(&[0; 10]); // NFCID3t
         command.extend_from_slice(&[0, 0]); // no general or historical bytes
-        self.command(&command, pn532_frame::MAX_PAYLOAD, Some(TARGET_WAIT))
+        self.command(&command, 16, Some(TARGET_WAIT))
     }
 }
 
@@ -300,6 +309,9 @@ struct Card {
     ramp: Ramp,
     start: Instant,
     activations: u32,
+    /// ISO-DEP block number of the reader's last I-block, and our last block.
+    block_number: u8,
+    last_block: Vec<u8>,
     /// Lines held back until the response is on its way.
     lines: Vec<String>,
 }
@@ -317,7 +329,7 @@ struct Session {
 
 impl Card {
     fn new(nfc: Nfc) -> Self {
-        Self { nfc, ramp: Ramp::default(), start: Instant::now(), activations: 0, lines: Vec::new() }
+        Self { nfc, ramp: Ramp::default(), start: Instant::now(), activations: 0, block_number: 0, last_block: Vec::new(), lines: Vec::new() }
     }
 
     fn note(&mut self, line: &str) {
@@ -375,9 +387,18 @@ impl Card {
             );
             match self.nfc.pn532.target_init() {
                 Ok(activation) => {
+                    // Answer first, log afterwards.
+                    let answered = if activation.get(1) == Some(&0xE0) {
+                        self.transmit(&ATS)
+                    } else {
+                        Err("first frame is not RATS".into())
+                    };
                     self.activations += 1;
                     self.note_bytes(&format!("ACTIVATED #{} mode+initiator", self.activations), &activation);
-                    self.session();
+                    match answered {
+                        Ok(()) => self.session(),
+                        Err(e) => self.note(&format!("no session: {e}")),
+                    }
                 }
                 Err(e) if e == NOT_READY => {
                     log::info!("nfc: no reader in {TARGET_WAIT:?}");
@@ -471,36 +492,69 @@ impl Card {
         }
     }
 
-    /// The next command APDU (joining PN532 "more information" pieces) and when
-    /// the last `TgGetData` returned.
+    /// The next command APDU (joining chained I-blocks) and when its last
+    /// block arrived.
     fn receive(&mut self) -> Result<(Vec<u8>, Instant), String> {
         let mut apdu = Vec::new();
         loop {
             let data = self
                 .nfc
                 .pn532
-                .command(&[0x86], pn532_frame::MAX_PAYLOAD, Some(Duration::from_secs(5)))?;
+                .command(&[0x88], pn532_frame::MAX_PAYLOAD, Some(Duration::from_secs(8)))?;
             let received = Instant::now();
-            let Some((&status, rest)) = data.split_first() else {
-                return Err("empty TgGetData".into());
+            let Some((&status, block)) = data.split_first() else {
+                return Err("empty TgGetInitiatorCommand".into());
             };
-            if status & 0x3F != 0 {
-                return Err(format!("TgGetData status 0x{status:02x}"));
+            if status != 0 {
+                return Err(format!("TgGetInitiatorCommand status 0x{status:02x}"));
             }
-            apdu.extend_from_slice(rest);
-            if status & 0x40 == 0 {
-                return Ok((apdu, received));
+            match block.split_first() {
+                // I-block: acknowledge while chaining.
+                Some((&pcb, information)) if pcb & 0xE2 == 0x02 => {
+                    self.block_number = pcb & 0x01;
+                    apdu.extend_from_slice(information);
+                    if pcb & 0x10 == 0 {
+                        return Ok((apdu, received));
+                    }
+                    self.transmit_block(vec![0xA2 | self.block_number])?;
+                }
+                // R-block: the reader wants our last block again.
+                Some((&pcb, _)) if pcb & 0xE6 == 0xA2 => {
+                    self.note(&format!("R-block 0x{pcb:02x}, repeating"));
+                    let block = self.last_block.clone();
+                    self.transmit_block(block)?;
+                }
+                // S(DESELECT)
+                Some((0xC2, _)) => {
+                    self.transmit_block(vec![0xC2])?;
+                    return Err("deselected".into());
+                }
+                _ => self.note(&format!("ignored block {block:02x?}")),
             }
         }
     }
 
+    /// One unchained I-block; every response here fits one frame.
     fn send(&mut self, response: &[u8]) -> Result<(), String> {
-        let mut command = vec![0x8E];
-        command.extend_from_slice(response);
+        let mut block = vec![0x02 | self.block_number];
+        block.extend_from_slice(response);
+        self.transmit_block(block)
+    }
+
+    fn transmit_block(&mut self, block: Vec<u8>) -> Result<(), String> {
+        let sent = self.transmit(&block);
+        self.last_block = block;
+        sent
+    }
+
+    /// `TgResponseToInitiator`; the PN532 adds the CRC.
+    fn transmit(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let mut command = vec![0x90];
+        command.extend_from_slice(bytes);
         let data = self.nfc.pn532.command(&command, 2, Some(Duration::from_secs(2)))?;
         match data.first() {
             Some(0) => Ok(()),
-            other => Err(format!("TgSetData status {other:02x?}")),
+            other => Err(format!("TgResponseToInitiator status {other:02x?}")),
         }
     }
 }
