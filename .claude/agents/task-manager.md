@@ -38,7 +38,7 @@ bd show {ID}               # detail + comments for suspicious ones
 ```
 
 Check for:
-1. **Status drift** — beads marked `in_progress` with no recent activity/comments; beads that are done in reality but still open; `inreview` beads whose branch was already merged.
+1. **Status drift** — beads marked `in_progress` with no recent activity/comments; beads that are done in reality but still open; beads marked READY_FOR_REVIEW whose branch was already merged.
 2. **Dependency correctness** — is the `--deps` graph right? Anything dispatched that actually has an unresolved blocker? Any epic child missing a dependency it clearly needs?
 3. **Orphans & vagueness** — beads with no parent that should be epic children; beads with vague descriptions lacking file:line references (violates CLAUDE.md's investigation rule).
 4. **Stale work** — open beads with no activity in 3+ days (the session-start hook also surfaces these).

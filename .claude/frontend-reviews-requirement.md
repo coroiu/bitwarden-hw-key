@@ -36,7 +36,7 @@ Skill(skill="web-interface-guidelines")
 ### Workflow
 
 ```
-Implement → Run tests → Run RAMS → Run web-interface-guidelines → Fix issues → Mark inreview
+Implement → Run tests → Run RAMS → Run web-interface-guidelines → Fix issues → Comment READY_FOR_REVIEW
 ```
 
 ### 3. Document Results on Bead
