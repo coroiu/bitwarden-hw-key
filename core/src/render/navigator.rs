@@ -35,6 +35,7 @@ pub struct Navigator {
     pending_output: Vec<OutputRequest>,
     pending_answers: Vec<(u32, PromptAnswer)>,
     pending_pin: Vec<PinRequest>,
+    pending_disarm: bool,
     /// The stack depth below the interrupt screen, while one is shown.
     interrupt_floor: Option<usize>,
     test_build: bool,
@@ -51,6 +52,7 @@ impl Navigator {
             pending_output: Vec::new(),
             pending_answers: Vec::new(),
             pending_pin: Vec::new(),
+            pending_disarm: false,
             interrupt_floor: None,
             test_build: false,
         }
@@ -127,6 +129,7 @@ impl Navigator {
             Action::Emit(request) => self.pending_output.push(request),
             Action::Answer { prompt_id, answer } => self.pending_answers.push((prompt_id, answer)),
             Action::Pin(request) => self.pending_pin.push(request),
+            Action::Disarm => self.pending_disarm = true,
             Action::None => {}
         }
     }
@@ -150,6 +153,18 @@ impl Navigator {
     /// Drains the PIN operations widgets asked for since the last call.
     pub fn take_pin_requests(&mut self) -> Vec<PinRequest> {
         std::mem::take(&mut self.pending_pin)
+    }
+
+    /// Whether the user withdrew an NFC approval since the last call.
+    pub fn take_disarm(&mut self) -> bool {
+        std::mem::take(&mut self.pending_disarm)
+    }
+
+    /// Tells every screen that the display is going to sleep.
+    pub fn sleep(&mut self) {
+        for screen in &mut self.stack {
+            screen.sleep();
+        }
     }
 
     /// Whether the screen on top wants [`Navigator::fido_status`].
@@ -200,7 +215,11 @@ impl Navigator {
     /// See `Screen::tick`; `size` is the render target's.
     pub fn tick(&mut self, now: Instant, size: Size) -> Redraw {
         let chrome = compute_chrome(size);
-        self.current_mut().tick(now, &chrome)
+        let redraw = self.current_mut().tick(now, &chrome);
+        for action in self.current_mut().poll_actions() {
+            self.apply_action(action);
+        }
+        redraw
     }
 
     /// Shows the "TEST BUILD" banner on every screen.
@@ -225,6 +244,11 @@ impl Navigator {
                 self.apply_action(action);
             }
             NavIntent::Back => {
+                // Cancel wins over whatever the same input batch approved or
+                // asked of the security key but has not been carried out.
+                self.pending_answers
+                    .retain(|(_, answer)| !matches!(answer, PromptAnswer::Approve { .. }));
+                self.pending_pin.clear();
                 if self.current().focused_captures_back() {
                     let action = self.current_mut().forward_to_focused(intent);
                     self.apply_action(action);

@@ -83,6 +83,8 @@ pub enum Action {
     /// A PIN operation for `Platform::fido`. Accumulated like `Answer`; the
     /// outcome goes to [`Widget::on_fido_result`].
     Pin(PinRequest),
+    /// Withdraw the NFC approval waiting for its tap.
+    Disarm,
     /// No navigation-stack action.
     #[default]
     None,
@@ -204,6 +206,16 @@ pub trait Widget {
     fn tick(&mut self, _now: Instant) -> bool {
         false
     }
+
+    /// Asked of every widget on the top screen after [`Widget::tick`]: what
+    /// passing time (not input) made it want.
+    fn poll_action(&mut self) -> Action {
+        Action::None
+    }
+
+    /// The display is going to sleep. Every widget on the stack hears it and
+    /// drops what must not reappear unasked: revealed secrets, typed digits.
+    fn on_sleep(&mut self) {}
 
     /// Whether `NavIntent::Back` goes to [`Widget::on_intent`] instead of
     /// popping the screen.

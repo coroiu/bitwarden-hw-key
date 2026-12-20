@@ -89,6 +89,7 @@ impl Step {
 /// The digit wheel and the flow around it.
 pub struct PinEntryView {
     purpose: Purpose,
+    first_step: Step,
     step: Step,
     rng: PinRng,
     /// Digits taken so far in this step.
@@ -114,6 +115,7 @@ impl PinEntryView {
         let selected = random_digit(&rng);
         Self {
             purpose,
+            first_step: step,
             step,
             rng,
             digits: String::new(),
@@ -520,6 +522,15 @@ impl Widget for PinEntryView {
         })
     }
 
+    /// Whoever wakes the display may not be who started typing.
+    fn on_sleep(&mut self) {
+        self.current.clear();
+        self.first.clear();
+        self.submitted.clear();
+        self.message = None;
+        self.restart(self.first_step);
+    }
+
     fn tick(&mut self, now: Instant) -> bool {
         match self.cooldown_until {
             Some(until) => self.show_cooldown(until.saturating_duration_since(now)),
@@ -563,4 +574,4 @@ pub fn pin_entry_screen(view: PinEntryView) -> Screen {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

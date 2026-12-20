@@ -122,6 +122,7 @@ fn an_interrupt_over_the_detail_view_restores_it_after_the_answer() {
     let fido = FakeFido::default();
     let mut platform = TestPlatform::new(fido.clone());
     let (input, shown) = (platform.input.clone(), platform.display.clone());
+    let clock = platform.clock.clone();
 
     let mut detail = Vec::new();
     let mut interrupt = Vec::new();
@@ -136,6 +137,7 @@ fn an_interrupt_over_the_detail_view_restores_it_after_the_answer() {
         5 => {
             interrupt = shown.0.borrow().frame.clone();
             assert!(fido.0.borrow().answers.is_empty());
+            clock.advance(crate::fido_request_view::INPUT_DELAY);
             input.0.borrow_mut().push(Back);
         }
         _ => {}
@@ -275,7 +277,7 @@ fn the_test_build_banner_is_on_every_screen_when_enabled() {
     assert!(banner_pixels(&mut app) > 500, "vault list");
     app.handle_input(vec![Activate]);
     assert!(banner_pixels(&mut app) > 500, "detail");
-    app.present_interrupt(crate::fido_request_view::fido_request_screen(&pending(1, "a")));
+    app.present_interrupt(crate::fido_request_view::fido_request_screen(&pending(1, "a"), None));
     assert!(banner_pixels(&mut app) > 500, "request");
 }
 
@@ -439,6 +441,47 @@ fn the_link_checks_the_pin_itself() {
     assert!(!link.status().pin_unlocked);
     // The response is still there for the transport.
     assert!(lock(&link).take_response(id).is_some());
+}
+
+#[test]
+fn an_approval_at_the_deadline_costs_nothing_and_opens_nothing() {
+    let mut link = real(MemStore::default());
+    link.set_pin("1234").unwrap();
+    let id = begin(&link, "example.com", true);
+    let deadline = lock(&link).pending().unwrap().deadline_ms;
+
+    let result = resolve_at(&link, id, approve(Some("1234")), deadline);
+
+    assert_eq!(result, Err(FidoError::NoSuchPrompt));
+    assert!(!link.status().pin_unlocked);
+    assert_eq!(lock(&link).take_response(id), Some(vec![0x2F]), "timed out");
+}
+
+#[test]
+fn an_nfc_approval_waits_for_one_tap_and_can_be_withdrawn() {
+    let mut link = real(MemStore::default());
+    let mut request = MakeCredentialRequest::new("nfc.example", b"user");
+    request.rk = Some(true);
+    let tap = |link: &Real| {
+        let _ = lock(link).begin(&request.to_bytes(), Transport::Nfc, now_ms());
+    };
+    let arm = |link: &mut Real| {
+        tap(link);
+        let pending = link.pending_prompt().unwrap();
+        assert!(pending.prompt.arm_only);
+        link.resolve(pending.prompt.id, approve(None)).unwrap();
+    };
+
+    arm(&mut link);
+    let status = link.status();
+    assert!(status.nfc_armed && status.nfc_arm_remaining > Duration::from_secs(29));
+    link.cancel_arm();
+    assert!(!link.status().nfc_armed && link.status().nfc_arm_remaining.is_zero());
+
+    arm(&mut link);
+    tap(&link);
+    assert!(!link.status().nfc_armed, "the second tap used it");
+    assert_eq!(link.list_credentials().len(), 1);
 }
 
 #[test]

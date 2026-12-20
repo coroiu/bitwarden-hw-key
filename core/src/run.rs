@@ -118,7 +118,7 @@ use std::time::Duration;
 
 use crate::app::App;
 use crate::fido::{FidoLink, PendingPrompt, PromptAnswer};
-use crate::fido_request_view::fido_request_screen;
+use crate::fido_request_view::{fido_request_screen, tap_again_screen};
 use crate::platform::{Clock, DisplayPower, DisplaySurface, HidLinkState, InputSource, KeyboardOutput, Platform, PowerControl, Storage};
 use crate::sync_source::SyncSource;
 use crate::vault_persistence;
@@ -258,21 +258,45 @@ impl FrameTiming {
     }
 }
 
-/// Makes the interrupt screen match the security key's pending prompt. Returns
-/// whether the screen changed.
-fn show_prompt(app: &mut App, pending: Option<&PendingPrompt>, shown: &mut Option<u32>) -> bool {
-    let id = pending.map(|p| p.prompt.id);
-    if id == *shown {
+/// What the security key has put above the user's screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Interrupt {
+    /// The request screen of this prompt.
+    Request(u32),
+    /// An NFC approval waits for its tap.
+    TapAgain,
+}
+
+/// Makes the interrupt screen match the security key: its pending prompt, else
+/// an NFC approval waiting for its tap, else nothing. Returns whether the
+/// screen changed.
+fn show_interrupt(
+    app: &mut App,
+    fido: &mut impl FidoLink,
+    pending: Option<&PendingPrompt>,
+    shown: &mut Option<Interrupt>,
+) -> bool {
+    let mut arm_remaining = Duration::ZERO;
+    let wanted = match pending {
+        Some(pending) => Some(Interrupt::Request(pending.prompt.id)),
+        None => {
+            let status = fido.status();
+            arm_remaining = status.nfc_arm_remaining;
+            status.nfc_armed.then_some(Interrupt::TapAgain)
+        }
+    };
+    if wanted == *shown {
         if let Some(pending) = pending {
             app.update_prompt(pending);
         }
         return false;
     }
-    match pending {
-        Some(pending) => app.present_interrupt(fido_request_screen(pending)),
-        None => app.dismiss_interrupt(),
+    match (wanted, pending) {
+        (_, Some(pending)) => app.present_interrupt(fido_request_screen(pending, fido.pin_rng())),
+        (Some(_), None) => app.present_interrupt(tap_again_screen(arm_remaining)),
+        (None, None) => app.dismiss_interrupt(),
     }
-    *shown = id;
+    *shown = wanted;
     true
 }
 
@@ -282,8 +306,12 @@ pub(crate) fn serve_security_key(fido: &mut impl FidoLink, app: &mut App) {
     loop {
         let requests = app.take_pin_requests();
         let answers = app.take_answers();
-        if requests.is_empty() && answers.is_empty() {
+        let disarm = app.take_disarm();
+        if requests.is_empty() && answers.is_empty() && !disarm {
             return;
+        }
+        if disarm {
+            fido.cancel_arm();
         }
         for request in requests {
             let result = fido.apply_pin(&request);
@@ -444,8 +472,7 @@ pub fn run<P: Platform, S: SyncSource>(
     // doesn't re-fire it every subsequent iteration once eligible -- see
     // the module doc's "Deep sleep" section.
     let mut deep_sleep_triggered = false;
-    // The security key prompt currently shown as an interrupt.
-    let mut shown_prompt: Option<u32> = None;
+    let mut shown: Option<Interrupt> = None;
 
     platform.fido().set_vault_passkeys(&app.vault_items());
 
@@ -457,15 +484,15 @@ pub fn run<P: Platform, S: SyncSource>(
         // Security key requests come before input: whatever was pressed in
         // the iteration that changes the screen was aimed at the old one.
         let pending = platform.fido().pending_prompt();
-        let was_shown = shown_prompt;
-        if show_prompt(app, pending.as_ref(), &mut shown_prompt) {
+        let was_shown = shown;
+        if show_interrupt(app, platform.fido(), pending.as_ref(), &mut shown) {
             intents.clear();
         }
-        if shown_prompt.is_some() || was_shown.is_some() {
+        if shown.is_some() || was_shown.is_some() {
             last_input = frame_start;
         }
         // Unlike a sync, a new request for the user wakes the display.
-        if shown_prompt.is_some() && shown_prompt != was_shown && power_state == PowerState::Asleep {
+        if shown.is_some() && shown != was_shown && power_state == PowerState::Asleep {
             match platform.display().set_power(DisplayPower::On) {
                 Ok(()) => power_errors.on_ok(),
                 Err(error) => power_errors.on_err(&error),
@@ -499,8 +526,8 @@ pub fn run<P: Platform, S: SyncSource>(
 
         if intents.is_empty() {
             // Never sleeps while a request is waiting.
-            let idle_timeout = idle_timeout.filter(|_| shown_prompt.is_none());
-            let deep_sleep_timeout = deep_sleep_timeout.filter(|_| shown_prompt.is_none());
+            let idle_timeout = idle_timeout.filter(|_| shown.is_none());
+            let deep_sleep_timeout = deep_sleep_timeout.filter(|_| shown.is_none());
             if let Some(idle_timeout) = idle_timeout {
                 if power_state == PowerState::Active && frame_start.saturating_duration_since(last_input) >= idle_timeout {
                     match platform.display().set_power(DisplayPower::Off) {
@@ -510,6 +537,7 @@ pub fn run<P: Platform, S: SyncSource>(
                     power_state = PowerState::Asleep;
                     // The PIN unlock window ends with the screen.
                     platform.fido().lock_pin();
+                    app.sleep();
                 }
             }
 
@@ -549,6 +577,9 @@ pub fn run<P: Platform, S: SyncSource>(
                     app.mark_dirty();
                 }
                 PowerState::Active => {
+                    // Widgets that wait before accepting input learn the
+                    // time of this input, not of the previous frame.
+                    app.tick(frame_start);
                     app.handle_input(intents);
 
                     // Drain any `Action::Emit`s the just-dispatched intents
@@ -621,6 +652,8 @@ pub fn run<P: Platform, S: SyncSource>(
         }
 
         app.tick(frame_start);
+        // Time alone can answer a request.
+        serve_security_key(platform.fido(), app);
 
         // Blanked while `Asleep`: skip render+flush entirely rather than
         // rendering into a framebuffer nothing will show. `app.dirty()`

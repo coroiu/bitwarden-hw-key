@@ -336,6 +336,18 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         self.arm.as_ref().is_some_and(|arm| arm.is_live(now_ms))
     }
 
+    /// How long the approval still waits for the second NFC tap; 0 without
+    /// one.
+    #[must_use]
+    pub fn arm_remaining_ms(&self, now_ms: u64) -> u64 {
+        self.arm.as_ref().map_or(0, |arm| arm.remaining_ms(now_ms))
+    }
+
+    /// Withdraws an approval waiting for its tap.
+    pub fn disarm(&mut self) {
+        self.arm = None;
+    }
+
     /// Hands the response of a resolved prompt to the transport that began it,
     /// once. Only the most recent one is held.
     pub fn take_response(&mut self, prompt_id: u32) -> Option<Vec<u8>> {

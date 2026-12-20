@@ -2,10 +2,12 @@
 
 use std::cell::RefCell;
 use std::convert::Infallible;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::app::App;
 use crate::platform::{
     Clock, DisplayPower, DisplaySurface, FrameBuffer565, HidLinkState, InputSource, KeyboardOutput,
     OutputRequest, Platform, PowerControl, Rectangle, Storage,
@@ -23,6 +25,8 @@ pub(crate) struct FakeState {
     pub vault_pushes: Vec<Vec<String>>,
     pub destructive_calls: u32,
     pub pin_locks: u32,
+    pub disarms: u32,
+    pub rng: Option<PinRng>,
     pub status: FidoStatus,
     /// Every PIN operation, in order.
     pub pin_requests: Vec<PinRequest>,
@@ -86,7 +90,7 @@ impl FidoLink for FakeFido {
         state.refusals.pop_front().map_or(Ok(()), Err)
     }
     fn pin_rng(&mut self) -> Option<PinRng> {
-        None
+        self.0.borrow().rng.clone()
     }
     fn list_credentials(&mut self) -> Vec<PasskeyInfo> {
         self.0.borrow().device.clone()
@@ -106,6 +110,11 @@ impl FidoLink for FakeFido {
     }
     fn lock_pin(&mut self) {
         self.0.borrow_mut().pin_locks += 1;
+    }
+    fn cancel_arm(&mut self) {
+        let mut state = self.0.borrow_mut();
+        state.disarms += 1;
+        state.status.nfc_armed = false;
     }
     fn factory_reset(&mut self) -> Result<(), FidoError> {
         self.0.borrow_mut().destructive_calls += 1;
@@ -279,6 +288,28 @@ impl<F: FidoLink> Platform for TestPlatform<F> {
     fn fido(&mut self) -> &mut F {
         &mut self.fido
     }
+}
+
+/// Writes the current screen to `target/fido-ui/<name>.png`.
+pub(crate) fn dump_screen(app: &mut App, name: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/fido-ui");
+    std::fs::create_dir_all(&dir).unwrap();
+    let framebuffer = app.render();
+    let (width, height) = (framebuffer.width(), framebuffer.height());
+    let bytes = bytes(framebuffer);
+    let image = image::RgbImage::from_fn(width, height, |x, y| {
+        let at = ((y * width + x) * 2) as usize;
+        let pixel = u16::from_be_bytes([bytes[at], bytes[at + 1]]);
+        let scale = |value: u16, max: u16| (u32::from(value) * 255 / u32::from(max)) as u8;
+        image::Rgb([
+            scale(pixel >> 11, 31),
+            scale((pixel >> 5) & 63, 63),
+            scale(pixel & 31, 31),
+        ])
+    });
+    let path = dir.join(format!("{name}.png"));
+    image.save(&path).unwrap();
+    path
 }
 
 /// A sync source whose content the test can change while `run` holds it.
