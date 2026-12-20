@@ -9,4 +9,6 @@
 
 pub mod credentials;
 pub mod desktop;
+pub mod fido;
+pub mod loopback;
 pub mod platform;

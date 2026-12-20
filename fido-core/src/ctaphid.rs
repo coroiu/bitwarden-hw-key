@@ -113,6 +113,19 @@ impl Ctaphid {
         self.out.pop_front()
     }
 
+    /// The host went away: drops the running transaction and any reports not
+    /// yet sent, and withdraws the prompt being waited for.
+    pub fn disconnect<S: FidoStore, R: CryptoRngCore>(
+        &mut self,
+        auth: &mut Authenticator<S, R>,
+        now_ms: u64,
+    ) {
+        if let Some(cid) = self.busy_cid() {
+            self.abort(auth, cid, now_ms);
+        }
+        self.out.clear();
+    }
+
     /// Handles one output report from the host.
     pub fn feed<S: FidoStore, R: CryptoRngCore>(
         &mut self,
@@ -211,6 +224,10 @@ impl Ctaphid {
             return self.init(auth, cid, &data[..NONCE_LEN], now_ms);
         }
         if self.busy_cid().is_some_and(|busy| busy != cid) {
+            // `CANCEL` is never replied to, so another channel's is dropped.
+            if command == CMD_CANCEL {
+                return;
+            }
             return self.error(cid, HidError::ChannelBusy);
         }
         if command == CMD_CANCEL {
