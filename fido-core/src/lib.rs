@@ -25,6 +25,7 @@ pub mod ctaphid;
 mod get_assertion;
 pub mod info;
 mod make_credential;
+pub mod nfc;
 mod params;
 pub mod pin;
 pub mod rng;
