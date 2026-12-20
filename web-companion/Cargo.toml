@@ -114,6 +114,10 @@ bitwarden-sync = { git = "https://github.com/bitwarden/sdk-internal", rev = "99f
 bitwarden-api-api = { git = "https://github.com/bitwarden/sdk-internal", rev = "99ffb6ef5f07c1b344f0e8ceb4da37f27482e9f6" }
 bitwarden-crypto = { git = "https://github.com/bitwarden/sdk-internal", rev = "99ffb6ef5f07c1b344f0e8ceb4da37f27482e9f6" }
 
+# The SDK's own base64url type, for the string fields of a decrypted passkey
+# (`src/vault.rs`).
+bitwarden-encoding = { git = "https://github.com/bitwarden/sdk-internal", rev = "99ffb6ef5f07c1b344f0e8ceb4da37f27482e9f6" }
+
 # `bitwarden_sync::SyncHandler` is defined with `#[async_trait::async_trait]`
 # (see sdk-internal crates/bitwarden-sync/src/handler.rs) -- external
 # implementors (our `CipherCaptureHandler` in src/vault.rs) apply the same
