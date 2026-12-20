@@ -53,7 +53,7 @@
 //!    re-chunked into many ~64-byte transactions internally, each with
 //!    its own fixed per-transaction setup/completion overhead. A 108KB
 //!    frame at 64 bytes/transaction is ~1700 transactions. Fixed by
-//!    enabling DMA (see [`DMA_CHUNK_BYTES`] for the exact chunk size —
+//!    enabling DMA (see [`BAND_BYTES`] for the exact chunk size —
 //!    ESP32-S3's SPI hardware has its own fixed 32,768-byte-per-
 //!    transaction ceiling, so this is a handful of large DMA
 //!    transactions per frame, not literally one).
@@ -74,12 +74,15 @@
 //! `PinDriver`, and never touches `mipidsi`'s `Display`/`Interface`
 //! abstraction again. [`St7789Surface::flush`] then:
 //! 1. Sends `WriteMemoryStart` (RAMWR, DCS `0x2C`) directly.
-//! 2. Converts the whole framebuffer to panel-byte-order (big-endian)
-//!    bytes via [`bhk_core::platform::FrameBuffer565::write_be_bytes`]
-//!    into a persistent, pre-allocated `FRAME_BYTES`-sized buffer (a
-//!    single tight per-pixel loop, no `Point` computation, no
-//!    `Interface`/`InterfacePixelFormat` dispatch).
-//! 3. Writes that whole buffer in **one** `SpiDevice::write` call.
+//! 2. Converts [`BAND_ROWS`] rows at a time to panel byte order
+//!    (big-endian) with
+//!    [`bhk_core::platform::FrameBuffer565::write_region_be_bytes`] (no
+//!    `Point` computation, no `Interface`/`InterfacePixelFormat` dispatch)
+//!    into a small internal DMA buffer.
+//! 3. Sends each band as one `SpiDevice::write`; the panel carries on the
+//!    memory write across them. A whole-frame buffer would take 108,800
+//!    bytes of internal RAM, which the board does not have to spare
+//!    (bead ai-bitwarden-hw-key-qqo.45).
 //!
 //! The `CASET`/`RASET` address-window command bytes ([`CASET_ARGS`],
 //! [`RASET_ARGS`]) are sent **once**, in `new`, not per frame — this
@@ -95,7 +98,7 @@
 //! with a human watching the actual panel, not just that this compiles
 //! and boots.
 use bhk_core::platform::Rectangle;
-use bhk_core::platform::{DisplayPower, DisplaySurface, FrameBuffer565};
+use bhk_core::platform::{row_bands, DisplayPower, DisplaySurface, FrameBuffer565};
 use embedded_hal::digital::OutputPin;
 use embedded_hal::spi::SpiDevice;
 use esp_idf_hal::delay::Delay;
@@ -171,46 +174,16 @@ const SPI_BAUDRATE_MHZ: u32 = 40;
 const NATIVE_WIDTH: u16 = 170;
 const NATIVE_HEIGHT: u16 = 320;
 
-/// Total bytes in one full-panel Rgb565 frame (320 * 170 * 2 =
-/// 108,800). Used as the size of [`St7789Surface`]'s persistent
-/// raw-bytes scratch buffer. **Not** used directly as the DMA
-/// `max_transfer_sz` — see [`DMA_CHUNK_BYTES`] for why a single
-/// transaction can't be this big.
-const FRAME_BYTES: usize = DISPLAY_WIDTH as usize * DISPLAY_HEIGHT as usize * 2;
+/// Rows per DMA transaction.
+const BAND_ROWS: u32 = 16;
 
-/// The DMA channel's `max_transfer_sz`, and therefore the largest single
-/// SPI transaction `esp_idf_hal::spi::SpiDeviceDriver::write` will issue
-/// per chunk (its own inherent `write()` internally splits any buffer
-/// larger than this into multiple chunk-sized transactions — confirmed
-/// by reading `esp-idf-hal-0.45.2`'s `src/spi.rs`).
-///
-/// **Hardware-confirmed constraint, not a config choice**: a first
-/// attempt set this to the full `FRAME_BYTES` (108,800), aiming for
-/// exactly one transaction per frame, and it failed on every single
-/// frame with `E spi_master: check_trans_valid(1083): txdata transfer >
-/// hardware max supported len` — the screen silently stopped updating
-/// entirely (`bhk_core::run`'s loop drops `flush` errors), which is
-/// worse than the pre-DMA baseline, not better. Traced to ESP-IDF's own
-/// source (`components/hal/esp32s3/include/hal/spi_ll.h`):
-/// `SPI_LL_DMA_MAX_BIT_LEN = 1 << 18` bits = 32,768 bytes — a genuine
-/// SPI *hardware register width* limit on this chip for a single DMA
-/// transaction's length field, enforced in
-/// `components/esp_driver_spi/src/gpspi/spi_master.c`'s
-/// `check_trans_valid`, regardless of how large `max_transfer_sz` (a
-/// separate, buffer-*allocation*-size config knob) is set to. This is
-/// NOT something `Dma::Auto(size)` can override by picking a bigger
-/// `size` — 32,768 bytes is the hard ceiling for this SoC.
-///
-/// `FRAME_BYTES / 4 = 27,200` bytes (a clean 4-way split, comfortably
-/// under the 32,768 cap, and a multiple of 4 as `Dma::max_transfer_size`
-/// requires) — still a massive reduction from the pre-DMA baseline's
-/// ~64-byte-capped FIFO-only transactions (bead ego's original
-/// diagnosis), just not the single-transaction ideal originally aimed
-/// for.
-const DMA_CHUNK_BYTES: usize = FRAME_BYTES / 4;
+/// Size of the one DMA buffer and of the largest SPI transaction. The chip
+/// caps a transaction at 32,768 bytes (`SPI_LL_DMA_MAX_BIT_LEN`); a bigger
+/// one fails every frame.
+const BAND_BYTES: usize = DISPLAY_WIDTH as usize * BAND_ROWS as usize * 2;
 
 /// A raw, internal (never-PSRAM), DMA-capable heap allocation for
-/// [`St7789Surface`]'s persistent `frame_bytes` scratch buffer.
+/// [`St7789Surface`]'s persistent `band_bytes` scratch buffer.
 ///
 /// # Why not `Vec<u8>` (bead ai-bitwarden-hw-key-gty.9 PSRAM follow-up)
 ///
@@ -273,8 +246,8 @@ impl DmaBuffer {
         // correctness bug that would only show up as a corrupted/blank
         // panel on real hardware.
         let external = unsafe { esp_idf_hal::sys::esp_ptr_external_ram(ptr.cast()) };
-        log::info!("st7789: frame_bytes DMA buffer at {ptr:p} ({len} bytes), external_ram={external}");
-        assert!(!external, "frame_bytes (the SPI DMA source) must be internal RAM, not PSRAM -- got external_ram=true at {ptr:p}");
+        log::info!("st7789: band_bytes DMA buffer at {ptr:p} ({len} bytes), external_ram={external}");
+        assert!(!external, "band_bytes (the SPI DMA source) must be internal RAM, not PSRAM -- got external_ram=true at {ptr:p}");
 
         Self { ptr, len }
     }
@@ -458,7 +431,7 @@ pub struct St7789Surface {
     /// rather than allocated fresh, since its size never changes. Pinned
     /// to internal DMA-capable RAM (never PSRAM) — see [`DmaBuffer`]'s
     /// doc comment.
-    frame_bytes: DmaBuffer,
+    band_bytes: DmaBuffer,
     backlight: CtrlPin,
     /// False while the controller's address window is a partial one.
     window_is_full: bool,
@@ -514,12 +487,12 @@ impl St7789Surface {
         // part of the fix (without it, ESP-IDF's SPI master driver caps
         // a single hardware transaction at 64 bytes on this chip,
         // silently re-chunking any larger `write()`). `max_transfer_sz`
-        // is `DMA_CHUNK_BYTES`, not the full `FRAME_BYTES` -- see that
+        // is one band, not the full frame -- see that
         // constant's doc comment for the hardware register-width ceiling
         // (32,768 bytes on this chip) that makes a single whole-frame
         // transaction impossible, discovered when a first attempt at
         // exactly that silently broke every `flush` on real hardware.
-        let driver_config = esp_idf_hal::spi::config::DriverConfig::new().dma(Dma::Auto(DMA_CHUNK_BYTES));
+        let driver_config = esp_idf_hal::spi::config::DriverConfig::new().dma(Dma::Auto(BAND_BYTES));
         let spi_config = esp_idf_hal::spi::config::Config::new()
             .baudrate(SPI_BAUDRATE_MHZ.MHz().into())
             .write_only(true);
@@ -612,7 +585,7 @@ impl St7789Surface {
         Ok(Self {
             spi,
             dc,
-            frame_bytes: DmaBuffer::new(FRAME_BYTES),
+            band_bytes: DmaBuffer::new(BAND_BYTES),
             backlight: backlight_pin,
             window_is_full: true,
             _peripheral_power: peripheral_power,
@@ -628,6 +601,19 @@ impl St7789Surface {
                 expected: (expected_w, expected_h),
                 actual: (framebuffer.width(), framebuffer.height()),
             });
+        }
+        Ok(())
+    }
+
+    /// Sends the pixels of `area`, which lies within the panel, after a
+    /// RAMWR. Fully-qualified `SpiDevice::write` for the same reason
+    /// [`send_command`] is: `Spi`'s inherent `write()` returns another error.
+    fn write_pixels(&mut self, framebuffer: &FrameBuffer565, area: Rectangle) -> Result<(), St7789SurfaceError> {
+        for band in row_bands(area, BAND_ROWS) {
+            let len = framebuffer.write_region_be_bytes(band, &mut self.band_bytes);
+            SpiDevice::write(&mut self.spi, &self.band_bytes[..len])
+                .map_err(InterfaceError::Spi)
+                .map_err(St7789SurfaceError::Spi)?;
         }
         Ok(())
     }
@@ -667,24 +653,7 @@ impl DisplaySurface for St7789Surface {
         // raw pixel-data write below.
         send_command(&mut self.spi, &mut self.dc, dcs_command::RAMWR, &[]).map_err(St7789SurfaceError::Spi)?;
 
-        // Convert the whole frame to panel byte order (big-endian) in one
-        // tight pass -- no `Point` computation, no `mipidsi::Interface`
-        // dispatch (see the module doc's "Hot-path blit" section).
-        framebuffer.write_be_bytes(&mut self.frame_bytes);
-
-        // One logical call for the whole frame -- `SpiDeviceDriver::write`
-        // (called here via the `SpiDevice` trait) internally splits any
-        // buffer bigger than the configured DMA `max_transfer_sz`
-        // (`DMA_CHUNK_BYTES`) into that many chunk-sized DMA
-        // transactions itself (confirmed by reading
-        // `esp-idf-hal-0.45.2`'s `src/spi.rs`), so this is a handful of
-        // large DMA transactions per frame, not hundreds of tiny
-        // FIFO-only ones -- this is the change bead ego measured render/
-        // flush timing to target. Fully-qualified `SpiDevice::write` for
-        // the same reason `send_command` is (see its doc comment):
-        // `Spi`'s inherent `write()` would silently return the wrong
-        // error type.
-        SpiDevice::write(&mut self.spi, &self.frame_bytes).map_err(InterfaceError::Spi).map_err(St7789SurfaceError::Spi)
+        self.write_pixels(framebuffer, Rectangle::new(Default::default(), (u32::from(DISPLAY_WIDTH), u32::from(DISPLAY_HEIGHT)).into()))
     }
 
     /// Blits `region` through a matching address window. The next full
@@ -700,8 +669,7 @@ impl DisplaySurface for St7789Surface {
         let coordinate = |v: i32| u16::try_from(v).unwrap_or(0);
         self.set_window(coordinate(area.top_left.x), coordinate(area.top_left.y), coordinate(end.x), coordinate(end.y))?;
         send_command(&mut self.spi, &mut self.dc, dcs_command::RAMWR, &[]).map_err(St7789SurfaceError::Spi)?;
-        let len = framebuffer.write_region_be_bytes(area, &mut self.frame_bytes);
-        SpiDevice::write(&mut self.spi, &self.frame_bytes[..len]).map_err(InterfaceError::Spi).map_err(St7789SurfaceError::Spi)
+        self.write_pixels(framebuffer, area)
     }
 
     /// **Backlight-only** this bead (`ai-bitwarden-hw-key-dje.1`): `Off`

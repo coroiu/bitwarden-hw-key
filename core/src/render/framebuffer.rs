@@ -136,6 +136,18 @@ impl FrameBuffer565 {
     }
 }
 
+/// `area` cut into slices of at most `rows` rows, top to bottom, for a surface
+/// that sends a frame through a buffer smaller than the frame.
+pub fn row_bands(area: Rectangle, rows: u32) -> impl Iterator<Item = Rectangle> {
+    let height = area.size.height;
+    (0..height).step_by(rows.max(1) as usize).map(move |done| {
+        Rectangle::new(
+            area.top_left + Point::new(0, i32::try_from(done).unwrap_or(i32::MAX)),
+            Size::new(area.size.width, rows.min(height - done)),
+        )
+    })
+}
+
 impl FrameBuffer565 {
     /// Like [`Self::write_be_bytes`] for the pixels of `region` only, row by
     /// row, and returns how many bytes were written. `region` is first clipped
@@ -250,6 +262,27 @@ mod tests {
 
         assert_eq!(written, 4);
         assert_eq!(out[..6], [0, 0, 0xFF, 0xFF, 0x55, 0x55]);
+    }
+
+    #[test]
+    fn row_bands_together_write_the_same_bytes_as_the_whole_frame() {
+        let mut fb = FrameBuffer565::new(3, 5);
+        for y in 0..5 {
+            for x in 0..3 {
+                fb.inner.set_color_at(Point::new(x, y), Rgb565::new(x as u8, y as u8, 1));
+            }
+        }
+        let mut whole = [0; 30];
+        fb.write_be_bytes(&mut whole);
+
+        let mut sent = Vec::new();
+        let mut band = [0; 12];
+        for area in row_bands(Rectangle::new(Point::zero(), Size::new(3, 5)), 2) {
+            let len = fb.write_region_be_bytes(area, &mut band);
+            sent.extend_from_slice(&band[..len]);
+        }
+
+        assert_eq!(sent, whole);
     }
 
     #[test]

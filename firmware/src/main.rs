@@ -114,7 +114,7 @@ use serial_sync::{encode_reply, SerialSyncReceiver};
 #[cfg(not(any(feature = "usb-link-echo", feature = "demo-seed")))]
 use serial_sync::SerialSyncSource;
 #[cfg(not(feature = "usb-link-echo"))]
-use crate::board::{boot_guard, framed_log, reboot, UsbLink, UsbSerialJtagLink};
+use crate::board::{boot_guard, framed_log, mem_report, reboot, UsbLink, UsbSerialJtagLink};
 #[cfg(all(feature = "usb-otg", not(feature = "usb-link-echo")))]
 use crate::board::usb_composite;
 
@@ -137,6 +137,10 @@ const BUILD_ID_MARKER: &str = device_link::build_id_marker!(env!("GIT_HASH"), en
 /// bead's credential-list shell).
 #[cfg(not(feature = "usb-link-echo"))]
 const FRAME_BUDGET: Duration = Duration::from_millis(33);
+
+/// When the second RAM report is logged: everything has started by then.
+#[cfg(not(feature = "usb-link-echo"))]
+const MEM_REPORT_AFTER: Duration = Duration::from_secs(30);
 
 /// **TEMPORARY hardware-test aid** (bead ai-bitwarden-hw-key-ekd), gated
 /// behind the off-by-default `demo-seed` cargo feature. Seeds a handful
@@ -401,6 +405,7 @@ fn serial_sync_rx_loop(
     // `board::usb_serial_link::RX_BUFFER_SIZE`'s reasoning -- one read can
     // drain a whole `SyncChunk` instead of needing several 10ms ticks to
     // catch up with a multi-KB sync push.
+    mem_report::register_thread("serial-sync-rx");
     let mut buf = [0u8; 2048];
     let mut decoder = Decoder::new();
     loop {
@@ -545,7 +550,12 @@ fn main() -> Result<(), EspError> {
         boot_report.reset_reason,
         boot_report.crash_count
     );
+    mem_report::stage("start");
     boot_guard::clear_crash_count_when_stable();
+    let optional = ::boot_guard::optional_subsystems(boot_report.crash_count, safe_requested);
+    if !(optional.ble && optional.nfc) {
+        log::warn!("safe mode: ble={} nfc={}", optional.ble, optional.nfc);
+    }
 
     // Decided here so that `Pong` reports it from the first reply. Composite
     // USB needs the serial link: without it nothing could reboot the device.
@@ -570,6 +580,7 @@ fn main() -> Result<(), EspError> {
         peripherals.peripheral_power_on,
     )
     .expect("failed to initialize the ST7789 display");
+    mem_report::stage("display");
 
     let input = RotaryEncoderInput::new(peripherals.encoder_pin_a, peripherals.encoder_pin_b, peripherals.encoder_button)?;
 
@@ -594,6 +605,7 @@ fn main() -> Result<(), EspError> {
     let mut storage = NvsStorage::new(nvs_partition)?;
     // Bead ai-bitwarden-hw-key-46o.3: see `open_vault_storage`'s doc comment.
     let vault_storage = open_vault_storage(&mut storage);
+    mem_report::stage("storage");
 
     // The single persisted idle-power toggle (epic `ai-bitwarden-hw-key-194`)
     // covering both the screensaver and (once armed -- see `bhk_core::
@@ -667,6 +679,8 @@ fn main() -> Result<(), EspError> {
         (sync, initial_items)
     };
 
+    mem_report::stage("vault loaded");
+
     #[cfg(feature = "usb-otg")]
     let composite_link = shared_usb_link.clone().filter(|_| composite);
 
@@ -690,7 +704,10 @@ fn main() -> Result<(), EspError> {
         log::warn!("no USB-Serial-JTAG link available -- serial vault sync and reboot are off this boot");
     }
 
-    let mut platform = BoardPlatform::new(display, input, storage, vault_storage, BoardPowerControl::new(power_usb_link));
+    mem_report::stage("serial RX thread");
+
+    let mut platform = BoardPlatform::new(display, input, storage, vault_storage, BoardPowerControl::new(power_usb_link), optional.ble);
+    mem_report::stage("BLE");
 
     // PSRAM placement diagnostic (bead ai-bitwarden-hw-key-gty.9 PSRAM
     // follow-up): `App::new` allocates `bhk_core`'s `FrameBuffer565` (a
@@ -728,11 +745,13 @@ fn main() -> Result<(), EspError> {
     // live from here on (see that module's doc comment).
     app.set_idle_power(idle_power);
 
-    // After the RX thread and BLE, so they get their internal RAM first:
-    // spawned before them, the RX thread's 48 KiB stack no longer fits.
-    // The display has raised GPIO15 (peripheral power) by now.
+    // After the RX thread, which must exist whatever happens here. The
+    // display has raised GPIO15 (peripheral power) by now.
     #[cfg(feature = "nfc")]
-    nfc_task::spawn(peripherals.nfc, nfc_task::standalone_authenticator());
+    if optional.nfc {
+        nfc_task::spawn(peripherals.nfc, nfc_task::standalone_authenticator());
+    }
+    mem_report::stage("NFC");
 
     // The PHY switch is the last init step: everything above (NFC included)
     // allocates as it does in a build without composite USB, and can still be
@@ -748,6 +767,7 @@ fn main() -> Result<(), EspError> {
         log::info!("usb: mode={usb_mode} internal_free={internal_free}");
     }
 
+    mem_report::stage("before main loop");
     log::info!("Entering main loop");
     // `Some(bhk_core::power::DEFAULT_IDLE_TIMEOUT)`/deep-sleep-armed-gated
     // `Option<Duration>`, NOT `idle_power.idle_timeout()`/
@@ -759,7 +779,15 @@ fn main() -> Result<(), EspError> {
     // iteration, from `App::idle_power()` -- see its doc comment's "Live
     // idle-power gating" section.
     let deep_sleep_timeout = if bhk_core::power::DEEP_SLEEP_ARMED { Some(bhk_core::power::DEFAULT_DEEP_SLEEP_TIMEOUT) } else { None };
-    run(&mut platform, &mut app, &mut sync, FRAME_BUDGET, Some(bhk_core::power::DEFAULT_IDLE_TIMEOUT), deep_sleep_timeout, || true);
+    let mut report_due = Some(Instant::now() + MEM_REPORT_AFTER);
+    run(&mut platform, &mut app, &mut sync, FRAME_BUDGET, Some(bhk_core::power::DEFAULT_IDLE_TIMEOUT), deep_sleep_timeout, move || {
+        if report_due.is_some_and(|due| Instant::now() >= due) {
+            report_due = None;
+            mem_report::stage("running");
+            mem_report::stacks();
+        }
+        true
+    });
 
     Ok(())
 }

@@ -148,9 +148,18 @@ const QUEUE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// [`BleHidKeyboard::new`]) drains it and writes HID reports over BLE.
 pub struct BleHidKeyboard {
     queue: Arc<Mutex<VecDeque<OutputRequest>>>,
+    /// False for [`BleHidKeyboard::off`]: `NimBLE` must then not be touched,
+    /// as `BLEDevice::take` initializes it.
+    on: bool,
 }
 
 impl BleHidKeyboard {
+    /// A keyboard that is never connected, for a boot without BLE.
+    #[must_use]
+    pub fn off() -> Self {
+        Self { queue: Arc::default(), on: false }
+    }
+
     /// Initializes `NimBLE` security + the HID-over-GATT service set, starts
     /// advertising, and spawns the typing-worker thread.
     ///
@@ -221,7 +230,7 @@ impl BleHidKeyboard {
             .spawn(move || typing_worker_loop(worker_queue, input_report, boot_input))
             .expect("failed to spawn the BLE HID typing-worker thread");
 
-        Ok(Self { queue })
+        Ok(Self { queue, on: true })
     }
 }
 
@@ -248,7 +257,7 @@ impl KeyboardOutput for BleHidKeyboard {
         // silently queuing a request that would otherwise sit until
         // whatever host connects *next* (possibly not the one the user
         // intended to type into).
-        if !ble_connected() {
+        if !(self.on && ble_connected()) {
             log::warn!("BleHidKeyboard::type_text: rejecting {request:?}, no host connected");
             return false;
         }
@@ -263,7 +272,7 @@ impl KeyboardOutput for BleHidKeyboard {
     }
 
     fn link_state(&self) -> HidLinkState {
-        if ble_connected() {
+        if self.on && ble_connected() {
             HidLinkState::Connected
         } else {
             HidLinkState::Disconnected
@@ -298,6 +307,7 @@ fn typing_worker_loop(
     input_report: Arc<NimbleMutex<BLECharacteristic>>,
     boot_input: Arc<NimbleMutex<BLECharacteristic>>,
 ) -> ! {
+    super::mem_report::register_thread("ble-hid-typing");
     loop {
         let next = {
             let mut guard = queue.lock().unwrap_or_else(PoisonError::into_inner);
