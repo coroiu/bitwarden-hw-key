@@ -72,20 +72,34 @@ class Emulator:
         if pin:
             (self._dir / "data").mkdir()
             (self._dir / "data" / "fido.json").write_text(json.dumps(pin_record(pin)))
+        self._binary = binary
+        self._pin = pin
+        self._log_mode = "w"
+        self._spawn()
+
+    def _spawn(self):
         self._child = subprocess.Popen(
-            [str(binary), "--headless", "--fido-test-approve",
+            [str(self._binary), "--headless", "--fido-test-approve",
              "--http-addr", "127.0.0.1:0", "--ctaphid-addr", "127.0.0.1:0"],
             cwd=self._dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
         try:
-            self._start(pin)
+            self._start(self._pin)
         except BaseException:
             self.stop()
             raise
 
+    def restart(self):
+        """A reboot: a new process over the same ./data. Ports change, so
+        devices have to be opened again."""
+        self.post("/api/shutdown")
+        self._child.wait(timeout=TIMEOUT)
+        self._log_mode = "a"
+        self._spawn()
+
     def _start(self, pin):
         lines = queue.Queue()
-        log = (OUTPUT / f"{self.name}.log").open("w")
+        log = (OUTPUT / f"{self.name}.log").open(self._log_mode)
 
         def drain():
             with log:
