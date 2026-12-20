@@ -225,7 +225,7 @@ fn a_composite_device_is_rebooted_even_without_the_reboot_option() {
     let board = board.borrow();
     assert_eq!(board.reboots, [RebootTarget::Download]);
     assert_eq!(board.cleared, ["usj0"]);
-    assert_eq!(board.espflash_runs[0][7], "no-reset");
+    assert_eq!(board.espflash_runs[0][7], "usb-reset");
 }
 
 #[test]

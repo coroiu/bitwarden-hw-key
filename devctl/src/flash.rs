@@ -65,7 +65,6 @@ pub fn flash(
     log: &mut impl FnMut(&str),
 ) -> Result<DeviceDescriptor, String> {
     let mut port = select_port(&devices.ports()?, options.port.as_deref())?;
-    let mut before = options.before.clone();
 
     // espflash cannot reset the composite device: only the app can leave it.
     let composite = !port.is_usj();
@@ -74,11 +73,12 @@ pub fn flash(
         port = next;
         if rebooted {
             // The ROM never clears the force-download bit, so without this the
-            // reset after flashing lands in download mode again.
+            // reset after flashing lands in download mode again. espflash
+            // must still reset the chip itself (`--before usb-reset`):
+            // flashing the already listening loader with `no-reset` left the
+            // board in download mode even with the bit clear.
             let was = devices.clear_download_bit(&port.name)?;
             log(&format!("cleared force-download bit (RTC_CNTL_OPTION1_REG was {was:#010x})"));
-            // The ROM loader is already listening.
-            before = "no-reset".to_string();
         } else if composite {
             return Err("the composite device can only be flashed after it reboots into download mode".to_string());
         }
@@ -90,7 +90,7 @@ pub fn flash(
     args.push(port.name.clone().into());
     args.extend([
         "--before".into(),
-        before.into(),
+        options.before.clone().into(),
         "--after".into(),
         options.after.clone().into(),
     ]);
