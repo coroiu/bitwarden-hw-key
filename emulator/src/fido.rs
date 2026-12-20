@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use bhk_core::fido::{now_ms, FidoLink, PromptAnswer, Source};
+use bhk_core::fido::{answer_pending, now_ms, FidoLink, PromptAnswer, Source};
 use fido_core::authenticator::Authenticator;
 use fido_core::ctaphid::{Ctaphid, Report, REPORT_LEN};
 use fido_core::nfc::Nfc;
@@ -287,8 +287,7 @@ impl FidoEndpoints {
             DecisionBody::Deny => PromptAnswer::Deny,
         };
         let mut fido = Arc::clone(&self.fido);
-        let pending = fido.pending_prompt().ok_or_else(|| reject(409, "no prompt is pending"))?;
-        fido.resolve(pending.prompt.id, answer).map_err(|e| reject(409, e.to_string()))?;
+        answer_pending(&mut fido, answer).map_err(|e| reject(409, e.to_string()))?;
         Ok(json!({ "status": "success" }))
     }
 

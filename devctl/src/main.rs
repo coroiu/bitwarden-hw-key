@@ -11,7 +11,7 @@ use std::process::{Command, ExitCode};
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use device_link::{Decoder, DeviceDescriptor, MessageType, RebootTarget};
+use device_link::{Decoder, DeviceDescriptor, FidoTestDecision, MessageType, RebootTarget};
 
 use crate::device::{Devices, SerialDevices};
 use crate::flash::{select_port, Espflash, FlashOptions};
@@ -49,6 +49,9 @@ enum Cmd {
     /// chip stays in download mode: restart it with `espflash board-info
     /// --before usb-reset --after watchdog-reset`, or use `flash` instead.
     ClearDownloadBit,
+    /// Answer the pending FIDO prompt (`fido-test-approve` firmware only).
+    #[command(subcommand)]
+    FidoDecision(Decision),
     /// Flash an ELF and check that it comes up. Run from the workspace root.
     Flash(FlashArgs),
 }
@@ -82,6 +85,31 @@ struct FlashArgs {
     /// Seconds to wait for download mode, and again for the app.
     #[arg(long, default_value_t = 30)]
     timeout: u64,
+}
+
+#[derive(Subcommand)]
+enum Decision {
+    Approve {
+        /// Entry to choose in the account picker, from 0.
+        #[arg(long)]
+        account: Option<u8>,
+        /// Device PIN digits.
+        #[arg(long)]
+        pin: Option<String>,
+    },
+    Deny,
+}
+
+impl From<Decision> for FidoTestDecision {
+    fn from(decision: Decision) -> Self {
+        match decision {
+            Decision::Approve { account, pin } => Self::Approve {
+                account_index: account,
+                pin,
+            },
+            Decision::Deny => Self::Deny,
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -241,6 +269,11 @@ fn run(cli: Cli) -> Result<(), String> {
                 .clear_download_bit(&found.name)?
                 .ok_or_else(|| format!("no ROM loader answers on {}: is the chip in download mode?", found.name))?;
             println!("RTC_CNTL_OPTION1_REG was {was:#010x}, force-download bit now clear");
+        }
+        Cmd::FidoDecision(decision) => {
+            let found = selected(&mut devices)?;
+            device::fido_decision(&found.name, &decision.into())?;
+            println!("applied");
         }
         Cmd::Flash(args) => {
             let options = flash_options(args, port)?;

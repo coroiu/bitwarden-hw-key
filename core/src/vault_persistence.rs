@@ -179,11 +179,40 @@ pub fn clear_all<S: Storage>(store: &RefCell<VaultStore>, storage: &mut S) -> Re
     storage.remove(VAULT_STORAGE_KEY)
 }
 
+/// A vault store that keeps nothing: every save is dropped and nothing is ever
+/// loaded. For builds that must not read or write the stored vault.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoPersistence;
+
+impl Storage for NoPersistence {
+    type Error = std::convert::Infallible;
+
+    fn get(&self, _key: &str) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn set(&mut self, _key: &str, _value: Vec<u8>) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn remove(&mut self, _key: &str) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
     use uuid::Uuid;
+
+    #[test]
+    fn no_persistence_never_hands_anything_back() {
+        let mut storage = NoPersistence;
+        storage.set(VAULT_STORAGE_KEY, vec![1, 2, 3]).unwrap();
+        assert_eq!(storage.get(VAULT_STORAGE_KEY), None);
+        assert!(load(&storage).is_empty());
+    }
 
     /// A minimal, fully-in-memory `Storage` double whose `remove` is a
     /// REAL `HashMap` removal (unlike the trait's default "overwrite with

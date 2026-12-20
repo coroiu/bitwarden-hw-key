@@ -82,7 +82,7 @@ pub use message::{
     from_cbor, to_cbor, BootReport, CborError, DeviceDescriptor, FidoTestDecision,
     FramebufferHeader, FramebufferHeaderError, MessageType, PixelFormat, RebootTarget, SyncBegin,
     SyncEnd, SyncNack, UnknownMessageType, WireIntent, FRAMEBUFFER_HEADER_LEN,
-    MAX_LAST_PANIC_CHARS,
+    FIDO_TEST_APPLIED, FIDO_TEST_LOG_PREFIX, MAX_LAST_PANIC_CHARS,
 };
 
 // Re-exported so callers building SyncAck payloads don't need a separate
