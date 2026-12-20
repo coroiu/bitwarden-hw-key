@@ -1,5 +1,7 @@
 //! The NFC thread (feature `nfc`): waits for a reader, speaks ISO-DEP with it
-//! and hands each APDU to `fido-core`'s NFC binding.
+//! and hands each APDU to `fido-core`'s NFC binding, on the authenticator the
+//! UI and USB share: one request can wait for the user, whichever transport
+//! asked, and the UI shows it.
 //!
 //! Only APDU headers, lengths and status codes are logged.
 //!
@@ -7,17 +9,16 @@
 //! backoff, after any PN532 error. While NFC is switched off it is held in
 //! reset, so there is no RF at all.
 
-use std::collections::BTreeMap;
-use std::convert::Infallible;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 use bhk_core::fido::now_ms;
 use esp_idf_hal::cpu::Core;
 use esp_idf_hal::delay::FreeRtos;
 use esp_idf_hal::task::thread::ThreadSpawnConfiguration;
-use fido_core::authenticator::Authenticator;
+use fido_core::authenticator::{Authenticator, NfcConsent};
 use fido_core::nfc::Nfc;
+use fido_core::status::Status;
 use fido_core::store::FidoStore;
 use iso_dep::describe::Describer;
 use iso_dep::{Event, Target, ATS};
@@ -25,49 +26,20 @@ use pn532_frame::{Received, TargetStatus};
 use rand_core::CryptoRngCore;
 
 use crate::board::board_config::NfcPeripherals;
-use crate::board::hw_rng::HardwareRng;
 use crate::board::nfc_pn532::{Error, Pn532};
 
+/// The first tap of a request that needs the user is refused; approving on
+/// the device arms the next one. M3-42 (S2c) confirms the choice on Android.
+const CONSENT: NfcConsent = NfcConsent::TwoTap {
+    not_approved_status: Status::OperationDenied,
+};
 /// A reader keeps talking (presence checks at least) while the card is there.
 const SESSION_IDLE: Duration = Duration::from_secs(5);
 const BACKOFF_MIN_MS: u32 = 250;
 const BACKOFF_MAX_MS: u32 = 8_000;
-/// makeCredential used all but 2736 bytes of 12 KiB, and signing on approval
-/// goes deeper. Internal RAM, as this thread writes credentials to flash.
+/// Keys are generated and used on this thread, under the NFC two-tap policy.
+/// Internal RAM, as it writes credentials to flash.
 const STACK_BYTES: usize = 24 * 1024;
-
-/// Volatile storage for [`standalone_authenticator`].
-#[derive(Default)]
-pub struct RamStore(BTreeMap<String, Vec<u8>>);
-
-impl FidoStore for RamStore {
-    type Error = Infallible;
-
-    fn get(&self, key: &str) -> Option<Vec<u8>> {
-        self.0.get(key).cloned()
-    }
-
-    fn set(&mut self, key: &str, value: Vec<u8>) -> Result<(), Infallible> {
-        self.0.insert(key.to_owned(), value);
-        Ok(())
-    }
-
-    fn remove(&mut self, key: &str) -> Result<(), Infallible> {
-        self.0.remove(key);
-        Ok(())
-    }
-}
-
-/// An authenticator of the NFC thread's own, holding nothing across reboots.
-/// The UI does not see it, so nothing that needs the user can be approved.
-/// M3-41 passes the device's shared one instead.
-pub fn standalone_authenticator() -> fido_core::Shared<RamStore, HardwareRng> {
-    Arc::new(Mutex::new(Authenticator::new(
-        RamStore::default(),
-        HardwareRng,
-        now_ms(),
-    )))
-}
 
 /// Starts the NFC thread. Call with peripheral power (GPIO15) on, and after
 /// the other threads exist. Failures are logged and leave the device without
@@ -84,6 +56,7 @@ where
             return;
         }
     };
+    lock(&authenticator).set_nfc_consent(CONSENT);
     log_heap("before the NFC thread");
     // Above everything else on the core NimBLE does not use: RATS wants its
     // answer within about 5 ms.
@@ -264,6 +237,7 @@ impl<S: FidoStore, R: CryptoRngCore> Task<S, R> {
                 return Ok("released");
             }
             let mut last = None;
+            let mut timing = None;
             let (reply, apdu) = match target.receive(block) {
                 Event::Send(reply) => (reply, None),
                 Event::Deselect(reply) => {
@@ -272,9 +246,13 @@ impl<S: FidoStore, R: CryptoRngCore> Task<S, R> {
                 }
                 Event::Apdu(command) => {
                     let received = Instant::now();
-                    let response =
-                        self.nfc
-                            .apdu(&mut lock(&self.authenticator), &command, now_ms());
+                    let response = {
+                        let mut auth = lock(&self.authenticator);
+                        let response = self.nfc.apdu(&mut auth, &command, now_ms());
+                        // Before the lock goes, or the USB thread logs it.
+                        timing = auth.take_timing();
+                        response
+                    };
                     (
                         target.respond(&response),
                         Some((command, response, received)),
@@ -290,6 +268,15 @@ impl<S: FidoStore, R: CryptoRngCore> Task<S, R> {
                     "nfc: {} in {} ms",
                     describer.exchange(&command, &response),
                     received.elapsed().as_millis()
+                );
+            }
+            if let Some(t) = timing {
+                log::info!(
+                    "nfc: {} key={} ms sign={} ms, stack headroom={}",
+                    t.operation,
+                    t.key_us / 1000,
+                    t.sign_us / 1000,
+                    stack_headroom()
                 );
             }
             if status != 0 {
