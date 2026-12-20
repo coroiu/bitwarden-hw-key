@@ -61,6 +61,7 @@
 //! assert_eq!(result.reports[1], hid_keymap::HidReport::key_up());
 //! ```
 
+pub mod typist;
 pub mod usage;
 
 /// No modifier keys held.
