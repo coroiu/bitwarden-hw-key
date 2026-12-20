@@ -1,0 +1,14 @@
+[package]
+name = "devctl"
+version = "0.1.0"
+authors = ["Andreas Coroiu <andreas.coroiu@gmail.com>"]
+edition = "2021"
+rust-version = "1.77"
+
+# Host-only tool to inspect, reboot and flash the device over USB serial.
+# Build with `--target <host triple>`: the workspace default target is xtensa.
+
+[dependencies]
+device-link = { path = "../device-link" }
+serialport = { version = "4", default-features = false }
+clap = { version = "4", features = ["derive"] }

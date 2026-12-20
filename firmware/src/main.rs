@@ -17,7 +17,9 @@
 //! `board::UsbSerialJtagLink` by a dedicated RX thread, and
 //! `serial_sync::SerialSyncSource` (built from the receiver's shared vault
 //! handle) is what `bhk_core::run` polls each frame -- see this module's
-//! `main` for the wiring. Until a sync actually lands, the vault is
+//! `main` for the wiring. The same RX thread also answers `Reboot` (see
+//! `board::reboot`), so `devctl` can reflash every build but the
+//! `usb-link-echo` harness. Until a sync actually lands, the vault is
 //! honestly empty (the render pipeline stays real, the M0
 //! "empty-but-real" shell), not fake placeholder data.
 //!
@@ -92,40 +94,39 @@ use crate::board::{
     DISPLAY_WIDTH,
 };
 
-// WS3b (bead ai-bitwarden-hw-key-2ox.3): only the TRUE default build
-// (neither `usb-link-echo` nor `demo-seed`) constructs a real
-// `UsbSerialJtagLink`/`SerialSyncReceiver`/`SerialSyncSource` -- the
-// `demo-seed` hardware-test aid stays exactly as it was pre-WS3b (plain
-// `EspLogger`, `DemoSeedSyncSource`, no serial transport at all), so these
-// are gated out of that build too rather than just `usb-link-echo`.
-#[cfg(not(any(feature = "usb-link-echo", feature = "demo-seed")))]
+// The serial link (WS3b, bead ai-bitwarden-hw-key-2ox.3) is part of every
+// build but the `usb-link-echo` harness, `demo-seed` included: without its
+// RX thread the host could not reboot the device to reflash it.
+#[cfg(not(feature = "usb-link-echo"))]
 use std::sync::{Arc, Mutex};
-#[cfg(not(any(feature = "usb-link-echo", feature = "demo-seed")))]
+#[cfg(not(feature = "usb-link-echo"))]
 use std::time::Instant;
+#[cfg(not(feature = "usb-link-echo"))]
+use esp_idf_hal::gpio::{Gpio19, Gpio20};
+#[cfg(not(feature = "usb-link-echo"))]
+use esp_idf_hal::usb_serial::USB_SERIAL;
+#[cfg(not(feature = "usb-link-echo"))]
+use device_link::{BootReport, Decoder, DeviceDescriptor, MessageType};
+#[cfg(not(feature = "usb-link-echo"))]
+use serial_sync::{encode_reply, SerialSyncReceiver};
 #[cfg(not(any(feature = "usb-link-echo", feature = "demo-seed")))]
-use device_link::DeviceDescriptor;
-#[cfg(not(any(feature = "usb-link-echo", feature = "demo-seed")))]
-use serial_sync::{encode_reply, SerialSyncReceiver, SerialSyncSource};
-#[cfg(not(any(feature = "usb-link-echo", feature = "demo-seed")))]
-use crate::board::{framed_log, UsbSerialJtagLink};
+use serial_sync::SerialSyncSource;
+#[cfg(not(feature = "usb-link-echo"))]
+use crate::board::{boot_guard, framed_log, reboot, UsbSerialJtagLink};
 
-// WS5 (bead ai-bitwarden-hw-key-2ox.5), gated the same way as the WS3b
-// imports directly above PLUS the off-by-default `remote-verify` feature:
-// the agent verify-seam only wires into the true-default (neither
-// `usb-link-echo` nor `demo-seed`) build's real serial-sync RX thread --
-// layering it onto `demo-seed` (no RX thread, no real link) or
-// `usb-link-echo` (a wholly separate, unrelated `main`) would have nothing
-// to route InputInject/FramebufferRequest frames through, mirroring why
-// those two features are already "not a meaningful configuration together"
-// elsewhere in this file.
-#[cfg(all(feature = "remote-verify", not(any(feature = "usb-link-echo", feature = "demo-seed"))))]
+// WS5 (bead ai-bitwarden-hw-key-2ox.5): the agent verify-seam, behind the
+// off-by-default `remote-verify` feature.
+#[cfg(all(feature = "remote-verify", not(feature = "usb-link-echo")))]
 use std::collections::VecDeque;
-#[cfg(all(feature = "remote-verify", not(any(feature = "usb-link-echo", feature = "demo-seed"))))]
+#[cfg(all(feature = "remote-verify", not(feature = "usb-link-echo")))]
 use bhk_core::NavIntent;
-#[cfg(all(feature = "remote-verify", not(any(feature = "usb-link-echo", feature = "demo-seed"))))]
-use device_link::Decoder;
-#[cfg(all(feature = "remote-verify", not(any(feature = "usb-link-echo", feature = "demo-seed"))))]
+#[cfg(all(feature = "remote-verify", not(feature = "usb-link-echo")))]
 use crate::board::remote_verify::{self, CompositeInput};
+
+/// This build's id: the git revision plus any opt-in features, wrapped in the
+/// marker `devctl flash` reads out of the ELF.
+#[cfg(not(feature = "usb-link-echo"))]
+const BUILD_ID_MARKER: &str = device_link::build_id_marker!(env!("GIT_HASH"), env!("BHK_FEATURE_SUFFIX"));
 
 /// ~30fps, matching the emulator's `FRAME_BUDGET` — no product reason yet
 /// for the two to differ (no animation, nothing latency-sensitive in this
@@ -259,19 +260,14 @@ fn open_vault_storage(storage: &mut NvsStorage) -> VaultBlobStorage {
     )
 }
 
-// The following (through `write_reply_with_retry`) back BOTH
-// `serial_sync_rx_loop` variants below (default and `remote-verify`) --
-// gated on the same "either variant is actually compiled" condition as
-// their union, so a `usb-link-echo`/`demo-seed` build (neither variant
-// compiled) doesn't trip a dead-code warning over unused helpers.
-#[cfg(not(any(feature = "usb-link-echo", feature = "demo-seed")))]
+#[cfg(not(feature = "usb-link-echo"))]
 /// How long a single `write_timeout` attempt waits for TX ring-buffer
 /// space before [`write_reply_with_retry`] releases the link lock and
 /// retries. Mirrors `remote_verify::capture_handler`'s
 /// `WRITE_ATTEMPT_TIMEOUT_MS` (same underlying hazard).
 const REPLY_WRITE_ATTEMPT_TIMEOUT_MS: u64 = 50;
 
-#[cfg(not(any(feature = "usb-link-echo", feature = "demo-seed")))]
+#[cfg(not(feature = "usb-link-echo"))]
 /// Total time [`write_reply_with_retry`] will keep retrying a single reply
 /// before giving up and dropping it. A sync reply is always small (a CBOR
 /// `SyncAck`/`SyncNack`, at most a couple hundred bytes), so under normal
@@ -303,7 +299,7 @@ const REPLY_WRITE_DEADLINE: Duration = Duration::from_secs(2);
 /// dropped reply just means the host's own `PUSH_REPLY_TIMEOUT` fires
 /// instead of getting a clean `SyncAck`/`SyncNack`, which is strictly
 /// better than wedging the device for every future connection too.
-#[cfg(not(any(feature = "usb-link-echo", feature = "demo-seed")))]
+#[cfg(not(feature = "usb-link-echo"))]
 fn write_reply_with_retry(link: &framed_log::SharedUsbLink, frame: &[u8]) {
     let deadline = Instant::now() + REPLY_WRITE_DEADLINE;
     let mut offset = 0;
@@ -337,114 +333,41 @@ fn write_reply_with_retry(link: &framed_log::SharedUsbLink, frame: &[u8]) {
     }
 }
 
-/// The device-side half of WS3b's serial-sync RX loop (bead
-/// `ai-bitwarden-hw-key-2ox.3`): feeds bytes read off the shared
-/// `UsbSerialJtagLink` into `receiver.feed`, and writes back whatever
-/// `SyncReply`s that produces.
+/// The device side of the serial link: one `device_link::Decoder` routes each
+/// frame read off the shared `UsbSerialJtagLink`.
 ///
-/// Runs on a dedicated thread (spawned by `main` below with a generous
-/// stack -- CBOR decode/chunk-reassembly is stack-heavier than it looks in
-/// an unoptimized debug build; recall the detail-view stack overflow, bead
-/// `ai-bitwarden-hw-key-1k8`) rather than inline in the render loop:
-/// `receiver.feed` can block on nothing itself, but this keeps a slow or
-/// misbehaving host completely decoupled from frame timing regardless.
+/// - `Reboot` -> `board::reboot`
+/// - `InputInject` -> `remote_verify::inject_handler` (`remote-verify` only)
+/// - `FramebufferRequest` -> ignored: capture is deferred (bead
+///   ai-bitwarden-hw-key-zmu) after reboot-looping real hardware, and a
+///   request for it must never be able to crash the device
+/// - `FidoTestDecision` -> ignored (never logged: it carries the PIN)
+/// - anything else -> `receiver.handle_frame` (the sync protocol)
 ///
-/// `link` is locked ONLY around the `read_nonblocking`/`write_timeout`
-/// calls themselves, never across `receiver.feed` -- the same
-/// lock-ordering rule the `usb-link-echo` harness's loop documents (this
-/// link is also shared with `board::framed_log`'s logger, and `feed`
-/// never logs internally today, but keeping the lock scope minimal here
-/// is the correct discipline regardless of what happens to log inside
-/// `feed` later).
-#[cfg(all(not(feature = "remote-verify"), not(any(feature = "usb-link-echo", feature = "demo-seed"))))]
-fn serial_sync_rx_loop(mut receiver: SerialSyncReceiver, link: framed_log::SharedUsbLink) -> ! {
-    // 2048, not 512 (ai-bitwarden-hw-key-1u9): matches
-    // `board::usb_serial_link::RX_BUFFER_SIZE`'s reasoning -- a single
-    // `read_nonblocking` this large can drain a whole `SyncChunk` in one
-    // go instead of needing several 10ms ticks to catch up with a burst
-    // multi-KB sync push.
-    let mut buf = [0u8; 2048];
-    loop {
-        // Inner loop: drain the USB-Serial-JTAG driver's RX ring buffer
-        // completely before sleeping, instead of one `read_nonblocking`
-        // per 10ms tick regardless of how much is queued. Investigating
-        // ai-bitwarden-hw-key-1u9 found that a single-read-per-tick cadence
-        // can't keep up with an unpaced multi-KB host write_all at USB
-        // speeds even with a larger ring buffer -- draining fully each
-        // time this thread gets to run closes that gap. `receiver.feed` is
-        // still called at least once per outer tick even when nothing was
-        // read (bytes = `&[]`), preserving the original per-tick stalled-
-        // transfer timeout check (`SerialSyncReceiver::tick`, invoked
-        // inside `feed`) exactly as before this change.
-        loop {
-            let read_result = {
-                let mut guard = link.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.read_nonblocking(&mut buf)
-            };
-            let (bytes, drained): (&[u8], bool) = match &read_result {
-                Ok(0) => (&[][..], true),
-                Ok(n) => (&buf[..*n], false),
-                Err(e) => {
-                    log::error!("serial-sync RX: read_nonblocking failed: {e:?}");
-                    (&[][..], true)
-                }
-            };
-
-            for reply in receiver.feed(bytes, Instant::now()) {
-                let frame = encode_reply(&reply);
-                write_reply_with_retry(&link, &frame);
-            }
-
-            if drained {
-                break;
-            }
-        }
-
-        // Not a render loop, but still yield instead of busy-spinning
-        // `read_nonblocking` -- mirrors the `usb-link-echo` harness's own
-        // loop for the same reason (don't starve the FreeRTOS idle
-        // task/watchdog for no benefit).
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-/// WS5 (`remote-verify` feature, bead ai-bitwarden-hw-key-2ox.5)'s
-/// replacement RX loop: owns ONE `device_link::Decoder` itself (instead of
-/// relying on `SerialSyncReceiver::feed`'s internal one) so the same byte
-/// stream can carry both real sync frames and the agent verify-seam's
-/// `InputInject` frames without double-decoding:
-/// - `InputInject` -> `remote_verify::inject_handler`
-/// - `FramebufferRequest` -> logged and ignored (see the doc comment on
-///   that match arm below -- capture is DEFERRED, bead
-///   ai-bitwarden-hw-key-zmu, after reboot-looping real hardware)
-/// - every other message type -> `receiver.handle_frame` (the sync
-///   protocol), so a NEW sync message type added later never needs an
-///   edit here -- exactly as `feed`'s own decode loop already worked
-///   before this split.
+/// `receiver.tick` drives the sync timeout on every pass, read or no read.
 ///
-/// `receiver.tick(now)` drives the sync timeout every loop iteration,
-/// exactly like `feed`'s internal timeout check did before this seam
-/// pulled decoding out from under the receiver -- see
-/// `serial_sync_core::SerialSyncReceiver::tick`'s doc comment for why that
-/// split is non-breaking for every other caller of `feed`.
-#[cfg(all(feature = "remote-verify", not(any(feature = "usb-link-echo", feature = "demo-seed"))))]
+/// Runs on a dedicated thread with a generous stack (CBOR decode and chunk
+/// reassembly are stack-heavy in a debug build, cf. bead
+/// ai-bitwarden-hw-key-1k8), which also keeps a slow host decoupled from
+/// frame timing. `link` is locked ONLY around the read and write calls: the
+/// framed logger shares it, so logging while holding it would deadlock.
+#[cfg(not(feature = "usb-link-echo"))]
+#[allow(clippy::needless_pass_by_value)] // the RX thread owns its link
 fn serial_sync_rx_loop(
     mut receiver: SerialSyncReceiver,
     link: framed_log::SharedUsbLink,
-    injected: std::sync::Arc<std::sync::Mutex<VecDeque<NavIntent>>>,
+    #[cfg(feature = "remote-verify")] injected: Arc<Mutex<VecDeque<NavIntent>>>,
 ) -> ! {
-    // 2048, not 512 (ai-bitwarden-hw-key-1u9): see the non-`remote-verify`
-    // `serial_sync_rx_loop` above for the full rationale -- same USB RX
-    // drain-rate constraint applies to this variant's byte source.
+    // 2048, not 512 (ai-bitwarden-hw-key-1u9): matches
+    // `board::usb_serial_link::RX_BUFFER_SIZE`'s reasoning -- one read can
+    // drain a whole `SyncChunk` instead of needing several 10ms ticks to
+    // catch up with a multi-KB sync push.
     let mut buf = [0u8; 2048];
     let mut decoder = Decoder::new();
     loop {
-        // Inner loop: drain the RX ring buffer fully each outer tick
-        // instead of one read per tick, for the same reason as the
-        // non-`remote-verify` loop above. `receiver.tick` (and a decode
-        // pass) still runs at least once per outer tick even when nothing
-        // was read, preserving the original per-tick timeout-check
-        // cadence.
+        // Drain the driver's RX ring buffer completely before sleeping: one
+        // read per 10ms tick cannot keep up with an unpaced host write
+        // (ai-bitwarden-hw-key-1u9).
         loop {
             let read_result = {
                 let mut guard = link.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -459,57 +382,88 @@ fn serial_sync_rx_loop(
                 }
             };
 
-            let mut replies = Vec::new();
             if let Some(reply) = receiver.tick(Instant::now()) {
-                replies.push(reply);
+                write_reply_with_retry(&link, &encode_reply(&reply));
             }
 
             decoder.feed(bytes);
             while let Some(result) = decoder.poll() {
-                let Ok(frame) = result else {
-                    // Framing-layer noise the decoder already resyncs past on
-                    // its own -- same absorption `feed`'s own decode loop
-                    // always did.
-                    continue;
-                };
+                // Framing noise: the decoder resyncs past it on its own.
+                let Ok(frame) = result else { continue };
                 match frame.msg_type {
-                    device_link::MessageType::InputInject => {
-                        remote_verify::inject_handler(&frame.payload, &injected);
+                    MessageType::Reboot => {
+                        reboot::handle(&frame.payload, |ack| write_reply_with_retry(&link, ack));
                     }
-                    device_link::MessageType::FramebufferRequest => {
-                        // Capture DEFERRED (bead ai-bitwarden-hw-key-zmu): an
-                        // earlier version of this arm called
-                        // `remote_verify::capture_handler`, which reboot-looped
-                        // a real T-Embed CC1101 even after a write-path fix
-                        // (bead ai-bitwarden-hw-key-2ox.5's on-hardware
-                        // findings -- see that function's doc comment). A
-                        // FramebufferRequest must never be able to crash or
-                        // reboot-loop the device, so this is now a deliberate,
-                        // safe no-op: log and move on. The injection seam
-                        // above is unaffected.
-                        log::info!(
-                            "remote-verify: FramebufferRequest received but capture is deferred (bead ai-bitwarden-hw-key-zmu) -- ignoring"
-                        );
+                    #[cfg(feature = "remote-verify")]
+                    MessageType::InputInject => remote_verify::inject_handler(&frame.payload, &injected),
+                    MessageType::FramebufferRequest => {
+                        log::info!("serial-sync RX: framebuffer capture is deferred (ai-bitwarden-hw-key-zmu), ignoring");
+                    }
+                    MessageType::FidoTestDecision => {
+                        log::info!("serial-sync RX: FidoTestDecision ignored in this build");
                     }
                     _ => {
                         if let Some(reply) = receiver.handle_frame(&frame, Instant::now()) {
-                            replies.push(reply);
+                            write_reply_with_retry(&link, &encode_reply(&reply));
                         }
                     }
                 }
             }
 
-            for reply in replies {
-                let frame = encode_reply(&reply);
-                write_reply_with_retry(&link, &frame);
-            }
-
             if drained {
                 break;
             }
         }
 
+        // Yield so the idle task and its watchdog are not starved.
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// What `Pong` reports about this firmware.
+#[cfg(not(feature = "usb-link-echo"))]
+fn device_descriptor(boot: BootReport) -> DeviceDescriptor {
+    // `black_box` keeps the whole marker, not just the id inside it, in the
+    // image.
+    let marker = std::hint::black_box(BUILD_ID_MARKER);
+    let build_id = &marker[device_link::build_id::MARKER_PREFIX.len()..marker.len() - device_link::build_id::MARKER_SUFFIX.len()];
+    DeviceDescriptor {
+        name: "Lilygo T-Embed CC1101".to_string(),
+        fw_version: env!("CARGO_PKG_VERSION").to_string(),
+        panel_w: DISPLAY_WIDTH,
+        panel_h: DISPLAY_HEIGHT,
+        build_id: build_id.to_string(),
+        features: env!("BHK_FEATURES").split(',').map(str::to_string).collect(),
+        usb_mode: "jtag".to_string(),
+        boot: Some(boot),
+    }
+}
+
+/// Takes the USB-Serial-JTAG peripheral and installs the framed-log sink on it
+/// (WS3b, bead ai-bitwarden-hw-key-2ox.3). `None` if the link failed to
+/// install, in which case plain `EspLogger` is installed instead.
+///
+/// Must run before the first `log::` call: `log::set_logger` may only succeed
+/// once per process, and `EspLogger`'s raw console text would corrupt the
+/// framed byte stream (see `board::framed_log`).
+#[cfg(not(feature = "usb-link-echo"))]
+fn install_framed_log(usb_serial: USB_SERIAL, d_minus: Gpio19, d_plus: Gpio20) -> Option<framed_log::SharedUsbLink> {
+    match UsbSerialJtagLink::new(usb_serial, d_minus, d_plus) {
+        Ok(link) => {
+            let shared: framed_log::SharedUsbLink = Arc::new(Mutex::new(link));
+            framed_log::install(Arc::clone(&shared), log::LevelFilter::Info).expect(
+                "framed_log::install must only be called once per process, and nothing else installs a logger first in this binary",
+            );
+            Some(shared)
+        }
+        Err(e) => {
+            // Plain text at least makes the failure visible on the monitor.
+            // No RX thread is spawned, so vault sync and reboot-over-serial
+            // are unavailable this boot.
+            esp_idf_svc::log::EspLogger::initialize_default();
+            log::error!("UsbSerialJtagLink::new FAILED: {e:?} -- vault sync unavailable this boot, see bead ai-bitwarden-hw-key-2ox.3");
+            None
+        }
     }
 }
 
@@ -519,55 +473,22 @@ fn main() -> Result<(), EspError> {
     // implemented by esp-idf-sys might not link properly. See https://github.com/esp-rs/esp-idf-template/issues/71
     esp_idf_svc::sys::link_patches();
 
+    // Before anything that can panic, so a crash during init is counted and
+    // its message kept.
+    let (boot_report, safe_requested) = boot_guard::init();
+
     let peripherals = BoardPeripherals::take()?;
 
-    // Install the framed-log sink (WS3b, bead ai-bitwarden-hw-key-2ox.3)
-    // BEFORE the first `log::info!` call below: `log::set_logger` may only
-    // succeed once per process, so whichever logger wins that race is what
-    // every later `log::` call in this binary goes through -- there is no
-    // switching loggers mid-boot. Using `EspLogger` (raw console text) for
-    // the default build would corrupt the framed byte stream real sync
-    // traffic needs (see `board::framed_log`'s doc comment for the Phase B
-    // hardware evidence that motivated this), so `link_patches()` and
-    // `BoardPeripherals::take()` above are deliberately the only things
-    // that run before this point -- neither one logs.
-    //
-    // Only the TRUE default build (`demo-seed` off too) installs the
-    // framed sink / touches the USB-Serial-JTAG peripheral at all --
-    // `demo-seed` is a credential-list-scrolling hardware-test aid with no
-    // sync transport of its own (unchanged by WS3b), so it keeps the plain
-    // `EspLogger` it always used.
-    #[cfg(not(feature = "demo-seed"))]
-    let shared_usb_link: Option<framed_log::SharedUsbLink> =
-        match UsbSerialJtagLink::new(peripherals.usb_serial, peripherals.usb_d_minus, peripherals.usb_d_plus) {
-            Ok(link) => {
-                let shared: framed_log::SharedUsbLink = Arc::new(Mutex::new(link));
-                framed_log::install(Arc::clone(&shared), log::LevelFilter::Info).expect(
-                    "framed_log::install must only be called once per process, and nothing else installs a logger first in this binary",
-                );
-                Some(shared)
-            }
-            Err(e) => {
-                // Can't frame logs over a link that failed to install --
-                // fall back to plain-text `EspLogger` so this failure is at
-                // least visible on the monitor, mirroring the
-                // `usb-link-echo` harness's own fallback (see that `fn
-                // main`'s doc comment). Vault sync is simply unavailable
-                // for the rest of this boot (no RX thread is spawned
-                // below, and `SerialSyncSource` never sees anything land in
-                // its shared vault); the app still starts with an honestly
-                // empty vault, matching this module's doc comment.
-                esp_idf_svc::log::EspLogger::initialize_default();
-                log::error!(
-                    "UsbSerialJtagLink::new FAILED: {e:?} -- vault sync unavailable this boot, see bead ai-bitwarden-hw-key-2ox.3"
-                );
-                None
-            }
-        };
-    #[cfg(feature = "demo-seed")]
-    esp_idf_svc::log::EspLogger::initialize_default();
+    // Before the first `log::` call: see `install_framed_log`.
+    let shared_usb_link = install_framed_log(peripherals.usb_serial, peripherals.usb_d_minus, peripherals.usb_d_plus);
 
     log::info!("Bitwarden HW Key - T-Embed firmware starting");
+    log::info!(
+        "boot: reset_reason={} crash_count={} safe_requested={safe_requested}",
+        boot_report.reset_reason,
+        boot_report.crash_count
+    );
+    boot_guard::clear_crash_count_when_stable();
 
     let display = St7789Surface::new(
         peripherals.lcd_spi,
@@ -628,15 +549,20 @@ fn main() -> Result<(), EspError> {
     log::info!("loaded {} persisted vault item(s) from the vault partition", persisted_vault_items.len());
 
     // `BoardPowerControl::on_external_power` reads USB connection state off
-    // the same shared link the framed logger/serial-sync RX thread already
-    // hold. `None` under `demo-seed` -- that build never touches the
-    // USB-Serial-JTAG peripheral at all (see its own doc comment above), so
-    // there is no link to check; `BoardPowerControl` treats that as "assume
-    // connected" (fail-safe -- see its doc comment).
-    #[cfg(not(feature = "demo-seed"))]
+    // the same shared link the framed logger and RX thread hold. Without a
+    // link it assumes "connected" (fail-safe, see its doc comment).
     let power_usb_link = shared_usb_link.clone();
-    #[cfg(feature = "demo-seed")]
-    let power_usb_link: Option<crate::board::framed_log::SharedUsbLink> = None;
+
+    // The RX thread owns the receiver. Under `demo-seed` nothing reads the
+    // vault it fills; the thread is there for `Ping` and `Reboot`.
+    #[cfg_attr(feature = "demo-seed", allow(unused_mut))]
+    let mut receiver = SerialSyncReceiver::new(device_descriptor(boot_report));
+    // Bead ai-bitwarden-hw-key-dh9: seed the receiver's shared vault BEFORE
+    // anything reads from it -- see `persisted_vault_items`'s comment above
+    // and `bhk_core::vault_persistence`'s module doc for why this can't just
+    // be `App::new`'s `initial_items` instead.
+    #[cfg(not(feature = "demo-seed"))]
+    receiver.seed_vault(persisted_vault_items.iter().map(vault_item_to_credential).collect());
 
     // `initial_items` is pulled from `sync.sync()` up front (matching
     // exactly how `emulator/src/main.rs` seeds `App::new` from its
@@ -665,56 +591,30 @@ fn main() -> Result<(), EspError> {
     // `SyncServer` role.
     #[cfg(not(feature = "demo-seed"))]
     let (mut sync, initial_items) = {
-        let descriptor = DeviceDescriptor {
-            name: "Lilygo T-Embed CC1101".to_string(),
-            fw_version: env!("CARGO_PKG_VERSION").to_string(),
-            panel_w: DISPLAY_WIDTH,
-            panel_h: DISPLAY_HEIGHT,
-            ..Default::default()
-        };
-        let mut receiver = SerialSyncReceiver::new(descriptor);
-        // Bead ai-bitwarden-hw-key-dh9: seed the receiver's shared vault
-        // BEFORE anything reads from it -- see `persisted_vault_items`'s
-        // doc comment above and `bhk_core::vault_persistence`'s module
-        // doc for why this can't just be `App::new`'s `initial_items`
-        // instead.
-        receiver.seed_vault(persisted_vault_items.iter().map(vault_item_to_credential).collect());
         let mut sync = SerialSyncSource::new(receiver.vault_ref());
         let initial_items = sync.sync().expect("SerialSyncSource::sync is Infallible");
-
-        if let Some(link) = shared_usb_link.clone() {
-            // Generous stack (recall bead ai-bitwarden-hw-key-1k8's main-task
-            // stack overflow): this board has hundreds of KB of SRAM free,
-            // so a dedicated 48 KiB stack for this thread is cheap
-            // insurance, not a tightly tuned minimum. This is a SEPARATE
-            // FreeRTOS task stack from `CONFIG_ESP_MAIN_TASK_STACK_SIZE`
-            // (the render/app-loop task `1k8` raised to 32768) -- the two
-            // don't share a budget.
-            //
-            // WS5 (`remote-verify` feature): the RX thread additionally
-            // owns the `injected` `Arc` (moved here, not cloned again --
-            // `input` above already holds its own clone) so it can route
-            // InputInject frames to it.
-            #[cfg(feature = "remote-verify")]
-            let spawn_result = std::thread::Builder::new()
-                .name("serial-sync-rx".into())
-                .stack_size(48 * 1024)
-                .spawn(move || serial_sync_rx_loop(receiver, link, injected));
-            #[cfg(not(feature = "remote-verify"))]
-            let spawn_result = std::thread::Builder::new()
-                .name("serial-sync-rx".into())
-                .stack_size(48 * 1024)
-                .spawn(move || serial_sync_rx_loop(receiver, link));
-
-            spawn_result.expect("failed to spawn the serial-sync RX thread");
-        } else {
-            log::warn!(
-                "no USB-Serial-JTAG link available -- serial vault sync will never receive anything this boot"
-            );
-        }
-
         (sync, initial_items)
     };
+
+    if let Some(link) = shared_usb_link {
+        // Generous stack (recall bead ai-bitwarden-hw-key-1k8's main-task
+        // stack overflow): this is a separate FreeRTOS task from the main
+        // one, and SRAM is plentiful.
+        std::thread::Builder::new()
+            .name("serial-sync-rx".into())
+            .stack_size(48 * 1024)
+            .spawn(move || {
+                serial_sync_rx_loop(
+                    receiver,
+                    link,
+                    #[cfg(feature = "remote-verify")]
+                    injected,
+                )
+            })
+            .expect("failed to spawn the serial-sync RX thread");
+    } else {
+        log::warn!("no USB-Serial-JTAG link available -- serial vault sync and reboot are off this boot");
+    }
 
     let mut platform = BoardPlatform::new(display, input, storage, vault_storage, BoardPowerControl::new(power_usb_link));
 
