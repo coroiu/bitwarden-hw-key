@@ -534,6 +534,18 @@ impl App {
         self.navigator.take_pin_requests()
     }
 
+    /// Whether the user withdrew an NFC approval since the last call.
+    pub fn take_disarm(&mut self) -> bool {
+        self.navigator.take_disarm()
+    }
+
+    /// The display is going to sleep: nothing secret may still be showing, or
+    /// half entered, when it wakes.
+    pub fn sleep(&mut self) {
+        self.navigator.sleep();
+        self.dirty = true;
+    }
+
     /// Hands the widget on top the outcome of what it asked the security key
     /// for.
     pub fn deliver_fido_result(&mut self, result: Result<(), &FidoError>) {
@@ -601,6 +613,7 @@ impl App {
             }
             Redraw::Full => self.dirty = true,
         }
+        self.collect_actions();
     }
 
     /// The only part of the next [`App::render`] that differs from the last

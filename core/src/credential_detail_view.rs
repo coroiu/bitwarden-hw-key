@@ -761,6 +761,10 @@ impl Widget for CredentialDetailView {
         true
     }
 
+    fn on_sleep(&mut self) {
+        self.secret.on_focus(FocusEvent::Lost);
+    }
+
     fn on_focus(&mut self, event: FocusEvent) -> Action {
         match event {
             FocusEvent::Gained => {

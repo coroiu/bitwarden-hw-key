@@ -45,7 +45,7 @@ impl RngCore for TestRng {
 
 impl CryptoRng for TestRng {}
 
-fn rng(seed: u64) -> PinRng {
+pub(crate) fn rng(seed: u64) -> PinRng {
     Rc::new(RefCell::new(TestRng(seed)))
 }
 
@@ -359,6 +359,21 @@ fn a_cooldown_counts_down_on_tick_and_ignores_input() {
 }
 
 #[test]
+fn sleep_drops_a_partly_typed_pin_and_restarts_the_flow() {
+    let mut view = PinEntryView::change(rng(1), |_| Action::None);
+    requested(enter(&mut view, "1234"));
+    view.on_fido_result(Ok(()));
+    enter(&mut view, "5678");
+    take(&mut view, 9);
+    assert_eq!((view.step, view.digits.as_str()), (Step::Repeat, "9"));
+
+    view.on_sleep();
+
+    assert_eq!(view.step, Step::Current);
+    assert!(view.digits.is_empty() && view.current.is_empty() && view.first.is_empty());
+}
+
+#[test]
 fn a_locked_pin_takes_no_input() {
     let mut view = PinEntryView::verify(rng(1), |_| Action::None);
     let locked = FidoStatus {
@@ -396,7 +411,7 @@ fn real(pin: Option<&str>) -> Real {
 }
 
 /// The intents that enter `digits` and confirm, given the view's RNG seed.
-fn typing(seed: u64, digits: &str) -> Vec<NavIntent> {
+pub(crate) fn typing(seed: u64, digits: &str) -> Vec<NavIntent> {
     let mut shadow = PinEntryView::verify(rng(seed), |_| Action::None);
     let mut intents = Vec::new();
     for target in digits.bytes().map(|d| d - b'0').chain([CONFIRM]) {
@@ -599,25 +614,7 @@ fn the_request_screen_follows_the_time_left() {
 // Screenshots.
 
 fn dump(app: &mut App, name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/fido-ui");
-    std::fs::create_dir_all(&dir).unwrap();
-    let framebuffer = app.render();
-    let (width, height) = (framebuffer.width(), framebuffer.height());
-    let mut bytes = vec![0; (width * height * 2) as usize];
-    framebuffer.write_be_bytes(&mut bytes);
-    let image = image::RgbImage::from_fn(width, height, |x, y| {
-        let at = ((y * width + x) * 2) as usize;
-        let pixel = u16::from_be_bytes([bytes[at], bytes[at + 1]]);
-        let scale = |value: u16, max: u16| (u32::from(value) * 255 / u32::from(max)) as u8;
-        image::Rgb([
-            scale(pixel >> 11, 31),
-            scale((pixel >> 5) & 63, 63),
-            scale(pixel & 31, 31),
-        ])
-    });
-    let path = dir.join(format!("pin-{name}.png"));
-    image.save(&path).unwrap();
-    path
+    dump_screen(app, &format!("pin-{name}"))
 }
 
 fn showing(view: PinEntryView, status: FidoStatus) -> App {

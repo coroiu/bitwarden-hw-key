@@ -58,6 +58,8 @@ pub struct FidoStatus {
     pub pin_cooldown: Duration,
     /// An NFC approval is waiting for the second tap.
     pub nfc_armed: bool,
+    /// How long it still waits; zero without one.
+    pub nfc_arm_remaining: Duration,
 }
 
 /// A request waiting for the user, as of the moment it was polled.
@@ -206,6 +208,9 @@ pub trait FidoLink {
     /// Ends the unlock window (and drops a waiting NFC approval).
     fn lock_pin(&mut self);
 
+    /// Withdraws the NFC approval waiting for its tap, if any.
+    fn cancel_arm(&mut self);
+
     /// Carries out what a widget asked for.
     ///
     /// # Errors
@@ -268,6 +273,7 @@ impl FidoLink for NoFido {
         Err(FidoError::Unavailable)
     }
     fn lock_pin(&mut self) {}
+    fn cancel_arm(&mut self) {}
     fn pin_rng(&mut self) -> Option<PinRng> {
         None
     }
@@ -347,6 +353,7 @@ fn status_of<S: FidoStore, R: CryptoRngCore>(
         pin_retries_left: pin.retries_left(),
         pin_cooldown: Duration::from_millis(pin.cooldown_remaining_ms(now)),
         nfc_armed: authenticator.is_armed(now),
+        nfc_arm_remaining: Duration::from_millis(authenticator.arm_remaining_ms(now)),
     }
 }
 
@@ -364,6 +371,44 @@ fn poll_at<S: FidoStore, R: CryptoRngCore>(
         status: status_of(&authenticator, now),
         prompt,
     })
+}
+
+/// [`FidoLink::resolve`] at a given time.
+fn resolve_at<S: FidoStore, R: CryptoRngCore>(
+    shared: &fido_core::Shared<S, R>,
+    prompt_id: u32,
+    answer: PromptAnswer,
+    now: u64,
+) -> Result<(), FidoError> {
+    let mut authenticator = lock(shared);
+    let decision = match answer {
+        PromptAnswer::Approve { account, pin } => {
+            // A stale or expired answer must neither cost a PIN retry nor
+            // open the unlock window.
+            let _ = authenticator.tick(now);
+            if authenticator.pending().map(|p| p.id) != Some(prompt_id) {
+                return Err(FidoError::NoSuchPrompt);
+            }
+            let pin_ok = match pin {
+                Some(pin) => {
+                    authenticator.verify_pin(&pin, now).map_err(pin_error)?;
+                    true
+                }
+                None => false,
+            };
+            Decision::Approve { account, pin_ok }
+        }
+        PromptAnswer::Deny => Decision::Deny,
+        PromptAnswer::Timeout => Decision::Timeout,
+    };
+    authenticator
+        .resolve(prompt_id, decision, now)
+        .map(|_| ())
+        .map_err(|error| match error {
+            ResolveError::NoSuchPrompt => FidoError::NoSuchPrompt,
+            ResolveError::PinRequired => FidoError::PinRequired,
+            ResolveError::NoSuchAccount => FidoError::NoSuchAccount,
+        })
 }
 
 /// The authenticator's own RNG, for the UI.
@@ -395,34 +440,7 @@ impl<S: FidoStore + 'static, R: CryptoRngCore + 'static> FidoLink for fido_core:
     }
 
     fn resolve(&mut self, prompt_id: u32, answer: PromptAnswer) -> Result<(), FidoError> {
-        let mut authenticator = lock(self);
-        let now = now_ms();
-        let decision = match answer {
-            PromptAnswer::Approve { account, pin } => {
-                // A stale answer must not cost a PIN retry.
-                if authenticator.pending().map(|p| p.id) != Some(prompt_id) {
-                    return Err(FidoError::NoSuchPrompt);
-                }
-                let pin_ok = match pin {
-                    Some(pin) => {
-                        authenticator.verify_pin(&pin, now).map_err(pin_error)?;
-                        true
-                    }
-                    None => false,
-                };
-                Decision::Approve { account, pin_ok }
-            }
-            PromptAnswer::Deny => Decision::Deny,
-            PromptAnswer::Timeout => Decision::Timeout,
-        };
-        authenticator
-            .resolve(prompt_id, decision, now)
-            .map(|_| ())
-            .map_err(|error| match error {
-                ResolveError::NoSuchPrompt => FidoError::NoSuchPrompt,
-                ResolveError::PinRequired => FidoError::PinRequired,
-                ResolveError::NoSuchAccount => FidoError::NoSuchAccount,
-            })
+        resolve_at(self, prompt_id, answer, now_ms())
     }
 
     fn status(&mut self) -> FidoStatus {
@@ -472,6 +490,10 @@ impl<S: FidoStore + 'static, R: CryptoRngCore + 'static> FidoLink for fido_core:
 
     fn lock_pin(&mut self) {
         lock(self).lock_pin();
+    }
+
+    fn cancel_arm(&mut self) {
+        lock(self).disarm();
     }
 
     fn pin_rng(&mut self) -> Option<PinRng> {

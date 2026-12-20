@@ -359,6 +359,19 @@ impl Screen {
         changed
     }
 
+    pub(super) fn poll_actions(&mut self) -> Vec<Action> {
+        self.widgets
+            .iter_mut()
+            .map(|widget| widget.poll_action())
+            .collect()
+    }
+
+    pub(super) fn sleep(&mut self) {
+        for widget in &mut self.widgets {
+            widget.on_sleep();
+        }
+    }
+
     /// Ticks every widget and reports how much has to be redrawn.
     pub(super) fn tick(&mut self, now: Instant, chrome: &ChromeLayout) -> Redraw {
         let areas_before = self.widget_areas(chrome.content);

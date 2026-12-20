@@ -131,6 +131,10 @@ impl Arm {
         }
     }
 
+    pub(super) fn remaining_ms(&self, now_ms: u64) -> u64 {
+        self.expires_ms.saturating_sub(now_ms)
+    }
+
     pub(super) fn is_live(&self, now_ms: u64) -> bool {
         now_ms < self.expires_ms
     }
