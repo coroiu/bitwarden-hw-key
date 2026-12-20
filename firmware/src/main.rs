@@ -439,7 +439,7 @@ fn device_descriptor(boot: BootReport) -> DeviceDescriptor {
     }
 }
 
-/// Takes the USB-Serial-JTAG peripheral and installs the framed-log sink on it
+/// Takes the `USB-Serial-JTAG` peripheral and installs the framed-log sink on it
 /// (WS3b, bead ai-bitwarden-hw-key-2ox.3). `None` if the link failed to
 /// install, in which case plain `EspLogger` is installed instead.
 ///
