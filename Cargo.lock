@@ -1049,9 +1049,11 @@ dependencies = [
  "ciborium",
  "device-link",
  "embedded-graphics",
+ "fido-core",
  "image",
  "minifb",
  "push-protocol",
+ "rand_core",
  "serde",
  "serde_json",
  "tiny_http",
@@ -2234,6 +2236,9 @@ name = "rand_core"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
+dependencies = [
+ "getrandom 0.2.17",
+]
 
 [[package]]
 name = "raw-window-handle"
