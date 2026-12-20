@@ -296,6 +296,7 @@ The device must be exercisable by agents in three modes — **headless** (no win
 
 ## Current State
 
+- **2026-12-20 (M3 FIDO2, epic `qqo`):** USB FIDO PROVEN on hardware: harness 18/18 over USB with the `fido-test-approve` build (9 skipped), register + sign-in in Mac Chrome work. Vault passkeys are read-only on the device. Composite USB (CDC + FIDO HID) is the default build with safe mode (3 crashes, stuck USB/serial task, 1200-baud touch, `devctl reboot safe`). NFC mode: extra button (GPIO6) on the home menu -> PIN -> 60 s -> one tap, no confirmation; the extra button is Back elsewhere. Two-tap was removed: removing the phone to press the device ends the Android request, and GMS never retries on 0x27/0x2F. NFC mode works on a second Android phone; the first phone's Google Play services never closes the "Remove your key" sheet. PIN wheel stays on the last digit (qqo.51): counting detents recovers a 4-7 digit PIN, accepted, hardening in `oyd`. `nfc` is NOT a default feature yet (`qqo.35` waits for the user's NFC mode test; build 4b6be3c+nfc+usb-otg is flashed, UNVERIFIED by test). Open: `qqo.31` (Chrome username-less/deny/timeout), `.34`, `.36`, `.38`, `f8w` (devctl flash can leave the chip in download mode: `espflash board-info --before usb-reset --after watchdog-reset`), `oyd`, `z6u` (USB HID keyboard). After C shim changes run `cargo clean -p esp-idf-sys`. Runbook: `docs/fido-hardware-runbook.md`.
 <!--
 ORCHESTRATOR: Update this section as the project evolves.
 Keep it concise — pointers to files are better than duplicated content.

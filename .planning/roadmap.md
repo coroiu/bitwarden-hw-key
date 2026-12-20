@@ -184,8 +184,8 @@ All workstreams delivering the core goal are MERGED and hardware-confirmed on th
 - CTAP2 over USB (composite CDC + FIDO HID) and NFC (PN532). No BLE FIDO.
 - User verification is an encoder press plus an on-device PIN.
 - Passkeys are both device-created and vault-sourced (synced from Bitwarden, read-only on the device). No write-back to the vault.
-- Depends on hardware spikes; in particular the no-eFuse USB PHY switch is not yet proven (`ai-bitwarden-hw-key-qqo.7`).
-- *Done when:* register and authenticate with a passkey on a test site.
+- **Status (2026-12-20): IN PROGRESS.** The no-eFuse USB PHY switch is proven (`qqo.7`); composite USB is the default build; USB FIDO passes the hardware harness (18/18) and registers and signs in on Mac Chrome. NFC works through NFC mode on the extra button (one tap, PIN, 60 s) on a second Android phone, but is not yet a default feature (`qqo.35`, waits for the user's test). Open: `qqo.31`, `.34`, `.36`, `.38`, `f8w`, `oyd`; USB HID keyboard typing is `z6u`. See `docs/fido-hardware-runbook.md`.
+- *Done when:* register and authenticate with a passkey on a test site (met over USB; NFC acceptance pending).
 - **Decision**: [2026-12-20-m3-fido2-architecture.md](./decisions/2026-12-20-m3-fido2-architecture.md)
 
 ### M4: Security & product-readiness (forward-looking)
