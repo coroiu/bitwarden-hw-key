@@ -77,6 +77,27 @@ pub(crate) fn rp_id(value: &Value) -> Result<&str, Status> {
     Ok(rp_id)
 }
 
+/// Screens a request's `pinUvAuthParam`, before anything else in it is
+/// looked at. `true` is the zero-length touch probe. There is no `clientPin`,
+/// so no PIN/UV auth protocol is supported and a non-empty parameter is
+/// refused.
+pub(crate) fn touch_probe(
+    params: &[u8],
+    auth_param_key: u8,
+    protocol_key: u8,
+) -> Result<bool, Status> {
+    let value = decode(params)?;
+    let request = as_map(&value)?;
+    let Some(auth_param) = get(request, &auth_param_key.into()) else {
+        return Ok(false);
+    };
+    if as_bytes(auth_param)?.is_empty() {
+        return Ok(true);
+    }
+    required(request, protocol_key)?;
+    Err(Status::InvalidParameter)
+}
+
 /// The IDs of the `public-key` entries of a credential descriptor list.
 pub(crate) fn descriptor_ids(list: &Value) -> Result<Vec<Vec<u8>>, Status> {
     let mut ids = Vec::new();

@@ -30,8 +30,9 @@ pub(crate) struct Signing {
 }
 
 impl GetAssertion {
-    /// Parses the CBOR parameters that follow the command byte. Extensions and
-    /// `pinUvAuthParam` are ignored.
+    /// Parses the CBOR parameters that follow the command byte. Extensions are
+    /// ignored; `pinUvAuthParam` is screened before this, by
+    /// [`params::touch_probe`].
     pub(crate) fn parse(params: &[u8]) -> Result<Self, Status> {
         let value = params::decode(params)?;
         let request = as_map(&value)?;
