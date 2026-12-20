@@ -432,10 +432,11 @@ fn serial_sync_rx_loop(
                         reboot::handle(
                             &frame.payload,
                             |ack| write_reply_with_retry(&link, ack),
-                            |_target| {
+                            #[cfg_attr(not(feature = "usb-otg-spike"), allow(unused_variables))]
+                            |target| {
                                 // Download mode is only reachable over USB-Serial-JTAG.
                                 #[cfg(feature = "usb-otg-spike")]
-                                if _target == device_link::RebootTarget::Download {
+                                if target == device_link::RebootTarget::Download {
                                     crate::board::usb_otg_spike::stop(&link);
                                 }
                             },
