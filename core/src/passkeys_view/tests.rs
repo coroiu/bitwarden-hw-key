@@ -11,8 +11,7 @@ use crate::fido::{FidoError, PinError};
 use crate::input::NavIntent::{Activate, Back, Next, Prev};
 use crate::run::run;
 
-/// Every PIN slot starts at digit 0: `d` detents reach digit `d`, one detent
-/// back reaches Confirm.
+/// Every PIN entry starts at digit 0.
 struct ZeroRng;
 
 impl RngCore for ZeroRng {
@@ -103,11 +102,13 @@ impl Bench {
     }
 
     fn enter_pin(&mut self, pin: &str) {
-        for digit in pin.bytes() {
-            self.send(&vec![Next; usize::from(digit - b'0')]);
+        // The wheel stays where it was pressed; Confirm is position 11 of 12.
+        let mut at = 0;
+        for target in pin.bytes().map(|digit| digit - b'0').chain([11]) {
+            self.send(&vec![Next; usize::from((target + 12 - at) % 12)]);
             self.send(&[Activate]);
+            at = target;
         }
-        self.send(&[Prev, Activate]);
     }
 
     fn deletes(&self) -> Vec<(Vec<u8>, String)> {

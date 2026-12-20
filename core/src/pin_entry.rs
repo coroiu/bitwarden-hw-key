@@ -12,8 +12,16 @@
 //! - press: take the selection; Confirm works from [`MIN_PIN_LEN`] digits;
 //! - long-press: cancel, also while input is otherwise ignored.
 //!
-//! Every slot starts at a random digit, so the number of detents turned says
-//! nothing about the digit.
+//! After a press the wheel stays where it is: on the digit just taken, or on
+//! Delete while there is something left to delete. Two exceptions: the eighth
+//! digit moves it to Confirm, and deleting the only digit starts over at a
+//! random one.
+//!
+//! The first position of every entry (a new step, or a restart after a
+//! mismatch, a wrong PIN, a cooldown or sleep) is a random digit, so the
+//! detents turned do not give the first digit away. They do show how far each
+//! later digit is from the one before it: someone who counts them all but
+//! cannot see the screen is left with at most ten candidate PINs.
 
 // Same rationale as `crate::render`: `Point`/`Size` coordinate math.
 #![allow(
@@ -185,8 +193,9 @@ impl PinEntryView {
         low + (position - low + step) % count
     }
 
-    /// Starts the current slot over.
-    fn new_slot(&mut self) {
+    /// Puts the wheel at the start of an entry: a random digit, or Confirm if
+    /// the PIN is full.
+    fn reset_wheel(&mut self) {
         self.selected = if self.is_full() {
             CONFIRM
         } else {
@@ -197,7 +206,7 @@ impl PinEntryView {
     fn restart(&mut self, step: Step) {
         self.step = step;
         self.digits.clear();
-        self.new_slot();
+        self.reset_wheel();
     }
 
     fn ignores_input(&self) -> bool {
@@ -212,13 +221,17 @@ impl PinEntryView {
         match self.selected {
             DELETE => {
                 self.digits.pop();
-                self.new_slot();
+                if self.digits.is_empty() {
+                    self.reset_wheel();
+                }
                 Action::None
             }
             CONFIRM => self.confirm(),
             digit => {
                 self.digits.push(char::from(b'0' + digit));
-                self.new_slot();
+                if self.is_full() {
+                    self.selected = CONFIRM;
+                }
                 Action::None
             }
         }
@@ -226,7 +239,7 @@ impl PinEntryView {
 
     fn confirm(&mut self) -> Action {
         let pin = std::mem::take(&mut self.digits);
-        self.new_slot();
+        self.reset_wheel();
         match (&self.purpose, self.step) {
             (&Purpose::Approve { prompt_id, account }, _) => {
                 self.waiting = true;
@@ -315,7 +328,7 @@ impl PinEntryView {
         if secs == 0 {
             self.cooldown_until = None;
             self.message = None;
-            self.new_slot();
+            self.reset_wheel();
         }
         true
     }

@@ -94,28 +94,87 @@ fn wrong(retries_left: u8) -> FidoError {
     FidoError::Pin(PinError::Wrong { retries_left })
 }
 
+/// The first `count` digits `seed` puts the wheel on.
+fn draws(seed: u64, count: usize) -> Vec<u8> {
+    let source = rng(seed);
+    (0..count).map(|_| random_digit(&source)).collect()
+}
+
 #[test]
-fn every_slot_starts_at_a_random_digit_from_the_injected_rng() {
-    let starts = |seed| {
-        let mut view = PinEntryView::verify(rng(seed), |_| Action::None);
-        let mut starts = vec![view.selected];
-        for _ in 0..7 {
-            view.on_focus(FocusEvent::Activated);
-            starts.push(view.selected);
-        }
-        starts
+fn an_entry_starts_at_a_random_digit_from_the_injected_rng() {
+    let starts: Vec<u8> = (0..8)
+        .map(|seed| PinEntryView::verify(rng(seed), |_| Action::None).selected)
+        .collect();
+    let expected: Vec<u8> = (0..8).map(|seed| draws(seed, 1)[0]).collect();
+    assert_eq!(starts, expected);
+    assert!(starts.windows(2).any(|w| w[0] != w[1]), "{starts:?}");
+}
+
+#[test]
+fn the_wheel_stays_on_a_digit_until_the_pin_is_full() {
+    let mut view = PinEntryView::verify(rng(1), |_| Action::None);
+    turn_to(&mut view, 6);
+    for _ in 0..7 {
+        view.on_focus(FocusEvent::Activated);
+        assert_eq!(view.selected, 6);
+    }
+    view.on_focus(FocusEvent::Activated);
+    assert_eq!((view.digits.as_str(), view.selected), ("66666666", CONFIRM));
+}
+
+#[test]
+fn the_wheel_stays_on_delete_while_there_is_something_to_delete() {
+    let mut view = PinEntryView::verify(rng(1), |_| Action::None);
+    for _ in 0..8 {
+        take(&mut view, 2);
+    }
+    turn_to(&mut view, DELETE);
+    for left in (1..8).rev() {
+        view.on_focus(FocusEvent::Activated);
+        assert_eq!((view.digits.len(), view.selected), (left, DELETE));
+    }
+    // Nothing left: the first slot again, on a fresh random digit.
+    view.on_focus(FocusEvent::Activated);
+    assert!(view.digits.is_empty());
+    assert_eq!(view.selected, draws(1, 2)[1]);
+}
+
+#[test]
+fn every_new_step_and_restart_draws_a_new_digit() {
+    let expected = draws(1, 8);
+    let mut view = PinEntryView::change(rng(1), |_| Action::None);
+    let mut drawn = 1;
+    let mut fresh = |view: &PinEntryView, when: &str| {
+        assert_eq!(view.selected, expected[drawn], "{when}");
+        drawn += 1;
     };
 
-    let first = starts(1);
-    // The same draws, one per slot.
-    let expected = rng(1);
-    assert_eq!(
-        first,
-        (0..8).map(|_| random_digit(&expected)).collect::<Vec<_>>()
-    );
-    assert!(first.iter().all(|&s| s < 10));
-    assert!(first.windows(2).any(|w| w[0] != w[1]), "{first:?}");
-    assert_ne!(first, starts(2));
+    enter(&mut view, "1234");
+    fresh(&view, "confirmed");
+    view.on_fido_result(Err(&wrong(7)));
+    fresh(&view, "wrong PIN");
+    enter(&mut view, "1234");
+    fresh(&view, "confirmed again");
+    view.on_fido_result(Ok(()));
+    fresh(&view, "new PIN step");
+    enter(&mut view, "5678");
+    fresh(&view, "repeat step");
+    view.on_sleep();
+    fresh(&view, "sleep");
+
+    let start = Instant::now();
+    view.on_fido_status(&cooling(30), start);
+    view.tick(start + Duration::from_secs(30));
+    fresh(&view, "cooldown over");
+}
+
+#[test]
+fn a_mismatch_restarts_on_a_new_digit() {
+    let mut view = PinEntryView::set_new(rng(1), |_| Action::None);
+    enter(&mut view, "1234");
+    enter(&mut view, "1235");
+    // Start, repeat step, the second confirm, the restart.
+    assert_eq!(view.selected, draws(1, 4)[3]);
 }
 
 #[test]
