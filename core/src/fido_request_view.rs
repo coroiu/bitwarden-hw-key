@@ -706,6 +706,7 @@ fn message_lines(message: &NfcMessage) -> (&'static str, Rgb565, Vec<String>) {
             outcome,
             rp_id,
             account,
+            client_chooses,
         }) => {
             let (headline, color) = match (outcome, operation) {
                 (NfcOutcome::Succeeded, NfcOperation::Register) => {
@@ -725,6 +726,10 @@ fn message_lines(message: &NfcMessage) -> (&'static str, Rgb565, Vec<String>) {
             };
             let mut lines = vec![visible_rp_id(rp_id)];
             lines.extend(account.as_deref().map(visible_name));
+            if *client_chooses {
+                lines.push("Choose the account".to_owned());
+                lines.push("on your phone".to_owned());
+            }
             (headline, color, lines)
         }
     }

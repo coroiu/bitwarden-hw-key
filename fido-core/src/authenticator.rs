@@ -10,7 +10,9 @@
 //! for the transport that began it: see [`Authenticator::take_response`].
 //!
 //! NFC never prompts: see [`nfc_mode`]. A request over NFC that needs the user
-//! is carried out at once if NFC mode is on, and refused if it is not.
+//! is carried out at once if NFC mode is on, and refused if it is not. A sign-in
+//! there with several accounts is followed by `getNextAssertion`, and the
+//! client asks the user which one.
 //!
 //! Every `now_ms` is the same monotonic millisecond count that
 //! [`crate::pin`] uses. Every response is a status byte, followed by the CBOR
@@ -36,9 +38,11 @@ mod local;
 mod nfc_mode;
 
 use consent::Request;
+use nfc_mode::NextAssertions;
 pub use local::DeleteError;
 pub use nfc_mode::{
-    NfcModeError, NfcNotice, NfcOperation, NfcOutcome, NFC_MODE_TIMEOUT_MS,
+    NfcModeError, NfcNotice, NfcOperation, NfcOutcome, NEXT_ASSERTION_TIMEOUT_MS,
+    NFC_MODE_TIMEOUT_MS,
 };
 
 /// How long the key operations of the last makeCredential or getAssertion
@@ -189,6 +193,18 @@ struct Claims {
     verified: bool,
     /// The user picked the account on the device.
     picked: bool,
+    /// `numberOfCredentials`: how many accounts the client is to choose from.
+    accounts: Option<usize>,
+}
+
+/// What signing with an account means for the order accounts are offered in.
+#[derive(Clone, Copy)]
+enum Listing {
+    /// The account signed in with: it leads next time.
+    Used,
+    /// One more for the client to choose from. Which one the user takes is
+    /// never heard of, so the order stays.
+    Offered,
 }
 
 /// A request that needs the user, before it has a prompt.
@@ -214,6 +230,8 @@ pub struct Authenticator<S, R> {
     /// The latest notice, kept after [`Authenticator::take_nfc_notice`] for
     /// whoever only wants to look (the emulator's state endpoint).
     last_nfc_notice: Option<NfcNotice>,
+    /// What `getNextAssertion` over NFC continues, until the next command.
+    next_assertions: Option<NextAssertions>,
     /// The response of the last resolved prompt, until its transport takes it.
     response: Option<(u32, Vec<u8>)>,
     nfc_enabled: bool,
@@ -257,6 +275,7 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
             nfc_mode_until: None,
             nfc_notice: None,
             last_nfc_notice: None,
+            next_assertions: None,
             response: None,
         }
     }
@@ -300,7 +319,7 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         let storage = self.credentials.device_mut().storage_mut();
         let result = self.pin.verify(storage, pin, now_ms);
         if result.is_err() {
-            self.nfc_mode_until = None;
+            self.end_nfc_mode();
         }
         result
     }
@@ -321,7 +340,7 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
             .pin
             .change(storage, current, new, now_ms, &mut self.rng);
         if matches!(result, Err(PinError::Wrong { .. } | PinError::Locked)) {
-            self.nfc_mode_until = None;
+            self.end_nfc_mode();
         }
         result
     }
@@ -345,7 +364,7 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
             .map_err(StoreError::Storage)?;
         self.nfc_enabled = enabled;
         if !enabled {
-            self.nfc_mode_until = None;
+            self.end_nfc_mode();
         }
         Ok(())
     }
@@ -406,7 +425,7 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
     /// with it.
     pub fn lock_pin(&mut self) {
         self.pin.lock();
-        self.nfc_mode_until = None;
+        self.end_nfc_mode();
     }
 
     /// Hands the response of a resolved prompt to the transport that began it,
@@ -436,6 +455,9 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         transport: Transport,
         now_ms: u64,
     ) -> Result<Outcome, Status> {
+        // Only the very next command may continue a sign-in, so every command
+        // drops it, and `getNextAssertion` puts it back.
+        let next_assertions = self.next_assertions.take();
         // With a host waiting, nothing else is served.
         if self.pending().is_some() {
             return Err(Status::ChannelBusy);
@@ -468,8 +490,16 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
                 self.select_authenticator(Request::Selection, transport, now_ms)
             }
             CMD_SELECTION => Err(Status::InvalidLength),
-            // Reset is only offered on the device, and the account is picked
-            // there, so there is never a next assertion.
+            // Over USB the account is picked on the device, so there is never
+            // a next assertion there.
+            CMD_GET_NEXT_ASSERTION if transport == Transport::Nfc => {
+                if params.is_empty() {
+                    self.next_assertion(next_assertions, now_ms)
+                } else {
+                    Err(Status::InvalidLength)
+                }
+            }
+            // Reset is only offered on the device.
             CMD_RESET | CMD_GET_NEXT_ASSERTION => Err(Status::NotAllowed),
             _ => Err(Status::InvalidCommand),
         }
@@ -589,6 +619,7 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
                 user_verified: false,
                 counter: self.credentials.current_counter(first).ok_or(Status::Other)?,
                 user_selected: false,
+                number_of_credentials: None,
             };
             let started = Instant::now();
             let key = first.private_key.signer().map_err(|_| Status::Other)?;
@@ -712,7 +743,12 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
             Ok((account, _)) => {
                 let verified = request.uv();
                 let picked = prompt.kind == PromptKind::SignInPick;
-                self.complete(prompt.kind, request, &account, Claims { verified, picked })
+                let claims = Claims {
+                    verified,
+                    picked,
+                    accounts: None,
+                };
+                self.complete(prompt.kind, request, &account, claims)
             }
             Err(status) => status_response(status),
         };
@@ -747,7 +783,7 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
                 self.create_credential(request, claims.verified)
             }
             (_, Request::GetAssertion { request, .. }) => {
-                self.sign_assertion(&request, account, claims)
+                self.sign_assertion(&request, account, claims, Listing::Used)
             }
             (_, Request::Selection) => Ok(status_response(Status::Ok)),
             (_, Request::Probe) => Err(self.probe_status()),
@@ -760,6 +796,7 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         request: &GetAssertion,
         credential_id: &[u8],
         claims: Claims,
+        listing: Listing,
     ) -> Result<Vec<u8>, Status> {
         let hash = rp_id_hash(&request.rp_id);
         // A sync or a delete may have removed it while the user decided.
@@ -774,20 +811,25 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
             .signer()
             .map_err(|_| Status::Other)?;
         let key_us = elapsed_us(started);
-        let counter = self
-            .credentials
-            .record_use(&hash, credential_id)
-            .map_err(|_| Status::Other)?;
+        let counter = match listing {
+            Listing::Used => self.credentials.record_use(&hash, credential_id),
+            Listing::Offered => self.credentials.record_signature(&hash, credential_id),
+        }
+        .map_err(|_| Status::Other)?;
         let signing = Signing {
             user_present: true,
             user_verified: claims.verified,
             counter,
             user_selected: claims.picked,
+            number_of_credentials: claims.accounts,
         };
         let started = Instant::now();
         let response = request.response(&record, &key, signing);
         self.timing = Some(Timing {
-            operation: "GetAssertion",
+            operation: match listing {
+                Listing::Used => "GetAssertion",
+                Listing::Offered => "GetNextAssertion",
+            },
             key_us,
             sign_us: elapsed_us(started),
         });

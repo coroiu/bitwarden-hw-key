@@ -807,12 +807,21 @@ fn screenshots() {
             outcome,
             rp_id: LONG_SITE.to_owned(),
             account: account.map(str::to_owned),
+            client_chooses: false,
         })
     };
+    let choose = NfcMessage::Tap(NfcNotice::Done {
+        operation: NfcOperation::SignIn,
+        outcome: NfcOutcome::Succeeded,
+        rp_id: LONG_SITE.to_owned(),
+        account: None,
+        client_chooses: true,
+    });
     let messages = [
         ("registered", done(NfcOperation::Register, NfcOutcome::Succeeded, Some("alex@example.com"))),
         ("replaced", done(NfcOperation::ReplacePasskey, NfcOutcome::Succeeded, Some("alex@example.com"))),
         ("signed-in", done(NfcOperation::SignIn, NfcOutcome::Succeeded, Some("a.very.long.user.name.that.goes.on.and.on@subsidiary.example.com"))),
+        ("signed-in-choose", choose),
         ("already", done(NfcOperation::Register, NfcOutcome::AlreadyRegistered, Some("alex@example.com"))),
         ("full", done(NfcOperation::Register, NfcOutcome::StorageFull, None)),
         ("not-in-mode", NfcMessage::Tap(NfcNotice::NeedsNfcMode { rp_id: "example.com".into() })),
@@ -827,4 +836,17 @@ fn screenshots() {
 
     let mut home = App::new(320, 170, Vec::new());
     dump_screen(&mut home, "home-nfc-hint");
+}
+
+#[test]
+fn a_sign_in_the_phone_chooses_names_no_account() {
+    let (headline, _, lines) = message_lines(&NfcMessage::Tap(NfcNotice::Done {
+        operation: NfcOperation::SignIn,
+        outcome: NfcOutcome::Succeeded,
+        rp_id: "example.com".into(),
+        account: None,
+        client_chooses: true,
+    }));
+    assert_eq!(headline, "Signed in");
+    assert_eq!(lines, ["example.com", "Choose the account", "on your phone"]);
 }

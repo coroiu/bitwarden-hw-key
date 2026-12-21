@@ -99,7 +99,7 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
     /// A storage failure. The PIN is removed last, so credentials are never
     /// left without it.
     pub fn factory_reset(&mut self) -> Result<(), StoreError<S::Error>> {
-        self.nfc_mode_until = None;
+        self.end_nfc_mode();
         if let Some(pending) = self.pending.take() {
             let denied = status_response(Status::OperationDenied);
             self.response = Some((pending.prompt.id, denied));

@@ -342,31 +342,62 @@ impl<S: FidoStore> DeviceCredentialStore<S> {
         credential_id: &[u8],
         vault_counter: Option<u32>,
     ) -> Result<u32, StoreError<S::Error>> {
+        let counter = self.next_counter(credential_id, vault_counter)?;
+        let used = Use {
+            last_used_seq: self.next_seq,
+            counter,
+        };
+        self.save_use(credential_id, used)?;
+        self.next_seq += 1;
+        Ok(counter)
+    }
+
+    /// The counter of [`Self::record_use`] without marking the credential
+    /// used. Nothing is written for a counter that stays at 0.
+    pub(crate) fn record_signature(
+        &mut self,
+        credential_id: &[u8],
+        vault_counter: Option<u32>,
+    ) -> Result<u32, StoreError<S::Error>> {
+        let counter = self.next_counter(credential_id, vault_counter)?;
+        if counter != 0 {
+            let used = Use {
+                last_used_seq: self.last_used_seq(credential_id),
+                counter,
+            };
+            self.save_use(credential_id, used)?;
+        }
+        Ok(counter)
+    }
+
+    fn next_counter(
+        &self,
+        credential_id: &[u8],
+        vault_counter: Option<u32>,
+    ) -> Result<u32, StoreError<S::Error>> {
         if self.counter_lost(vault_counter) {
             return Err(StoreError::Unreadable);
         }
-        let key = ByteBuf::from(credential_id);
-        let counter = vault_counter.map_or(0, |vault| {
-            let local = self.uses.get(&key).map_or(0, |u| u.counter);
+        Ok(vault_counter.map_or(0, |vault| {
+            let local = self
+                .uses
+                .get(&ByteBuf::from(credential_id))
+                .map_or(0, |u| u.counter);
             match vault.max(local) {
                 0 => 0,
                 highest => highest.saturating_add(1),
             }
-        });
+        }))
+    }
+
+    fn save_use(&mut self, credential_id: &[u8], used: Use) -> Result<(), StoreError<S::Error>> {
         let mut uses = self.uses.clone();
-        uses.insert(
-            key,
-            Use {
-                last_used_seq: self.next_seq,
-                counter,
-            },
-        );
+        uses.insert(ByteBuf::from(credential_id), used);
         if !self.keep_uses {
             save(&mut self.storage, USE_KEY, &uses)?;
         }
         self.uses = uses;
-        self.next_seq += 1;
-        Ok(counter)
+        Ok(())
     }
 
     /// Best effort: a stale entry for a gone credential is harmless.

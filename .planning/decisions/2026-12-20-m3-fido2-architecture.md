@@ -109,7 +109,13 @@ Why two-tap failed: after the first tap the user has to take the phone away to p
 5. A tap that needs the user while not in NFC mode is refused at once (0x27, nothing is left to approve) and the screen says to press the extra button on the home menu.
 6. These do not consume the mode: SELECT, getInfo, `authenticatorSelection`, the zero-length `pinUvAuthParam` touch probe, and `up=false` pre-flight requests (Android sends the pre-flight, unprompted and with UP=0, before the real getAssertion). A request that finds no credential does not either. Losing the field does not end the mode.
 7. USB is unchanged: a prompt on screen, press approves, long-press denies. A USB prompt in flight makes NFC answer CHANNEL_BUSY.
-8. Several accounts for one site: the **most recently used** is signed in with, and `userSelected` is false for it. `authenticatorGetNextAssertion` was weighed and not built: each assertion costs about 190 ms of signing plus about 320 ms of key load against the roughly 600 ms (OK) to 900 ms (dropped) NFC per-APDU budget, and it would hand the phone the list of accounts without the user having chosen on the device. An `allowList` still decides the account. The result screen names the account used, so a wrong pick is visible; the picker stays a USB feature.
+8. Several accounts for one site (amended 2026-12-21, neh; this replaces "the most recently used is signed in with"): **the phone shows its own account chooser**, as CTAP 2.0 has it for a key without a picker (sections 5.2 and 5.3). Without an `allowList`, the first response carries `numberOfCredentials` and `authenticatorGetNextAssertion` returns the others, most recently used first (the spec says newest created first; recency is kept from before). All have the same `clientDataHash`, UP and UV, and `userSelected` is false. An `allowList` still decides the account and gets one response without `numberOfCredentials`.
+   - It is part of the one operation the PIN approved. What is left is dropped after the last account, 30 s without a call (optional over NFC in the spec, enforced), any other CTAP command on either transport, a new `SELECT` (so any field loss), NFC mode starting or ending, a wrong PIN, PIN lock, NFC off and factory reset. USB `getNextAssertion` stays `NOT_ALLOWED`.
+   - Each account is signed in its own APDU, so each has its own time budget: about 190 ms of signing plus about 320 ms of key load, against roughly 600 ms (OK) to 900 ms (dropped). The earlier objection that listing exceeds the budget was wrong in that respect.
+   - Each signature advances that credential's counter. Only the first is recorded as used, because the device never learns which account the phone picked: after a different pick, the order is unchanged.
+   - Accepted cost: after the PIN and a tap, the phone gets the site's account list without a choice on the device.
+   - The result screen then names no account ("Choose the account on your phone").
+   - A phone that never calls `getNextAssertion` gets the most recently used account, as before. NOT verified on a phone.
 9. The extra button is also Back on every screen but the home menu, through the same path as the long-press, so screens that capture Back decide: a request prompt is denied, PIN entry and NFC mode are left.
 
 Test builds (`--fido-test-approve`, `fido-test-approve`) can start and end NFC mode over HTTP (`POST /api/nfc/mode`) or device-link (`FidoTestDecision::NfcMode`), through the same `start_nfc_mode` the PIN screen calls; production builds have neither.
@@ -154,7 +160,6 @@ Test builds (`--fido-test-approve`, `fido-test-approve`) can start and end NFC m
 | InputInject as the only test approval | Rejected. It did not drive typing in earlier work; `FidoTestDecision` is the primary path. |
 | Blind NFC pre-arming | Not approved. NFC mode is not blind: the PIN is entered on the device first, and it covers one tap. |
 | NFC two-tap, held tap | Removed (qqo.52): Android cannot complete either. |
-| `authenticatorGetNextAssertion` over NFC | Not built: exceeds the NFC time budget and exposes the account list to the phone. |
 
 ## Consequences
 

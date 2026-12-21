@@ -299,6 +299,7 @@ fn nfc_mode_carries_out_one_operation_then_ends() {
             outcome: NfcOutcome::Succeeded,
             rp_id: "example.com".to_owned(),
             account: request.user_name.clone(),
+            client_chooses: false,
         })
     );
     // The same request again is a tap that needs the user, outside the mode.
@@ -395,4 +396,40 @@ fn an_extended_le_still_limits_the_response() {
     let first = tag.nfc.apdu(&mut tag.auth, &apdu, 0);
     assert_eq!(first.len(), 22);
     assert_eq!(first[20], 0x61);
+}
+
+#[test]
+fn the_accounts_are_listed_within_one_activation_only() {
+    let mut tag = Tag::new();
+    for user in [1, 2] {
+        tag.start_mode(0);
+        let request = MakeCredentialRequest {
+            rk: Some(true),
+            ..MakeCredentialRequest::new("example.com", &[user])
+        };
+        let response = tag.send(0x00, &request.to_bytes(), 1);
+        assert_eq!(tag.drain(response, 1).0[0], 0);
+    }
+    let request = GetAssertionRequest::new("example.com").to_bytes();
+    let next = message(0x00, &[0x08]).remove(0);
+    let sign_in = |tag: &mut Tag| {
+        tag.start_mode(2);
+        let response = tag.send(0x00, &request, 3);
+        assert_eq!(tag.drain(response, 3).0[0], 0);
+    };
+
+    // Fetching a chained response is not another command.
+    sign_in(&mut tag);
+    let response = tag.apdu(&next, 4);
+    assert_eq!(tag.drain(response, 4).0[0], 0);
+
+    sign_in(&mut tag);
+    tag.field_off(4);
+    assert_eq!(tag.apdu(&next, 4), [0x69, 0x85]);
+    tag.tap(5);
+    assert_eq!(tag.apdu(&next, 5), [0x30, 0x90, 0x00]);
+
+    sign_in(&mut tag);
+    tag.tap(6);
+    assert_eq!(tag.apdu(&next, 6), [0x30, 0x90, 0x00]);
 }

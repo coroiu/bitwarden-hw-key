@@ -226,7 +226,7 @@ impl Nfc {
             return status_word(SW_CHAINING_UNSUPPORTED);
         }
         match command.ins {
-            INS_SELECT => self.select(&command),
+            INS_SELECT => self.select(auth, &command),
             _ if !self.selected => status_word(SW_CONDITIONS_NOT_SATISFIED),
             INS_GET_RESPONSE => self.get_response(remainder, command.frame_limit(self.max_frame)),
             _ => self.message(auth, &command, chain, chained, now_ms),
@@ -235,14 +235,19 @@ impl Nfc {
 
     /// The tag left the reader's field: whatever was half transferred is
     /// dropped. NFC mode is not affected, as it is the user's and times out on
-    /// its own.
+    /// its own. Accounts left to fetch go with the next `SELECT`, which comes
+    /// before any other command is heard again.
     pub fn field_off(&mut self) {
         self.selected = false;
         self.chain = None;
         self.remainder = None;
     }
 
-    fn select(&mut self, command: &Command) -> Vec<u8> {
+    fn select<S: FidoStore, R: CryptoRngCore>(
+        &mut self,
+        auth: &mut Authenticator<S, R>,
+        command: &Command,
+    ) -> Vec<u8> {
         if command.p1 != P1_SELECT_BY_NAME {
             return status_word(SW_WRONG_P1P2);
         }
@@ -251,6 +256,9 @@ impl Nfc {
             return status_word(SW_FILE_NOT_FOUND);
         }
         self.selected = true;
+        // A reader that was away, or another one: no command reaches the
+        // authenticator without coming through here first.
+        auth.forget_next_assertions();
         frame(VERSION, SW_OK)
     }
 
