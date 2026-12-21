@@ -12,7 +12,7 @@
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
-use bhk_core::battery::{gauge_is_trustworthy, percent_from_voltage, BatteryReading, ChargeState};
+use bhk_core::battery::{gauge_is_trustworthy, on_external_power, percent_from_voltage, BatteryReading, ChargeState};
 use bhk_core::charger::{self, charge_current_ma, ChargerRegisters, Enforced, REG00 as REG_INPUT};
 use esp_idf_hal::delay::{Ets, TickType};
 use esp_idf_svc::sys::EspError;
@@ -42,6 +42,9 @@ const TRANSFER_TIMEOUT_MS: u64 = 20;
 const STACK_BYTES: usize = 6 * 1024;
 const BOOT_ATTEMPTS: u32 = 3;
 const KEEPER_EVERY: Duration = Duration::from_secs(10);
+/// After this many failed samples in a row the last reading is dropped, so the
+/// indicator disappears and does not show an old level.
+const STALE_AFTER: u32 = 3;
 
 /// What the first successful [`cap_charger`] of this boot found. Repeated in
 /// the periodic log, as lines from before the USB switch never reach the host.
@@ -123,8 +126,7 @@ impl<F: Fn() -> bool> Monitor<F> {
             0b11 => ChargeState::Done,
             _ => ChargeState::NotCharging,
         };
-        // `VBUS_GD` stays set in HIZ, where `VBUS_STAT` reads "no input".
-        let external_power = raw.status >> 5 != 0 || raw.vbus & 0x80 != 0;
+        let external_power = on_external_power(raw.status, raw.vbus);
         let trusted = gauge_is_trustworthy(design_mah, full_mah, raw.gauge_percent);
         let percent = if trusted {
             u8::try_from(raw.gauge_percent).unwrap_or(100)
@@ -271,7 +273,7 @@ fn run<F: Fn() -> bool>(monitor: &Monitor<F>, cache: &BatteryCache) -> ! {
     let mut probe = probe::Probe::new(monitor);
     let mut number: u32 = 0;
     let mut logged_power = None;
-    let mut failing = false;
+    let mut failures: u32 = 0;
     loop {
         #[cfg(feature = "power-probe")]
         let interval = probe.step(monitor);
@@ -283,7 +285,7 @@ fn run<F: Fn() -> bool>(monitor: &Monitor<F>, cache: &BatteryCache) -> ! {
         let charger = keep_capped(monitor);
         match monitor.sample(number) {
             Ok((reading, raw)) => {
-                failing = false;
+                failures = 0;
                 *cache.lock().unwrap_or_else(PoisonError::into_inner) = Some(reading);
                 let power = (reading.external_power, reading.charge);
                 if number % LOG_EVERY == 1 || logged_power != Some(power) || interval < SAMPLE_EVERY {
@@ -297,9 +299,12 @@ fn run<F: Fn() -> bool>(monitor: &Monitor<F>, cache: &BatteryCache) -> ! {
             }
             Err(Error::Busy) => {}
             Err(Error::Bus(e)) => {
-                if !failing {
+                failures = failures.saturating_add(1);
+                if failures == 1 {
                     log::warn!("battery: read failed: {e}");
-                    failing = true;
+                } else if failures == STALE_AFTER {
+                    log::warn!("battery: still failing, dropping the last reading: {e}");
+                    *cache.lock().unwrap_or_else(PoisonError::into_inner) = None;
                 }
             }
         }
@@ -324,6 +329,7 @@ fn run<F: Fn() -> bool>(monitor: &Monitor<F>, cache: &BatteryCache) -> ! {
 /// current back to 2048 mA until the next sample or boot caps it.
 #[cfg(feature = "power-probe")]
 mod probe {
+    use bhk_core::battery::has_input_source;
     use bhk_core::charger::{watchdog_enabled, with_watchdog_40s, EN_HIZ, REG03, REG07 as REG_TIMERS, WD_RST};
 
     use super::{
@@ -344,22 +350,37 @@ mod probe {
         started: Instant,
         next: usize,
         open_until: Option<Instant>,
+        /// Whether `EN_HIZ` left over from a reset has been looked for.
+        checked_leftover: bool,
     }
 
     impl Probe {
         pub fn new<F: Fn() -> bool>(monitor: &Monitor<F>) -> Self {
             log::warn!("power-probe: build takes the charger input away for {} s at {WINDOWS_AT:?} s", WINDOW.as_secs());
-            let probe = Self { started: Instant::now(), next: 0, open_until: None };
-            // Left over from a reset in the middle of a window.
-            if monitor.charger(REG_INPUT).is_ok_and(|v| v & EN_HIZ != 0) {
-                restore(monitor);
-            }
+            let mut probe = Self { started: Instant::now(), next: 0, open_until: None, checked_leftover: false };
+            probe.check_leftover(monitor);
             probe
+        }
+
+        /// Clears `EN_HIZ` left over from a reset in the middle of a window.
+        fn check_leftover<F: Fn() -> bool>(&mut self, monitor: &Monitor<F>) {
+            if let Ok(input) = monitor.charger(REG_INPUT) {
+                if input & EN_HIZ != 0 {
+                    restore(monitor);
+                }
+                self.checked_leftover = true;
+            }
         }
 
         /// Opens or closes a window as due; returns how long to wait before
         /// the next sample.
         pub fn step<F: Fn() -> bool>(&mut self, monitor: &Monitor<F>) -> Duration {
+            if !self.checked_leftover {
+                self.check_leftover(monitor);
+                if !self.checked_leftover {
+                    return DURING;
+                }
+            }
             if let Some(until) = self.open_until {
                 let low = monitor.gauge(VOLTAGE).is_ok_and(|mv| mv < ABORT_MV);
                 if Instant::now() >= until || low {
@@ -391,7 +412,7 @@ mod probe {
 
     fn open<F: Fn() -> bool>(monitor: &Monitor<F>) -> Result<(), &'static str> {
         let read = |r: Result<u8, Error>| r.map_err(|_| "charger not readable now");
-        if read(monitor.charger(REG_STATUS))? >> 5 == 0 {
+        if !has_input_source(read(monitor.charger(REG_STATUS))?) {
             return Err("no USB power to take away");
         }
         if !monitor.gauge(VOLTAGE).is_ok_and(|mv| mv >= MIN_MV) {
@@ -400,7 +421,11 @@ mod probe {
         arm_watchdog(monitor)?;
         let input = read(monitor.charger(REG_INPUT))?;
         log::warn!("power-probe: EN_HIZ on (reg00 0x{input:02x}), running from the battery");
-        write_input(monitor, input | EN_HIZ).map_err(|()| "write failed")
+        write_input(monitor, input | EN_HIZ).map_err(|()| {
+            // A failed transfer may still have set the bit.
+            restore(monitor);
+            "write failed"
+        })
     }
 
     /// Turns the charger watchdog on with a full period ahead of it.

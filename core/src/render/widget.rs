@@ -228,6 +228,12 @@ pub trait Widget {
 
     /// Whether this widget needs [`Widget::on_fido_status`] every frame. Only
     /// the focused widget of the screen on top is asked.
+    /// Whether this widget shows live battery figures (voltage, current), so
+    /// every new one has to be drawn while it is on screen.
+    fn shows_battery_detail(&self) -> bool {
+        false
+    }
+
     fn wants_fido_status(&self) -> bool {
         false
     }

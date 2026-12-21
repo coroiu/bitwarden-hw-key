@@ -52,6 +52,24 @@ impl BatteryReading {
     }
 }
 
+/// `VBUS_STAT` value (BQ25896 `REG0B` bits 7:5) while the charger itself
+/// boosts the battery onto VBUS.
+const VBUS_STAT_OTG: u8 = 0b111;
+
+/// Whether `REG0B` reports an input source: neither "no input" nor OTG boost.
+#[must_use]
+pub fn has_input_source(reg0b: u8) -> bool {
+    !matches!(reg0b >> 5, 0 | VBUS_STAT_OTG)
+}
+
+/// Whether the board is on external power, from `REG0B` and `REG11`. `REG11`'s
+/// `VBUS_GD` counts too, as it stays set with the input in high impedance.
+/// VBUS the charger drives itself (OTG) is not external.
+#[must_use]
+pub fn on_external_power(reg0b: u8, reg11: u8) -> bool {
+    reg0b >> 5 != VBUS_STAT_OTG && (has_input_source(reg0b) || reg11 & 0x80 != 0)
+}
+
 /// Whether a fuel gauge's state of charge means anything for this board. An
 /// unconfigured BQ27220 assumes a 3000 mAh cell, so its percentage is only
 /// used when it has been told the real capacity and what it learned since is
@@ -161,6 +179,17 @@ mod tests {
             design_mah: 3000,
             full_mah: 3000,
         }
+    }
+
+    #[test]
+    fn otg_boost_is_not_external_power() {
+        assert!(!on_external_power(0b000_00_000, 0x00));
+        assert!(on_external_power(0b001_10_100, 0x00));
+        assert!(on_external_power(0b010_11_110, 0x80));
+        assert!(on_external_power(0b000_00_000, 0x80), "VBUS_GD alone");
+        assert!(!on_external_power(0b111_00_000, 0x00));
+        assert!(!on_external_power(0b111_00_000, 0x80));
+        assert!(!has_input_source(0b111_00_000));
     }
 
     #[test]

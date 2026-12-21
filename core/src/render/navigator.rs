@@ -252,6 +252,12 @@ impl Navigator {
         self.battery = battery;
     }
 
+    /// Whether the screen on top shows live battery figures.
+    #[must_use]
+    pub fn shows_battery_detail(&self) -> bool {
+        self.current().shows_battery_detail()
+    }
+
     pub fn dispatch(&mut self, intent: NavIntent) {
         match intent {
             NavIntent::Next | NavIntent::NextN(_) => {

@@ -444,6 +444,10 @@ impl Screen {
         self.focused_index.map(|index| &mut self.widgets[index])
     }
 
+    pub(super) fn shows_battery_detail(&self) -> bool {
+        self.widgets.iter().any(|widget| widget.shows_battery_detail())
+    }
+
     pub(super) fn wants_fido_status(&self) -> bool {
         self.focused_index.is_some_and(|index| self.widgets[index].wants_fido_status())
     }
@@ -661,6 +665,29 @@ mod tests {
     fn list_screen(n: usize) -> Screen {
         let items = (0..n).map(|i| ListItem::new(format!("item-{i}"))).collect();
         Screen::new("Test", vec![Box::new(VerticalList::new(items))])
+    }
+
+    fn title_bar_with(battery: Option<BatteryIndicator>) -> FrameBuffer565 {
+        let mut fb = FrameBuffer565::new(320, 170);
+        let chrome = super::super::chrome::compute_chrome(Size::new(320, 170));
+        Screen::new("Test", vec![]).render(&chrome, &mut fb, false, false, battery).unwrap();
+        fb
+    }
+
+    fn has(fb: &FrameBuffer565, color: Rgb565) -> bool {
+        fb.pixels().any(|p| p.0.x >= 200 && p.0.y < 15 && p.1 == color)
+    }
+
+    #[test]
+    fn battery_indicator_colours_follow_level_and_charging() {
+        let indicator = |percent, external_power, charging| Some(BatteryIndicator { percent, external_power, charging });
+        assert!(!has(&title_bar_with(None), palette::TEXT_SECONDARY));
+        let normal = title_bar_with(indicator(50, false, false));
+        assert!(has(&normal, palette::TEXT_PRIMARY) && !has(&normal, palette::STATUS_ERROR));
+        assert!(has(&title_bar_with(indicator(BATTERY_LOW_PERCENT, false, false)), palette::STATUS_ERROR));
+        let charging = title_bar_with(indicator(5, true, true));
+        assert!(has(&charging, palette::STATUS_SUCCESS) && !has(&charging, palette::STATUS_ERROR));
+        assert!(!has(&title_bar_with(indicator(100, true, false)), palette::STATUS_SUCCESS));
     }
 
     #[test]

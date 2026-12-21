@@ -57,6 +57,18 @@ use crate::sync_source::SyncSource;
 use crate::vault_item::VaultItem;
 use crate::vault_store::{SyncStatus, VaultStore};
 
+/// The state [`App`] shares with the Settings screen and what hangs off it.
+#[derive(Clone)]
+struct SettingsHandles {
+    store: Rc<RefCell<VaultStore>>,
+    idle_power: Rc<Cell<IdlePowerSetting>>,
+    settings_dirty: Rc<Cell<bool>>,
+    vault_clear_requested: Rc<Cell<bool>>,
+    passkeys: Rc<RefCell<Passkeys>>,
+    button_held: Rc<Cell<Option<bool>>>,
+    battery: Rc<Cell<BatteryMonitor>>,
+}
+
 /// Builds the app root screen: a [`HomeMenu`] with four fixed rows — Vault
 /// (item 0, default focus), Passkeys (1), Pair device (2), Settings (3) —
 /// wired via [`HomeMenu::on_activate_index`] (bead `ai-bitwarden-hw-key-mwg`,
@@ -66,20 +78,11 @@ use crate::vault_store::{SyncStatus, VaultStore};
 /// Vault being item 0 with `HomeMenu`'s default `selected = 0` is what
 /// gives "Vault is one press away" (per the ADR's rationale) without
 /// auto-entering it on boot.
-fn home_screen(
-    store: Rc<RefCell<VaultStore>>,
-    link_state: Rc<Cell<KeyboardIndicator>>,
-    idle_power: Rc<Cell<IdlePowerSetting>>,
-    settings_dirty: Rc<Cell<bool>>,
-    vault_clear_requested: Rc<Cell<bool>>,
-    passkeys: Rc<RefCell<Passkeys>>,
-    button_held: Rc<Cell<Option<bool>>>,
-    battery: Rc<Cell<BatteryMonitor>>,
-) -> Screen {
+fn home_screen(link_state: Rc<Cell<KeyboardIndicator>>, handles: SettingsHandles) -> Screen {
+    let store = Rc::clone(&handles.store);
+    let passkeys = Rc::clone(&handles.passkeys);
     let store_for_activate = Rc::clone(&store);
-    let store_for_settings = Rc::clone(&store);
     let passkeys_for_activate = Rc::clone(&passkeys);
-    let passkeys_for_settings = Rc::clone(&passkeys);
     let menu = HomeMenu::new(store, passkeys, move |index| match index {
         0 => {
             let store = Rc::clone(&store_for_activate);
@@ -92,16 +95,8 @@ fn home_screen(
         }
         2 => Action::PushView(Box::new(|| placeholder_screen("Pair device", "BLE pairing is coming soon"))),
         3 => {
-            let store = Rc::clone(&store_for_settings);
-            let idle_power = Rc::clone(&idle_power);
-            let settings_dirty = Rc::clone(&settings_dirty);
-            let vault_clear_requested = Rc::clone(&vault_clear_requested);
-            let passkeys = Rc::clone(&passkeys_for_settings);
-            let button_held = Rc::clone(&button_held);
-            let battery = Rc::clone(&battery);
-            Action::PushView(Box::new(move || {
-                settings_screen(store, idle_power, settings_dirty, vault_clear_requested, passkeys, button_held, battery)
-            }))
+            let handles = handles.clone();
+            Action::PushView(Box::new(move || settings_screen(handles)))
         }
         // Unreachable in practice: `HomeMenu` always clamps `selected`
         // to its fixed 4-row range (see its `on_intent`/`move_selection`
@@ -122,15 +117,8 @@ fn home_screen(
 /// `crate::security_view`) and "Battery" (index 3, see [`BatteryView`]).
 /// Reached from [`home_screen`]'s
 /// Settings row, replacing the old stub [`placeholder_screen`].
-fn settings_screen(
-    store: Rc<RefCell<VaultStore>>,
-    idle_power: Rc<Cell<IdlePowerSetting>>,
-    settings_dirty: Rc<Cell<bool>>,
-    vault_clear_requested: Rc<Cell<bool>>,
-    passkeys: Rc<RefCell<Passkeys>>,
-    button_held: Rc<Cell<Option<bool>>>,
-    battery: Rc<Cell<BatteryMonitor>>,
-) -> Screen {
+fn settings_screen(handles: SettingsHandles) -> Screen {
+    let SettingsHandles { store, idle_power, settings_dirty, vault_clear_requested, passkeys, button_held, battery } = handles;
     let battery_for_view = Rc::clone(&battery);
     let idle_power_for_view = Rc::clone(&idle_power);
     let settings = SettingsView::new(idle_power_for_view, move |index| match index {
@@ -411,16 +399,16 @@ impl App {
         let button_held = Rc::new(Cell::new(None));
         let battery = Rc::new(Cell::new(BatteryMonitor::default()));
 
-        let navigator = Navigator::new(home_screen(
-            Rc::clone(&store),
-            Rc::clone(&link_state),
-            Rc::clone(&idle_power),
-            Rc::clone(&settings_dirty),
-            Rc::clone(&vault_clear_requested),
-            Rc::clone(&passkeys),
-            Rc::clone(&button_held),
-            Rc::clone(&battery),
-        ));
+        let handles = SettingsHandles {
+            store: Rc::clone(&store),
+            idle_power: Rc::clone(&idle_power),
+            settings_dirty: Rc::clone(&settings_dirty),
+            vault_clear_requested: Rc::clone(&vault_clear_requested),
+            passkeys: Rc::clone(&passkeys),
+            button_held: Rc::clone(&button_held),
+            battery: Rc::clone(&battery),
+        };
+        let navigator = Navigator::new(home_screen(Rc::clone(&link_state), handles));
         Self {
             store,
             link_state,
@@ -501,16 +489,20 @@ impl App {
     }
 
     /// Publishes the platform's newest battery sample. `display_off` feeds
-    /// the display-off current average. Marks the app dirty only when what
-    /// can be shown changed.
+    /// the display-off current average. Marks the app dirty when the title
+    /// bar indicator changes, and on any change while the Battery screen is
+    /// on top.
     pub fn set_battery(&mut self, reading: Option<BatteryReading>, display_off: bool) {
         let mut monitor = self.battery.get();
         let before = monitor.latest();
         monitor.record(reading, display_off);
         self.battery.set(monitor);
         let shown = |r: Option<BatteryReading>| r.map(|r| BatteryReading { sample: 0, ..r });
-        if shown(before) != shown(reading) {
-            self.navigator.set_battery(reading.map(|r| r.indicator()));
+        let indicator = |r: Option<BatteryReading>| r.map(|r| r.indicator());
+        if indicator(before) != indicator(reading) {
+            self.navigator.set_battery(indicator(reading));
+            self.dirty = true;
+        } else if shown(before) != shown(reading) && self.navigator.shows_battery_detail() {
             self.dirty = true;
         }
     }
@@ -858,6 +850,50 @@ mod tests {
         fn sync(&mut self) -> Result<Vec<VaultItem>, Self::Error> {
             Ok(self.0.clone())
         }
+    }
+
+    fn battery_reading(sample: u32, percent: u8, voltage_mv: u16) -> Option<BatteryReading> {
+        Some(BatteryReading {
+            sample,
+            percent,
+            estimated: true,
+            voltage_mv,
+            current_ma: -100,
+            external_power: false,
+            charge: crate::battery::ChargeState::NotCharging,
+            design_mah: 3000,
+            full_mah: 3000,
+        })
+    }
+
+    #[test]
+    fn voltage_alone_does_not_redraw_a_screen_that_only_has_the_indicator() {
+        let mut app = App::new(320, 170, Vec::new());
+        app.set_battery(battery_reading(1, 50, 3840), false);
+        assert!(app.dirty());
+        app.render();
+        app.set_battery(battery_reading(2, 50, 3841), false);
+        assert!(!app.dirty(), "only the voltage changed");
+        app.set_battery(battery_reading(3, 49, 3836), false);
+        assert!(app.dirty(), "the indicator changed");
+        app.render();
+        app.set_battery(None, false);
+        assert!(app.dirty(), "the indicator went away");
+    }
+
+    #[test]
+    fn voltage_alone_redraws_the_battery_screen() {
+        let mut app = App::new(320, 170, Vec::new());
+        app.set_battery(battery_reading(1, 50, 3840), false);
+        // Home -> Settings (row 3) -> Battery (row 3).
+        for _ in 0..2 {
+            app.handle_input(vec![NavIntent::Next, NavIntent::Next, NavIntent::Next, NavIntent::Activate]);
+        }
+        app.render();
+        app.set_battery(battery_reading(2, 50, 3840), false);
+        assert!(!app.dirty(), "a new sample with the same figures");
+        app.set_battery(battery_reading(3, 50, 3841), false);
+        assert!(app.dirty());
     }
 
     #[test]

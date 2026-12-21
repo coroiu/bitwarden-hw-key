@@ -64,6 +64,10 @@ impl Widget for BatteryView {
         false
     }
 
+    fn shows_battery_detail(&self) -> bool {
+        true
+    }
+
     fn render(&self, area: Rectangle, target: &mut FrameBuffer565) -> Result<(), Infallible> {
         let height = area.size.height / ROWS;
         let mut y = area.top_left.y;
@@ -91,5 +95,54 @@ impl Widget for BatteryView {
                 .draw(target)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::battery::BatteryReading;
+
+    fn view(reading: Option<BatteryReading>) -> BatteryView {
+        let mut monitor = BatteryMonitor::default();
+        monitor.record(reading, false);
+        BatteryView::new(Rc::new(Cell::new(monitor)))
+    }
+
+    const READING: BatteryReading = BatteryReading {
+        sample: 1,
+        percent: 57,
+        estimated: true,
+        voltage_mv: 3905,
+        current_ma: -124,
+        external_power: false,
+        charge: ChargeState::NotCharging,
+        design_mah: 3000,
+        full_mah: 3000,
+    };
+
+    #[test]
+    fn rows_say_where_the_level_comes_from_and_keep_the_current_sign() {
+        let rows = view(Some(READING)).rows();
+        assert_eq!(rows.len(), ROWS as usize);
+        assert_eq!(rows[0].1, "57% (from voltage)");
+        assert_eq!(rows[1].1, "3.905 V");
+        assert_eq!(rows[2].1, "-124 mA");
+        assert_eq!(rows[3].1, "Battery");
+        assert_eq!(rows[4].1, "no data yet");
+    }
+
+    #[test]
+    fn without_a_reading_there_is_one_row_saying_so() {
+        assert_eq!(view(None).rows(), vec![("Battery", "no reading".to_string())]);
+    }
+
+    #[test]
+    fn renders_values_inside_its_area() {
+        let mut fb = FrameBuffer565::new(320, 170);
+        let area = Rectangle::new(Point::new(0, 16), Size::new(320, 136));
+        view(Some(READING)).render(area, &mut fb).unwrap();
+        assert!(fb.pixels().any(|p| p.1 == palette::TEXT_PRIMARY));
+        assert!(fb.pixels().all(|p| area.contains(p.0) || p.1 == Default::default()), "drew outside its area");
     }
 }
