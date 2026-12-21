@@ -764,7 +764,9 @@ fn main() -> Result<(), EspError> {
     };
 
     let power = BoardPowerControl;
-    let mut platform = BoardPlatform::new(display, input, storage, vault_storage, power, Arc::clone(&fido), optional.ble);
+    // A sleep test on a desk would otherwise be vetoed by a bonded host.
+    let ble = optional.ble && !(cfg!(feature = "sleep-test") && option_env!("BHK_SLEEP_TEST_NO_BLE").is_some());
+    let mut platform = BoardPlatform::new(display, input, storage, vault_storage, power, Arc::clone(&fido), ble);
     mem_report::stage("BLE");
 
     // After the RX thread, which must exist whatever happens here. NFC and the

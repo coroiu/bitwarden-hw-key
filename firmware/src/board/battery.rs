@@ -443,7 +443,16 @@ mod probe {
         if !has_input_source(read(monitor.charger(REG_STATUS))?) {
             return Err("no USB power to take away");
         }
-        if !monitor.gauge(VOLTAGE).is_ok_and(|mv| mv >= MIN_MV) {
+        // The bus may be busy for a moment.
+        let mut voltage = monitor.gauge(VOLTAGE);
+        for _ in 0..10 {
+            if voltage.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            voltage = monitor.gauge(VOLTAGE);
+        }
+        if voltage.map_err(|_| "gauge not readable now")? < MIN_MV {
             return Err("battery too low");
         }
         arm_watchdog(monitor)?;
