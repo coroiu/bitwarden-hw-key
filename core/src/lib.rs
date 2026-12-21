@@ -73,6 +73,7 @@
 pub mod app;
 pub mod battery;
 pub mod battery_view;
+pub mod charger;
 pub mod credential_detail_view;
 pub mod credential_list_view;
 pub mod fido;

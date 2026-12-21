@@ -1,17 +1,19 @@
 //! The battery: BQ27220 fuel gauge and BQ25896 charger, sampled by a thread of
 //! their own into a cache the main loop reads.
 //!
-//! Both chips are only read. Nothing here writes gauge data memory or OTP, and
-//! the only charger write in the firmware is the `power-probe` feature's
-//! `EN_HIZ` bit (see [`probe`]).
+//! The gauge is only read; nothing here writes its data memory or OTP. The
+//! charger is held to [`bhk_core::charger`]'s policy (charge current and its
+//! I2C watchdog), at boot by [`cap_charger`] and then on every sample. The only
+//! other charger writes are the `power-probe` feature's (see [`probe`]).
 //!
 //! Register addresses: BQ27220 technical reference SLUUBD4 ("Standard
-//! Commands"), BQ25896 datasheet SLUSC76 (register map).
+//! Commands"), BQ25896 datasheet SLUSC76C (register map).
 
-use std::sync::{Arc, Mutex, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use bhk_core::battery::{gauge_is_trustworthy, percent_from_voltage, BatteryReading, ChargeState};
+use bhk_core::charger::{self, charge_current_ma, ChargerRegisters, Enforced, REG00 as REG_INPUT};
 use esp_idf_hal::delay::{Ets, TickType};
 use esp_idf_svc::sys::EspError;
 
@@ -28,10 +30,6 @@ const DESIGN_CAPACITY: u8 = 0x3C;
 const GAUGE_BUS_FREE_US: u32 = 70;
 
 const CHARGER: u8 = 0x6B;
-/// Bit 7 `EN_HIZ`.
-const REG_INPUT: u8 = 0x00;
-/// Bits 5:4 I2C watchdog, 00 = disabled.
-const REG_TIMERS: u8 = 0x07;
 /// Bits 7:5 `VBUS_STAT`, bits 4:3 `CHRG_STAT`, bit 2 `PG_STAT`.
 const REG_STATUS: u8 = 0x0B;
 /// Bit 7 `VBUS_GD`.
@@ -42,10 +40,16 @@ const SAMPLE_EVERY: Duration = Duration::from_secs(5);
 const LOG_EVERY: u32 = 2;
 const TRANSFER_TIMEOUT_MS: u64 = 20;
 const STACK_BYTES: usize = 6 * 1024;
+const BOOT_ATTEMPTS: u32 = 3;
+const KEEPER_EVERY: Duration = Duration::from_secs(10);
+
+/// What the first successful [`cap_charger`] of this boot found. Repeated in
+/// the periodic log, as lines from before the USB switch never reach the host.
+static AT_BOOT: OnceLock<Enforced> = OnceLock::new();
 
 pub type BatteryCache = Arc<Mutex<Option<BatteryReading>>>;
 
-/// Why a register could not be read.
+/// Why a transfer did not happen.
 enum Error {
     /// NFC has the bus.
     Busy,
@@ -81,6 +85,19 @@ impl<F: Fn() -> bool> Monitor<F> {
         let mut buf = [0; 2];
         self.read(GAUGE, register, &mut buf)?;
         Ok(u16::from_le_bytes(buf))
+    }
+
+    /// One register write, under the same rules as [`Self::read`].
+    fn write(&self, address: u8, register: u8, value: u8) -> Result<(), Error> {
+        if nfc_session_active() || !(self.bus_free)() {
+            return Err(Error::Busy);
+        }
+        let mut bus = match self.bus.try_lock() {
+            Ok(bus) => bus,
+            Err(TryLockError::Poisoned(bus)) => bus.into_inner(),
+            Err(TryLockError::WouldBlock) => return Err(Error::Busy),
+        };
+        bus.write(address, &[register, value], TickType::new_millis(TRANSFER_TIMEOUT_MS).ticks()).map_err(Error::Bus)
     }
 
     fn charger(&self, register: u8) -> Result<u8, Error> {
@@ -131,6 +148,79 @@ impl<F: Fn() -> bool> Monitor<F> {
     }
 }
 
+impl<F: Fn() -> bool> ChargerRegisters for &Monitor<F> {
+    type Error = Error;
+
+    fn read(&mut self, register: u8) -> Result<u8, Error> {
+        self.charger(register)
+    }
+
+    fn write(&mut self, register: u8, value: u8) -> Result<(), Error> {
+        Monitor::write(self, CHARGER, register, value)
+    }
+}
+
+/// Applies the charger policy and logs it if anything had to change.
+fn keep_capped<F: Fn() -> bool>(monitor: &Monitor<F>) -> Result<Enforced, Error> {
+    let done = charger::enforce(&mut &*monitor)?;
+    if done.changed() {
+        log_charger("set", &done);
+    }
+    Ok(done)
+}
+
+fn log_charger(what: &str, done: &Enforced) {
+    log::info!(
+        "charger: {what}: reg04 0x{:02x} ({} mA) -> 0x{:02x} ({} mA), reg07 0x{:02x} -> 0x{:02x}{}",
+        done.reg04_before,
+        charge_current_ma(done.reg04_before),
+        done.reg04_after,
+        charge_current_ma(done.reg04_after),
+        done.reg07_before,
+        done.reg07_after,
+        if done.hiz { ", EN_HIZ set: watchdog left on" } else { "" },
+    );
+}
+
+/// Caps the charge current, before any thread shares the bus. Returns whether
+/// the cap is in place for good; if not, someone has to try again
+/// ([`spawn`]'s thread does, [`spawn_charger_keeper`] without it).
+pub fn cap_charger(bus: &SharedBus) -> bool {
+    let monitor = Monitor { bus: Arc::clone(bus), bus_free: || true };
+    for attempt in 1..=BOOT_ATTEMPTS {
+        match keep_capped(&monitor) {
+            Ok(done) => {
+                if !done.changed() {
+                    log_charger("already set", &done);
+                }
+                let _ = AT_BOOT.set(done);
+                return done.settled();
+            }
+            Err(Error::Bus(e)) => log::error!("charger: could not cap the current (attempt {attempt}): {e}"),
+            Err(Error::Busy) => {}
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+/// For a boot without the battery thread (safe mode): retries until the cap is
+/// in place for good, then ends.
+pub fn spawn_charger_keeper(bus: SharedBus) {
+    let spawned = std::thread::Builder::new().name("charger".into()).stack_size(STACK_BYTES).spawn(move || {
+        let monitor = Monitor { bus, bus_free: || true };
+        loop {
+            std::thread::sleep(KEEPER_EVERY);
+            if keep_capped(&monitor).is_ok_and(|done| done.settled()) {
+                return;
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        log::error!("charger: failed to spawn the thread: {e}");
+    }
+}
+
 /// Register values that only go to the log.
 struct Raw {
     gauge_percent: u16,
@@ -177,11 +267,6 @@ pub fn spawn(bus: SharedBus, bus_free: impl Fn() -> bool + Send + 'static) -> Ba
 
 fn run<F: Fn() -> bool>(monitor: &Monitor<F>, cache: &BatteryCache) -> ! {
     super::mem_report::register_thread("battery");
-    match monitor.charger(REG_TIMERS) {
-        Ok(timers) => log::info!("battery: charger reg07=0x{timers:02x}"),
-        Err(Error::Bus(e)) => log::warn!("battery: charger not answering: {e}"),
-        Err(Error::Busy) => {}
-    }
     #[cfg(feature = "power-probe")]
     let mut probe = probe::Probe::new(monitor);
     let mut number: u32 = 0;
@@ -194,6 +279,8 @@ fn run<F: Fn() -> bool>(monitor: &Monitor<F>, cache: &BatteryCache) -> ! {
         let interval = SAMPLE_EVERY;
 
         number = number.wrapping_add(1);
+        // A failed transfer shows up in the sample below.
+        let charger = keep_capped(monitor);
         match monitor.sample(number) {
             Ok((reading, raw)) => {
                 failing = false;
@@ -202,6 +289,10 @@ fn run<F: Fn() -> bool>(monitor: &Monitor<F>, cache: &BatteryCache) -> ! {
                 if number % LOG_EVERY == 1 || logged_power != Some(power) || interval < SAMPLE_EVERY {
                     logged_power = Some(power);
                     log_reading(&reading, &raw);
+                    if let (Ok(now), Some(boot)) = (&charger, AT_BOOT.get()) {
+                        log_charger("now", now);
+                        log_charger("at boot", boot);
+                    }
                 }
             }
             Err(Error::Busy) => {}
@@ -225,17 +316,20 @@ fn run<F: Fn() -> bool>(monitor: &Monitor<F>, cache: &BatteryCache) -> ! {
 /// the board runs from the battery while USB data stays connected, and the
 /// gauge shows what it really draws.
 ///
-/// Only `EN_HIZ` is written. Restoring does not depend on this code staying
-/// alive: the probe runs only with the charger's I2C watchdog enabled, which
-/// this never kicks, and its expiry (40 s by default) clears `EN_HIZ`.
+/// Restoring does not depend on this code staying alive: before setting
+/// `EN_HIZ` the probe turns the charger's I2C watchdog on (40 s) and restarts
+/// it once, and never kicks it again, so its expiry clears `EN_HIZ`. The
+/// charger policy leaves the watchdog on while `EN_HIZ` is set and turns it off
+/// again afterwards. Should the expiry ever happen, it also puts the charge
+/// current back to 2048 mA until the next sample or boot caps it.
 #[cfg(feature = "power-probe")]
 mod probe {
+    use bhk_core::charger::{watchdog_enabled, with_watchdog_40s, EN_HIZ, REG03, REG07 as REG_TIMERS, WD_RST};
+
     use super::{
-        Duration, Error, Instant, Monitor, PoisonError, TickType, CHARGER, REG_INPUT, REG_STATUS, REG_TIMERS,
+        Duration, Error, Instant, Monitor, PoisonError, TickType, CHARGER, REG_INPUT, REG_STATUS,
         SAMPLE_EVERY, TRANSFER_TIMEOUT_MS, VOLTAGE,
     };
-
-    const EN_HIZ: u8 = 0x80;
     /// Seconds after start: once with the screen still on, once after the
     /// 120 s screensaver has blanked it.
     const WINDOWS_AT: [u64; 2] = [45, 180];
@@ -297,18 +391,31 @@ mod probe {
 
     fn open<F: Fn() -> bool>(monitor: &Monitor<F>) -> Result<(), &'static str> {
         let read = |r: Result<u8, Error>| r.map_err(|_| "charger not readable now");
-        if read(monitor.charger(REG_TIMERS))? & 0x30 == 0 {
-            return Err("the charger watchdog is disabled, nothing would restore EN_HIZ after a crash");
-        }
         if read(monitor.charger(REG_STATUS))? >> 5 == 0 {
             return Err("no USB power to take away");
         }
         if !monitor.gauge(VOLTAGE).is_ok_and(|mv| mv >= MIN_MV) {
             return Err("battery too low");
         }
+        arm_watchdog(monitor)?;
         let input = read(monitor.charger(REG_INPUT))?;
         log::warn!("power-probe: EN_HIZ on (reg00 0x{input:02x}), running from the battery");
         write_input(monitor, input | EN_HIZ).map_err(|()| "write failed")
+    }
+
+    /// Turns the charger watchdog on with a full period ahead of it.
+    fn arm_watchdog<F: Fn() -> bool>(monitor: &Monitor<F>) -> Result<(), &'static str> {
+        const FAILED: &str = "could not arm the charger watchdog";
+        let write = |register, value| monitor.write(CHARGER, register, value).map_err(|_| FAILED);
+        let timers = monitor.charger(REG_TIMERS).map_err(|_| FAILED)?;
+        write(REG_TIMERS, with_watchdog_40s(timers))?;
+        let config = monitor.charger(REG03).map_err(|_| FAILED)?;
+        write(REG03, config | WD_RST)?;
+        if monitor.charger(REG_TIMERS).is_ok_and(watchdog_enabled) {
+            Ok(())
+        } else {
+            Err(FAILED)
+        }
     }
 
     /// Clears `EN_HIZ`, retrying: this write ignores NFC priority, once.
