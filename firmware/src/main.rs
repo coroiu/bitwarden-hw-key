@@ -75,7 +75,7 @@ use std::convert::Infallible;
 #[cfg(not(feature = "usb-link-echo"))]
 use std::time::Duration;
 #[cfg(not(feature = "usb-link-echo"))]
-use bhk_core::{run, App, IdlePowerSetting};
+use bhk_core::{run, App, BluetoothSetting, IdlePowerSetting};
 // Bead ai-bitwarden-hw-key-46o.3: brings `Storage::remove` into scope for
 // the one-shot stale-NVS-key cleanup call below (`storage.remove(...)`) --
 // `NvsStorage` implements the trait but doesn't inherently expose its
@@ -593,6 +593,9 @@ fn main() -> Result<(), EspError> {
     // Before anything installs the GPIO interrupt service.
     board::board_config::disable_stale_interrupts();
 
+    // Pins a deep sleep held.
+    board::power::release_holds();
+
     // Before anything that can panic, so a crash during init is counted and
     // its message kept.
     let (boot_report, safe_requested) = boot_guard::init();
@@ -644,6 +647,19 @@ fn main() -> Result<(), EspError> {
     )
     .expect("failed to initialize the ST7789 display");
     mem_report::stage("display");
+
+    // Every build and safe mode: the charger's default current is too high for
+    // the cell. The display has raised GPIO15 (peripheral power) by now.
+    let i2c = match board::i2c_bus::open(peripherals.i2c) {
+        Ok(bus) => {
+            let capped = board::battery::cap_charger(&bus);
+            Some((bus, capped))
+        }
+        Err(e) => {
+            log::error!("i2c: bus setup failed, charge current not capped, no NFC or battery: {e}");
+            None
+        }
+    };
 
     let input = RotaryEncoderInput::new(
         peripherals.encoder_pin_a,
@@ -701,17 +717,12 @@ fn main() -> Result<(), EspError> {
     mem_report::stage("storage");
 
     // The single persisted idle-power toggle (epic `ai-bitwarden-hw-key-194`)
-    // covering both the screensaver and (once armed -- see `bhk_core::
-    // power::DEEP_SLEEP_ARMED`) deep-sleep tiers, loaded once here before
+    // covering both the screensaver and the deep-sleep tiers, loaded once here before
     // `storage` is moved into `BoardPlatform::new` below. Defaults to
     // enabled (screensaver on, matching every build before this setting
     // existed) if never explicitly saved.
     let idle_power = IdlePowerSetting::load(&storage);
-
-    // `BoardPowerControl::on_external_power` reads USB connection state off
-    // the same shared link the framed logger and RX thread hold. Without a
-    // link it assumes "connected" (fail-safe, see its doc comment).
-    let power_usb_link = shared_usb_link.clone();
+    let bluetooth = BluetoothSetting::load(&storage);
 
     // The RX thread owns the receiver. Under `demo-seed` nothing reads the
     // vault it fills; the thread is there for `Ping` and `Reboot`.
@@ -753,15 +764,27 @@ fn main() -> Result<(), EspError> {
         (sync, initial_items)
     };
 
-    let power = BoardPowerControl::new(power_usb_link);
-    let mut platform = BoardPlatform::new(display, input, storage, vault_storage, power, Arc::clone(&fido), optional.ble);
+    let power = BoardPowerControl;
+    // A sleep test on a desk would otherwise be vetoed by a bonded host.
+    let ble = optional.ble && !(cfg!(feature = "sleep-test") && option_env!("BHK_SLEEP_TEST_NO_BLE").is_some());
+    let mut platform = BoardPlatform::new(display, input, storage, vault_storage, power, Arc::clone(&fido), ble, bluetooth.enabled);
     mem_report::stage("BLE");
 
-    // After the RX thread, which must exist whatever happens here. The
-    // display has raised GPIO15 (peripheral power) by now.
-    #[cfg(feature = "nfc")]
-    if optional.nfc {
-        nfc_task::spawn(peripherals.nfc, Arc::clone(&fido));
+    // After the RX thread, which must exist whatever happens here. NFC and the
+    // battery reading sit out a crash loop together.
+    match i2c {
+        Some((bus, _)) if optional.nfc => {
+            #[cfg(feature = "nfc")]
+            nfc_task::spawn(Arc::clone(&bus), peripherals.nfc, Arc::clone(&fido));
+            let authenticator = Arc::clone(&fido);
+            // NFC mode waits for a tap: leave the bus to it. Never waits
+            // for the authenticator.
+            platform.set_battery(board::battery::spawn(bus, move || {
+                authenticator.try_lock().is_ok_and(|auth| !auth.is_nfc_mode(bhk_core::fido::now_ms()))
+            }));
+        }
+        Some((bus, false)) => board::battery::spawn_charger_keeper(bus),
+        _ => {}
     }
     mem_report::stage("NFC");
     // Spawned here, ahead of the vault load, though it idles until composite
@@ -826,6 +849,7 @@ fn main() -> Result<(), EspError> {
     // comment) -- this is the one-time boot seed; `run` reads/persists it
     // live from here on (see that module's doc comment).
     app.set_idle_power(idle_power);
+    app.set_bluetooth(bluetooth);
     // Serial commands can press buttons or answer FIDO prompts in this build:
     // say so on every screen.
     #[cfg(feature = "fido-test-approve")]
@@ -860,12 +884,18 @@ fn main() -> Result<(), EspError> {
     // iteration, from `App::idle_power()` -- see its doc comment's "Live
     // idle-power gating" section.
     let deep_sleep_timeout = if bhk_core::power::DEEP_SLEEP_ARMED { Some(bhk_core::power::DEFAULT_DEEP_SLEEP_TIMEOUT) } else { None };
+    // Long enough past the screensaver to still reflash the board.
+    #[cfg(feature = "sleep-test")]
+    let deep_sleep_timeout = deep_sleep_timeout.map(|_| Duration::from_secs(150));
+    // Boot lines from before the USB switch never reach the host.
+    let loaded_items = app.vault_items().len();
     let mut report_due = Some(Instant::now() + MEM_REPORT_AFTER);
     run(&mut platform, &mut app, &mut sync, FRAME_BUDGET, Some(bhk_core::power::DEFAULT_IDLE_TIMEOUT), deep_sleep_timeout, move || {
         if report_due.is_some_and(|due| Instant::now() >= due) {
             report_due = None;
             mem_report::stage("running");
             mem_report::stacks();
+            log::info!("boot: woke by {}, {loaded_items} vault item(s) at boot", board::power::wake_cause());
         }
         true
     });

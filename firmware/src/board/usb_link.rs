@@ -61,12 +61,8 @@ impl<'d> UsbLink<'d> {
     }
 
     /// Whether a host is there.
+    #[cfg(feature = "usb-link-echo")]
     pub fn is_connected(&self) -> bool {
-        #[cfg(all(feature = "usb-otg", not(feature = "usb-link-echo")))]
-        if self.route == Route::Cdc {
-            // A charger never resets the bus; an unplugged cable suspends it.
-            return usb_otg_ffi::bus_reset_count() > 0 && !usb_otg_ffi::suspended();
-        }
         self.jtag.is_connected()
     }
 

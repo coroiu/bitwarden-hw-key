@@ -150,6 +150,8 @@ const CARET_RIGHT_MARGIN: i32 = 6;
 /// Deliberately its own constant, not `list::ROW_PADDING` (tuned for a
 /// two-line block) — see [`row_height`]'s doc comment.
 const ROW_PADDING: i32 = 10;
+/// [`MenuList::compact`]'s padding: four rows fit the 170 px panel.
+const COMPACT_ROW_PADDING: i32 = 8;
 /// Fallback line height (px), same rationale/value as
 /// `credential_detail_view.rs`'s private `FALLBACK_LINE_HEIGHT`: only used
 /// if a font's metrics are somehow unavailable.
@@ -273,24 +275,29 @@ where
 type OnActivateIndex = Box<dyn Fn(usize) -> Action>;
 
 /// A focusable, chip-less vertical menu of [`MenuItem`]s — the restyled
-/// field action menu (bead `ai-bitwarden-hw-key-gty.4`/`gty.13`). No
-/// scrolling: every current caller has at most two rows, well within any
-/// content area this app renders into, so `list::reconcile_top_index`'s
-/// viewport-edge scrolling isn't needed here (unlike `VerticalList`, which
-/// does need it for arbitrarily long credential lists). A row beyond the
-/// viewport is simply not drawn, the same as a `VerticalList` row would be
-/// once clipped — see [`Widget::render`]'s early `break`.
+/// field action menu (bead `ai-bitwarden-hw-key-gty.4`/`gty.13`). A menu
+/// longer than its area scrolls only as far as keeps the selected row whole,
+/// without keeping a scroll position of its own (unlike `VerticalList`, which
+/// has arbitrarily long credential lists to show).
 pub struct MenuList {
     items: Vec<MenuItem>,
     selected: usize,
     focused: bool,
+    row_padding: i32,
     on_activate_index: Option<OnActivateIndex>,
 }
 
 impl MenuList {
     #[must_use]
     pub fn new(items: Vec<MenuItem>) -> Self {
-        Self { items, selected: 0, focused: false, on_activate_index: None }
+        Self { items, selected: 0, focused: false, row_padding: ROW_PADDING, on_activate_index: None }
+    }
+
+    /// Shorter rows, for a menu that would not otherwise fit the screen.
+    #[must_use]
+    pub fn compact(mut self) -> Self {
+        self.row_padding = COMPACT_ROW_PADDING;
+        self
     }
 
     /// Registers a callback invoked with the selected row's index when the
@@ -377,10 +384,14 @@ impl Widget for MenuList {
 
     fn render(&self, area: Rectangle, target: &mut FrameBuffer565) -> Result<(), Infallible> {
         let mut clipped = target.clipped(&area);
-        let height = row_height();
+        let height = (self.row_padding * 2 + line_height(&font::value())) as u32;
 
-        for (index, item) in self.items.iter().enumerate() {
-            let row_top = area.top_left.y + (index as u32 * height) as i32;
+        // Scrolled just far enough that the selected row is whole.
+        let whole_rows = (area.size.height / height).max(1) as usize;
+        let first = (self.selected + 1).saturating_sub(whole_rows);
+
+        for (index, item) in self.items.iter().enumerate().skip(first) {
+            let row_top = area.top_left.y + ((index - first) as u32 * height) as i32;
             if row_top >= area.top_left.y + area.size.height as i32 {
                 break;
             }

@@ -58,13 +58,13 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bhk_core::{run, App, IdlePowerSetting, SyncSource};
+use bhk_core::{run, App, BluetoothSetting, IdlePowerSetting, SyncSource};
 use emulator::credentials::vault_item_to_credential;
 use emulator::desktop::{DesktopStorage, PushSyncSource, SyncServer};
 use emulator::fido::{self, EmulatorFido, FidoEndpoints};
 use emulator::platform::{
     FileStorage, HeadlessSurface, HostPlatform, HttpInput, MinifbSurface, RecordingPowerControl, SharedCapturingKeyboard,
-    SharedHeadlessSurface, WindowedInput,
+    SharedHeadlessSurface, SimulatedBattery, WindowedInput,
 };
 use minifb::{Window, WindowOptions};
 
@@ -146,6 +146,9 @@ fn main() {
     let keyboard = SharedCapturingKeyboard::new();
     server.set_typed_keyboard(keyboard.handle());
 
+    let battery = SimulatedBattery::new();
+    server.set_battery(battery.clone());
+
     let kv_storage = FileStorage::new_default().expect("Failed to open kv store");
     // Bead ai-bitwarden-hw-key-46o.1: the synced vault gets its own
     // large-capacity store, distinct from `kv_storage`'s settings
@@ -172,12 +175,12 @@ fn main() {
     server.seed_if_empty(persisted_vault_items.iter().map(vault_item_to_credential).collect());
 
     // The single persisted idle-power toggle (epic `ai-bitwarden-hw-key-194`)
-    // covering both the screensaver and (once armed -- see `bhk_core::
-    // power::DEEP_SLEEP_ARMED`) deep-sleep tiers, loaded once here before
+    // covering both the screensaver and the deep-sleep tiers, loaded once here before
     // `kv_storage` is moved into whichever `HostPlatform` gets built below.
     // Defaults to enabled (screensaver on, matching every build before this
     // setting existed) if never explicitly saved.
     let idle_power = IdlePowerSetting::load(&kv_storage);
+    let bluetooth = BluetoothSetting::load(&kv_storage);
     // Bead ai-bitwarden-hw-key-gty.15: these are `run`'s POLICY CONSTANTS
     // (the magnitude to use *if* the tier is enabled), not
     // `idle_power.idle_timeout()`/`.deep_sleep_timeout()` -- those bake in
@@ -210,6 +213,7 @@ fn main() {
         println!("  POST /api/nfc/key - Press the extra button: Back, or NFC mode on the home menu (headless mode only)");
         println!("  POST /api/nfc/mode - Start NFC mode with {{\"pin\":...}}, or stop it with {{\"end\":true}} (--fido-test-approve only)");
         println!("  GET  /api/typed - JSON array of captured typed text (M2 output seam)");
+        println!("  POST /api/battery - Set the simulated battery (JSON percent, external_power, charging)");
         println!("  POST /api/shutdown - Shutdown emulator");
         println!("  POST /api/nfc/field - NFC field on or off");
         println!("  POST /api/nfc/apdu - One raw APDU, response raw");
@@ -230,6 +234,7 @@ fn main() {
     // sleep" row reflects it (and can toggle it) from the very first
     // frame -- see `App::set_idle_power`'s doc comment.
     app.set_idle_power(idle_power);
+    app.set_bluetooth(bluetooth);
     app.set_test_build(args.fido_test_approve);
 
     // The `PowerControl` capability, per `HostPlatform`'s doc comment: one
@@ -251,7 +256,8 @@ fn main() {
         // ingredient.
         let surface_handle = surface.handle();
         let mut platform = HostPlatform::new(surface, HttpInput::new(input_queue).with_button(button).with_extra_key(extra_key), kv_storage, vault_storage, keyboard, power)
-            .with_fido(fido);
+            .with_fido(fido)
+            .with_battery(battery);
         run_headless(
             &mut platform,
             &mut app,
@@ -263,7 +269,7 @@ fn main() {
             deep_sleep_timeout,
         );
     } else {
-        run_windowed(&mut app, &mut sync_source, kv_storage, vault_storage, fido, &shutdown_signal, keyboard, power, idle_timeout, deep_sleep_timeout);
+        run_windowed(&mut app, &mut sync_source, kv_storage, vault_storage, fido, battery, &shutdown_signal, keyboard, power, idle_timeout, deep_sleep_timeout);
     }
 
     println!("Emulator closed.");
@@ -305,6 +311,7 @@ fn run_windowed(
     storage: FileStorage,
     vault_storage: FileStorage,
     fido: EmulatorFido,
+    battery: SimulatedBattery,
     shutdown_signal: &Arc<std::sync::atomic::AtomicBool>,
     keyboard: SharedCapturingKeyboard,
     power: RecordingPowerControl,
@@ -326,7 +333,7 @@ fn run_windowed(
 
     let display = MinifbSurface::new(Rc::clone(&window), WIDTH, HEIGHT, WINDOW_SCALE);
     let input = WindowedInput::new(Rc::clone(&window));
-    let mut platform = HostPlatform::new(display, input, storage, vault_storage, keyboard, power).with_fido(fido);
+    let mut platform = HostPlatform::new(display, input, storage, vault_storage, keyboard, power).with_fido(fido).with_battery(battery);
 
     println!("Emulator started!");
 

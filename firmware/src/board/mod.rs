@@ -5,9 +5,7 @@
 //! and driven by the unified `bhk_core::run` loop from `main.rs` (W7).
 //!
 //! [`power::BoardPowerControl`] is the `PowerControl` capability (epic
-//! `ai-bitwarden-hw-key-194`, deep sleep) — see that module's doc comment,
-//! in particular its SAFETY note on why it is compiled into every build
-//! but not armed by default.
+//! `ai-bitwarden-hw-key-194`, deep sleep) — see that module's doc comment.
 //!
 //! [`vault_blob_storage::VaultBlobStorage`] is the `VaultStorage`
 //! capability (bead `ai-bitwarden-hw-key-46o.3`, epic
@@ -32,6 +30,7 @@
 //! its own piece (pin electrical behavior, panel init sequence, encoder
 //! timing, BLE HID advertising/pairing/typing, ...).
 
+pub mod battery;
 pub mod ble_keyboard;
 pub mod board_config;
 // Crash counter and last panic message across resets.
@@ -47,6 +46,7 @@ pub mod fido_test;
 pub mod fido_usb;
 pub mod framed_log;
 pub mod hw_rng;
+pub mod i2c_bus;
 #[cfg_attr(feature = "usb-link-echo", allow(dead_code))]
 pub mod mem_report;
 #[cfg(feature = "nfc")]
@@ -54,11 +54,10 @@ pub mod nfc_pn532;
 pub mod nvs_recovery;
 pub mod nvs_storage;
 pub mod platform;
-// The `PowerControl` capability's real ESP32-S3 actuator (epic
-// ai-bitwarden-hw-key-194, deep sleep) -- see the module's own doc
-// comment, in particular the SAFETY note on why it is not armed by
-// default despite being part of every build.
+// The `PowerControl` capability: deep sleep.
 pub mod power;
+// Screen and external-power state shared between threads.
+pub mod power_state;
 #[cfg(not(feature = "usb-link-echo"))]
 pub mod reboot;
 // WS5 (bead ai-bitwarden-hw-key-2ox.5), gated entirely behind the

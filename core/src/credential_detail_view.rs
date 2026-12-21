@@ -97,9 +97,7 @@ use u8g2_fonts::{
 use uuid::Uuid;
 
 use crate::input::NavIntent;
-use crate::platform::{HidKey, KeyboardIndicator, OutputRequest, OutputRequestBody, OutputStep, OutputTransport};
-#[cfg(test)]
-use crate::platform::HidLinkState;
+use crate::platform::{HidLinkState, HidKey, KeyboardIndicator, OutputRequest, OutputRequestBody, OutputStep, OutputTransport};
 use crate::render::theme::{font, icon, palette};
 use crate::render::{
     Action, ChromeContribution, ChromeStatus, FocusEvent, FrameBuffer565, MenuItem, MenuList, MessageView, Screen,
@@ -401,7 +399,7 @@ fn emit_or_route(
     field_value: impl FnOnce(&VaultItem) -> Option<String>,
 ) -> Action {
     if !link_state.get().connected() {
-        return Action::PushView(Box::new(not_connected_screen));
+        return not_connected(link_state.get().state);
     }
     match store.borrow().get(id).and_then(field_value) {
         Some(value) => Action::Emit(OutputRequest { body: OutputRequestBody::TypeText(value) }),
@@ -417,11 +415,20 @@ fn emit_or_route(
 /// the real pairing flow -- that's bead `ai-bitwarden-hw-key-gty.10`; this
 /// is the proportionate "simple inline message" version the bead
 /// description explicitly calls out as sufficient for now.
-fn not_connected_screen() -> Screen {
+fn not_connected(state: HidLinkState) -> Action {
+    Action::PushView(Box::new(move || not_connected_screen(state)))
+}
+
+/// `Unavailable`: Bluetooth is off, so only USB can help.
+fn not_connected_screen(state: HidLinkState) -> Screen {
     let view = MessageView::new("No computer connected")
         .with_icon(icon::LINK_BROKEN)
         .with_icon_color(palette::TEXT_SECONDARY)
-        .with_subline("Plug in USB or connect Bluetooth");
+        .with_subline(if state == HidLinkState::Unavailable {
+            "Bluetooth is off. Plug in USB"
+        } else {
+            "Plug in USB or connect Bluetooth"
+        });
     Screen::new("Not Connected", vec![Box::new(view)]).with_hint("Hold to go back")
 }
 
@@ -574,7 +581,7 @@ impl CredentialDetailView {
     /// rather than hacked around.
     fn activate_autofill(&self) -> Action {
         if !self.link_state.get().connected() {
-            return Action::PushView(Box::new(not_connected_screen));
+            return not_connected(self.link_state.get().state);
         }
 
         if let Some(item) = self.store.borrow().get(self.id) {

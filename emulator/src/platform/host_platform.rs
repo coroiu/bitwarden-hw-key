@@ -14,9 +14,11 @@
 //! — is W7's job.
 
 use bhk_core::platform::{DisplaySurface, InputSource, Platform};
+use bhk_core::BatteryReading;
 
 use crate::fido::{self, EmulatorFido};
 
+use super::battery::SimulatedBattery;
 use super::clock::HostClock;
 use super::keyboard::SharedCapturingKeyboard;
 use super::power::RecordingPowerControl;
@@ -58,6 +60,8 @@ pub struct HostPlatform<D: DisplaySurface, I: InputSource> {
     /// The `FidoLink` capability: in memory unless [`HostPlatform::with_fido`]
     /// supplies the one the transports share.
     fido: EmulatorFido,
+    /// No battery unless [`HostPlatform::with_battery`] supplies one.
+    battery: Option<SimulatedBattery>,
 }
 
 impl<D: DisplaySurface, I: InputSource> HostPlatform<D, I> {
@@ -70,7 +74,14 @@ impl<D: DisplaySurface, I: InputSource> HostPlatform<D, I> {
         keyboard: SharedCapturingKeyboard,
         power: RecordingPowerControl,
     ) -> Self {
-        Self { display, input, clock: HostClock::new(), storage, vault_storage, keyboard, power, fido: fido::in_memory() }
+        Self { display, input, clock: HostClock::new(), storage, vault_storage, keyboard, power, fido: fido::in_memory(), battery: None }
+    }
+
+    /// Reports `battery` as the device's battery.
+    #[must_use]
+    pub fn with_battery(mut self, battery: SimulatedBattery) -> Self {
+        self.battery = Some(battery);
+        self
     }
 
     /// Uses `fido` as the security key.
@@ -121,6 +132,10 @@ impl<D: DisplaySurface, I: InputSource> Platform for HostPlatform<D, I> {
 
     fn power(&mut self) -> &mut Self::Power {
         &mut self.power
+    }
+
+    fn battery(&mut self) -> Option<BatteryReading> {
+        self.battery.as_ref().map(SimulatedBattery::reading)
     }
 }
 

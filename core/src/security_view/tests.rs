@@ -6,6 +6,8 @@ use fido_core::test_client::{MakeCredentialRequest, MemStore};
 use rand_core::{CryptoRng, RngCore};
 use uuid::Uuid;
 
+use crate::bluetooth::BluetoothSetting;
+
 use super::*;
 use crate::app::App;
 use crate::fido::test_support::*;
@@ -219,6 +221,9 @@ fn two_holds_do_not_add_up() {
 fn a_full_hold_resets_the_device_passkeys_and_pin_but_not_the_vault() {
     let mut device = Device::new(real());
     let items_before = device.app.vault_items().len();
+    let off = BluetoothSetting { enabled: false };
+    device.app.set_bluetooth(off);
+    off.save(&mut device.platform.storage).unwrap();
     assert_eq!((count(&mut device.platform.fido, true), count(&mut device.platform.fido, false)), (1, 1));
     device.open_reset();
     device.shot("security-03-reset-confirm");
@@ -230,6 +235,10 @@ fn a_full_hold_resets_the_device_passkeys_and_pin_but_not_the_vault() {
     assert!(!device.platform.fido.status().pin_set);
     assert_eq!(count(&mut device.platform.fido, false), 1);
     assert_eq!(device.app.vault_items().len(), items_before);
+    // The reset returns Bluetooth to on; the next frame saves it.
+    assert!(device.app.bluetooth().enabled);
+    device.frame(Vec::new());
+    assert_eq!(BluetoothSetting::load(&device.platform.storage), BluetoothSetting::default());
     device.shot("security-06-reset-done");
 
     // Letting go after a long hold is a long press: the result stays up.

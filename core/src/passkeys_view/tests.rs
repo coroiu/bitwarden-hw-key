@@ -491,3 +491,31 @@ fn screenshots() {
     empty.open_list();
     dump(&mut empty.app, "9-empty");
 }
+
+#[test]
+fn with_the_pin_cache_off_delete_still_works_and_the_confirm_times_out() {
+    for wait in [false, true] {
+        let mut bench = Bench::new(vec![device(1, "device.example", "alice")]);
+        {
+            let mut state = bench.fido.0.borrow_mut();
+            state.status.pin_cache = PinCache::OFF;
+            state.status.pin_unlocked = false;
+        }
+        bench.open_list();
+        bench.send(&[Activate, Activate]);
+        bench.enter_pin("1234");
+        bench.settle();
+        assert_eq!(bench.app.navigator_depth(), 4, "the confirm stays open");
+        if wait {
+            let later = std::time::Instant::now() + std::time::Duration::from_secs(61);
+            let status = bench.fido.0.borrow().status;
+            bench.app.deliver_fido_status(&status, later);
+            bench.settle();
+            assert_eq!(bench.app.navigator_depth(), 3);
+            assert!(bench.deletes().is_empty());
+        } else {
+            bench.send(&[Next, Activate]);
+            assert_eq!(bench.deletes().len(), 1);
+        }
+    }
+}
