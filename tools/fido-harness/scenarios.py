@@ -18,7 +18,13 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from fido2 import cbor
 from fido2.attestation import PackedAttestation
-from fido2.client import ClientError, DefaultClientDataCollector, Fido2Client, UserInteraction
+from fido2.client import (
+    AssertionSelection,
+    ClientError,
+    DefaultClientDataCollector,
+    Fido2Client,
+    UserInteraction,
+)
 from fido2.cose import ES256
 from fido2.ctap import CtapError
 from fido2.ctap2 import Ctap2
@@ -123,7 +129,8 @@ class BuiltinUvClient:
     def get_assertion(self, public_key, event=None):
         client_data, rp_id = self.collector.collect_client_data(public_key)
         allow = public_key.allow_credentials
-        response = self.ctap2.get_assertion(
+        # Follows numberOfCredentials with getNextAssertion.
+        assertions = self.ctap2.get_assertions(
             rp_id,
             client_data.hash,
             [{"type": str(c.type), "id": c.id} for c in allow] if allow else None,
@@ -131,22 +138,7 @@ class BuiltinUvClient:
             event=event,
             on_keepalive=self._on_keepalive,
         )
-        assertion = AuthenticationResponse(
-            raw_id=response.credential["id"],
-            response=AuthenticatorAssertionResponse(
-                client_data=client_data,
-                authenticator_data=response.auth_data,
-                signature=response.signature,
-                user_handle=(response.user or {}).get("id"),
-            ),
-            type=PublicKeyCredentialType.PUBLIC_KEY,
-        )
-
-        class Selection:
-            def get_response(self, index):
-                return assertion
-
-        return Selection()
+        return AssertionSelection(client_data, assertions)
 
 
 class Site:
@@ -642,6 +634,43 @@ def nfc_mode(emu):
         assert response.raw_id == credential.credential_id
         verified(response)
         emu.shot_home(f"{label}-done")
+
+
+@scenario("nfc-mode-several-accounts", pin=PIN)
+def nfc_mode_accounts(emu):
+    # python-fido2 sees numberOfCredentials and fetches the rest, as a phone
+    # does before showing its account chooser.
+    site = Site("accounts.example", client=BuiltinUvClient)
+    known = []
+    for name in ("alice", "bob", "carol"):
+        register = lambda s: s.registration(name, resident="required")
+        known.append(stored(one_tap(emu, site, register, name, "Register", name)))
+    ids = [c.credential_id for c in reversed(known)]
+
+    def choose(index):
+        options, state = site.server.authenticate_begin(None, user_verification="discouraged")
+        start_nfc_mode(emu)
+        time.sleep(0.2)
+        device = emu.nfc_device()
+        try:
+            selection = site.use(device).client.get_assertion(options.public_key)
+            offered = selection.get_assertions()
+            assert [a.credential["id"] for a in offered] == ids, offered
+            assert [a.user["name"] for a in offered] == ["carol", "bob", "alice"]
+            assert offered[0].number_of_credentials == 3
+            response = selection.get_response(index)
+            site.server.authenticate_complete(state, known, response)
+        finally:
+            device.close()
+        last = emu.state()["nfc_last"]
+        assert last["client_chooses"] is True and last["account"] is None, last
+
+    choose(2)
+    time.sleep(0.9)
+    emu.shot("result")
+    emu.post("/api/input", b'"Back"')
+    # What the client picked is not known to the device: the order stays.
+    choose(0)
 
 
 @scenario("nfc-mode-uv-required", pin=PIN)

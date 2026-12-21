@@ -8,6 +8,13 @@
 //! [`NFC_MODE_TIMEOUT_MS`] the next registration or sign-in over NFC is then
 //! carried out at once, as one verified operation, and ends the mode.
 //!
+//! A sign-in without an `allowList` that matches several accounts says so
+//! (`numberOfCredentials`), and `getNextAssertion` returns the others, most
+//! recently used first, for the client to list (CTAP 2.0 sections 5.2 and 5.3).
+//! That is part of the same operation: it needs no NFC mode, but any other
+//! command, a new `SELECT`, 30 s without a call, or anything that ends NFC mode
+//! drops what is left.
+//!
 //! What does not use the mode up: `getInfo`, `authenticatorSelection`, the
 //! zero-length `pinUvAuthParam` touch probe, an unprompted `up=false`
 //! pre-flight, and any request that finds no credential or fails to parse.
@@ -17,17 +24,32 @@
 //! (`OPERATION_DENIED`) and leaves an [`NfcNotice::NeedsNfcMode`] for the
 //! screen. Nothing is remembered for a later tap.
 
+use std::collections::VecDeque;
+
 use rand_core::CryptoRngCore;
 
+use crate::get_assertion::GetAssertion;
 use crate::pin::PinError;
 use crate::status::Status;
 use crate::store::FidoStore;
 
 use super::consent::Request;
-use super::{status_response, Ask, Authenticator, Claims, Outcome, PromptKind};
+use super::{status_response, Ask, Authenticator, Claims, Listing, Outcome, PromptKind};
 
 /// How long NFC mode lasts if nothing uses it.
 pub const NFC_MODE_TIMEOUT_MS: u64 = 60 * 1000;
+
+/// How long `getNextAssertion` is accepted after the call before it.
+pub const NEXT_ASSERTION_TIMEOUT_MS: u64 = 30 * 1000;
+
+/// A sign-in with accounts the client has yet to fetch.
+pub(super) struct NextAssertions {
+    request: GetAssertion,
+    /// Credential IDs not yet signed with, in order.
+    remaining: VecDeque<Vec<u8>>,
+    claims: Claims,
+    deadline_ms: u64,
+}
 
 /// What an NFC tap did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,8 +78,12 @@ pub enum NfcNotice {
         operation: NfcOperation,
         outcome: NfcOutcome,
         rp_id: String,
-        /// The user name, else the display name, of the account.
+        /// The user name, else the display name, of the account. `None` also
+        /// if the client chooses.
         account: Option<String>,
+        /// The client was offered several accounts, and which one it signs in
+        /// with is not known here.
+        client_chooses: bool,
     },
     /// A tap needed the user while NFC mode was off.
     NeedsNfcMode { rp_id: String },
@@ -116,13 +142,20 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
 
     fn enter_nfc_mode(&mut self, now_ms: u64) {
         self.nfc_mode_until = Some(now_ms.saturating_add(NFC_MODE_TIMEOUT_MS));
+        self.next_assertions = None;
         self.nfc_notice = None;
         self.last_nfc_notice = None;
     }
 
-    /// Ends NFC mode without using it.
+    /// Ends NFC mode without using it, and whatever a tap left to fetch.
     pub fn end_nfc_mode(&mut self) {
         self.nfc_mode_until = None;
+        self.next_assertions = None;
+    }
+
+    /// For the NFC binding: the client selected the application anew.
+    pub(crate) fn forget_next_assertions(&mut self) {
+        self.next_assertions = None;
     }
 
     /// Whether the next registration or sign-in over NFC will be carried out.
@@ -169,6 +202,7 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
             request,
         } = ask;
         let account_name = |user: Option<String>, display: Option<String>| user.or(display);
+        let mut next = None;
         let (account, who) = match &request {
             // Nothing was created or signed: the mode stays.
             Request::Selection => return Ok(Outcome::Done(status_response(Status::Ok))),
@@ -177,16 +211,33 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
                 request.user_handle.clone(),
                 account_name(user_name, user_display_name),
             ),
-            // The most recently used account: with several, nobody is asked.
-            Request::GetAssertion { candidates, .. } => {
-                let first = accounts.first();
-                (
-                    candidates.first().cloned().ok_or(Status::NoCredentials)?,
+            // The most recently used account first. With several, the client
+            // fetches the others and asks the user.
+            Request::GetAssertion {
+                request,
+                candidates,
+            } => {
+                let (first, others) = candidates.split_first().ok_or(Status::NoCredentials)?;
+                let who = if others.is_empty() {
+                    let only = accounts.first();
                     account_name(
-                        first.and_then(|a| a.user_name.clone()),
-                        first.and_then(|a| a.user_display_name.clone()),
-                    ),
-                )
+                        only.and_then(|a| a.user_name.clone()),
+                        only.and_then(|a| a.user_display_name.clone()),
+                    )
+                } else {
+                    next = Some(NextAssertions {
+                        request: request.clone(),
+                        remaining: others.iter().cloned().collect(),
+                        claims: Claims {
+                            verified: true,
+                            picked: false,
+                            accounts: None,
+                        },
+                        deadline_ms: now_ms.saturating_add(NEXT_ASSERTION_TIMEOUT_MS),
+                    });
+                    None
+                };
+                (first.clone(), who)
             }
         };
         let operation = match kind {
@@ -204,6 +255,7 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
             Claims {
                 verified: true,
                 picked: false,
+                accounts: next.as_ref().map(|n| n.remaining.len() + 1),
             },
         );
         let outcome = match response.first().copied() {
@@ -214,12 +266,41 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
             Some(code) if code == Status::KeyStoreFull.code() => NfcOutcome::StorageFull,
             _ => NfcOutcome::Failed,
         };
+        let client_chooses = next.is_some() && outcome == NfcOutcome::Succeeded;
+        if client_chooses {
+            self.next_assertions = next;
+        }
         self.notify(NfcNotice::Done {
             operation,
             outcome,
             rp_id,
             account: who,
+            client_chooses,
         });
+        Ok(Outcome::Done(response))
+    }
+
+    /// `authenticatorGetNextAssertion`. `sequence` is what the previous
+    /// command left, already dropped.
+    pub(super) fn next_assertion(
+        &mut self,
+        sequence: Option<NextAssertions>,
+        now_ms: u64,
+    ) -> Result<Outcome, Status> {
+        let mut sequence = sequence
+            .filter(|s| now_ms <= s.deadline_ms)
+            .ok_or(Status::NotAllowed)?;
+        let credential_id = sequence.remaining.pop_front().ok_or(Status::NotAllowed)?;
+        let response = self.sign_assertion(
+            &sequence.request,
+            &credential_id,
+            sequence.claims,
+            Listing::Offered,
+        )?;
+        if !sequence.remaining.is_empty() {
+            sequence.deadline_ms = now_ms.saturating_add(NEXT_ASSERTION_TIMEOUT_MS);
+            self.next_assertions = Some(sequence);
+        }
         Ok(Outcome::Done(response))
     }
 }
