@@ -99,6 +99,7 @@
 //! and boots.
 use bhk_core::platform::Rectangle;
 use bhk_core::platform::{row_bands, DisplayPower, DisplaySurface, FrameBuffer565};
+use std::time::{Duration, Instant};
 use embedded_hal::digital::OutputPin;
 use embedded_hal::spi::SpiDevice;
 use esp_idf_hal::delay::Delay;
@@ -112,6 +113,7 @@ use mipidsi::options::{ColorInversion, ColorOrder, Orientation, Rotation};
 use mipidsi::Builder;
 
 use crate::board::board_config::{DISPLAY_HEIGHT, DISPLAY_WIDTH};
+use crate::board::power_state;
 
 type Spi = SpiDeviceDriver<'static, SpiDriver<'static>>;
 type CtrlPin = PinDriver<'static, AnyOutputPin, Output>;
@@ -325,7 +327,13 @@ mod dcs_command {
     pub const CASET: u8 = 0x2A;
     pub const RASET: u8 = 0x2B;
     pub const RAMWR: u8 = 0x2C;
+    pub const SLPIN: u8 = 0x10;
+    pub const SLPOUT: u8 = 0x11;
 }
+
+/// `SLPIN` and `SLPOUT` must be this far apart. Also how long the panel's
+/// supply gets after `SLPOUT` before the backlight shows it.
+const SLEEP_SETTLE: Duration = Duration::from_millis(120);
 
 /// Sends `command` (DC low) then `args` (DC high) — the same two-write
 /// DCS command shape `mipidsi::interface::SpiInterface::send_command`
@@ -421,6 +429,10 @@ pub struct St7789Surface {
     backlight: CtrlPin,
     /// False while the controller's address window is a partial one.
     window_is_full: bool,
+    /// Whether the controller is in its sleep mode, and since when it is in
+    /// the current one.
+    panel_asleep: bool,
+    panel_changed: Instant,
     /// Kept alive for as long as the display is: dropping this would
     /// (per T-Embed-CC1101's own `factory.cpp`, which drives
     /// `BOARD_PWR_EN` low on shutdown) cut power to the panel. Never read
@@ -574,12 +586,30 @@ impl St7789Surface {
             band_bytes: DmaBuffer::new(BAND_BYTES),
             backlight: backlight_pin,
             window_is_full: true,
+            panel_asleep: false,
+            panel_changed: Instant::now(),
             _peripheral_power: peripheral_power,
         })
     }
 }
 
 impl St7789Surface {
+    /// Enters or leaves the controller's sleep mode. Its frame memory is kept.
+    fn set_panel_sleep(&mut self, sleep: bool) -> Result<(), St7789SurfaceError> {
+        if sleep == self.panel_asleep {
+            return Ok(());
+        }
+        std::thread::sleep(SLEEP_SETTLE.saturating_sub(self.panel_changed.elapsed()));
+        let command = if sleep { dcs_command::SLPIN } else { dcs_command::SLPOUT };
+        send_command(&mut self.spi, &mut self.dc, command, &[]).map_err(St7789SurfaceError::Spi)?;
+        self.panel_asleep = sleep;
+        self.panel_changed = Instant::now();
+        if !sleep {
+            std::thread::sleep(SLEEP_SETTLE);
+        }
+        Ok(())
+    }
+
     fn check_size(framebuffer: &FrameBuffer565) -> Result<(), St7789SurfaceError> {
         let (expected_w, expected_h) = (u32::from(DISPLAY_WIDTH), u32::from(DISPLAY_HEIGHT));
         if framebuffer.width() != expected_w || framebuffer.height() != expected_h {
@@ -658,19 +688,25 @@ impl DisplaySurface for St7789Surface {
         self.write_pixels(framebuffer, area)
     }
 
-    /// **Backlight-only** this bead (`ai-bitwarden-hw-key-dje.1`): `Off`
-    /// drives the backlight GPIO (GPIO21, active-high per
-    /// `board_config.rs`) low, `On` drives it high. The ST7789 controller
-    /// itself is never told to sleep here — putting the panel into (and
-    /// waking it from) `DCS` sleep mode is a separate workstream
-    /// (`ai-bitwarden-hw-key-dje.3`); this bead only wires the seam and
-    /// the cheapest possible "blank the display" behavior.
+    /// `Off` turns the backlight off and puts the controller to sleep; `On`
+    /// reverses both. Everything else that saves power with the screen off
+    /// follows [`power_state`].
     fn set_power(&mut self, power: DisplayPower) -> Result<(), Self::Error> {
         match power {
-            DisplayPower::Off => self.backlight.set_low(),
-            DisplayPower::On => self.backlight.set_high(),
+            DisplayPower::Off => {
+                self.backlight.set_low().map_err(St7789SurfaceError::Backlight)?;
+                power_state::set_screen_on(false);
+                self.set_panel_sleep(true)
+            }
+            DisplayPower::On => {
+                power_state::set_screen_on(true);
+                let woken = self.set_panel_sleep(false);
+                // Even if the panel did not take the command: better a stale
+                // image than a dark screen.
+                self.backlight.set_high().map_err(St7789SurfaceError::Backlight)?;
+                woken
+            }
         }
-        .map_err(St7789SurfaceError::Backlight)
     }
 }
 

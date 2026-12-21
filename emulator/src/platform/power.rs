@@ -6,20 +6,9 @@
 //! policy asked it to do — `enter_deep_sleep` increments a call counter
 //! instead of ever actually sleeping the process, and `on_external_power`
 //! returns whatever a test/caller last set via [`RecordingPowerControl::
-//! set_external_power`] (defaulting to `false`, i.e. "on battery" —
-//! matching the conservative default a real board would report if it
-//! couldn't determine its power source, see `board::power`'s firmware
-//! counterpart). This makes `crate::run::run`'s deep-sleep policy provably
+//! set_external_power`] (defaulting to `false`, i.e. "on battery"). This makes `crate::run::run`'s deep-sleep policy provably
 //! testable with no device — the same reason `SharedCapturingKeyboard`
 //! exists for the `KeyboardOutput` capability.
-//!
-//! In practice, today's default builds never actually call
-//! `enter_deep_sleep` in a way that matters: `bhk_core::power::
-//! DEEP_SLEEP_ARMED` is `false` (see that constant's doc comment), so
-//! `emulator::main`'s wiring always passes `deep_sleep_timeout: None` into
-//! `run`. This type exists so the seam is real end to end (a concrete
-//! `Platform::Power` the emulator can construct) even while the tier
-//! itself stays dormant.
 
 use std::sync::{Arc, Mutex};
 

@@ -303,6 +303,7 @@ mod tests {
         }
         assert_eq!(record.boot(ResetReason::Software).crash_count, 4);
         assert_eq!(record.boot(ResetReason::Usb).crash_count, 4);
+        assert_eq!(record.boot(ResetReason::DeepSleep).crash_count, 4);
     }
 
     #[test]
