@@ -80,15 +80,21 @@ In safe mode USB stays on USB-Serial-JTAG (`303a:1001`), BLE typing keeps workin
 
 Last resort, when neither `devctl` nor the 1200-baud touch gets through: hold the encoder button (BOOT), tap RESET, release, then `devctl flash`. If the app does not start afterwards, tap RESET with the button released. The battery keeps the board powered, so unplugging USB does not restart it.
 
-#### Building without composite USB
+#### Building without composite USB or NFC
 
-USB stays on USB-Serial-JTAG and there is no USB FIDO:
+The default build includes composite USB (`usb-otg`) and NFC FIDO (`nfc`; the Settings switch is On until turned off). To leave one out, turn the defaults off and list the rest.
+
+Without NFC:
 
 ```bash
-cargo build -p firmware --no-default-features --features std,esp-idf-svc/native,esp-idf-svc/experimental
+cargo build -p firmware --no-default-features --features std,esp-idf-svc/native,esp-idf-svc/experimental,usb-otg
 ```
 
-Add opt-in features to the same list (for example `,nfc`).
+Without composite USB (USB stays on USB-Serial-JTAG and there is no USB FIDO):
+
+```bash
+cargo build -p firmware --no-default-features --features std,esp-idf-svc/native,esp-idf-svc/experimental,nfc
+```
 
 ### Desktop emulator
 

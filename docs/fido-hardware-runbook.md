@@ -13,7 +13,7 @@ cargo build -p devctl --target aarch64-apple-darwin
 ./target/aarch64-apple-darwin/debug/devctl flash target/xtensa-esp32s3-espidf/debug/esp32
 ```
 
-- Default features include `usb-otg`: the board is a composite USB device (CDC for sync and `devctl`, plus FIDO HID). `nfc` is opt-in (add `--features nfc` alongside the defaults); it becomes a default only with bead qqo.35.
+- Default features include `usb-otg` (the board is a composite USB device: CDC for sync and `devctl`, plus FIDO HID) and `nfc`. The Settings NFC switch is On until turned off. To build without NFC: `cargo build -p firmware --no-default-features --features std,esp-idf-svc/native,esp-idf-svc/experimental,usb-otg`.
 - Use `devctl flash`, not `cargo run` or plain `espflash`. It asks the app to reboot into download mode, uses `--partition-table partitions.csv` (a plain table has no `vault` partition) and waits for the new build id. (`docs/ws6b-hardware-acceptance-runbook.md` still says `cargo run` in places; that is stale for the composite build.)
 - The firmware artifact path is shared across feature sets. Rebuild the combination you intend to flash right before flashing.
 - `devctl ping` reports `usb_mode`: `composite`, `safe` or `jtag` (built without `usb-otg`).
@@ -63,7 +63,7 @@ Flash a production build (no test features) and use Chrome on the Mac. 2026-12-2
 
 ## 5. NFC mode (extra button)
 
-Requires a build with `nfc`. On the home menu press the extra button (GPIO6). Enter the PIN (no PIN set: the screen says so). NFC mode then lasts 60 s: one tap performs one registration or sign-in with no confirmation and ends the mode. The extra button is Back on every other screen. With several accounts for the site and no `allowList`, the phone shows its own account chooser and the device screen says to choose there (neh; not yet checked on a phone). Two-tap consent was removed (Android treats removing the phone as the end of the request). It works on a second Android phone. On the first phone Google Play services never closes the "Remove your key" sheet. See the ADR section 3. Not verified by the author of this doc: the flashed build 4b6be3c+nfc+usb-otg is awaiting the user's morning test.
+Needs `nfc` (in the default build) and the Settings NFC switch On. On the home menu press the extra button (GPIO6). Enter the PIN (no PIN set: the screen says so). NFC mode then lasts 60 s: one tap performs one registration or sign-in with no confirmation and ends the mode. The extra button is Back on every other screen. With several accounts for the site and no `allowList`, the phone shows its own account chooser and the device screen says to choose there (neh). Two-tap consent was removed (Android treats removing the phone as the end of the request). It works on a second Android phone. On the first phone Google Play services never closes the "Remove your key" sheet. See the ADR section 3. The user confirmed NFC mode and the phone account list on hardware (2026-12-21).
 
 Antenna: on the SIDE of the board, not the end face opposite USB-C.
 
@@ -98,4 +98,4 @@ After a change to the C shim (`components/bhk_usb`) or a merge that brings one i
 
 ## 7. Open items
 
-qqo.31 (Mac Chrome checks), qqo.34 (NFC spike close-out), qqo.35 (nfc default, waits for the user's NFC mode test), qqo.36 (Android Chrome acceptance), qqo.38 (Bitwarden-synced passkey acceptance), f8w (flash recovery), oyd (PIN wheel hardening), z6u (USB HID keyboard typing).
+qqo.31 (Mac Chrome checks), qqo.34 (NFC spike close-out), qqo.36 (Android Chrome acceptance), qqo.38 (Bitwarden-synced passkey acceptance), f8w (flash recovery), oyd (PIN wheel hardening), z6u (USB HID keyboard typing).
