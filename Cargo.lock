@@ -1270,6 +1270,7 @@ dependencies = [
  "fido-core",
  "hid-keymap",
  "iso-dep",
+ "kbd-router",
  "log",
  "mipidsi",
  "pn532-frame",
@@ -1798,6 +1799,15 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "kbd-router"
+version = "0.1.0"
+dependencies = [
+ "bhk-core",
+ "hid-keymap",
+ "log",
 ]
 
 [[package]]

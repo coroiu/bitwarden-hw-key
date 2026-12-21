@@ -213,11 +213,11 @@ uuid = { version = "1.8.0", features = ["v4"], optional = true }
 # in the gty.3 spike (host-side, no board) -- this bead is the first time
 # it's a REAL (non-spike-gated) product dependency.
 esp32-nimble = "0.11.1"
-# `hid-keymap::text_to_reports` (bead ai-bitwarden-hw-key-gty.2, host
-# unit-tested) is what the typing-worker task in `board::ble_keyboard`
-# calls to turn a `TypeText` request's `String` into the HID boot-
-# keyboard report sequence it writes over BLE.
+# The HID report type and the typing plan.
 hid-keymap = { path = "../hid-keymap" }
+# The transport router and typing worker (host-tested); `board::typing` and
+# `board::ble_keyboard` supply the two report sinks.
+kbd-router = { path = "../kbd-router" }
 # `board::vault_blob_storage::VaultBlobStorage`'s pure header/CRC framing
 # (bead ai-bitwarden-hw-key-46o.3), factored out so it's host-unit-tested
 # without a board -- see that crate's own Cargo.toml doc comment.

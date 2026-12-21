@@ -38,12 +38,22 @@ impl Default for Timing {
 }
 
 /// One thing for the driver to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     /// Send this report.
     Report(HidReport),
     /// Wait this many milliseconds.
     Pause(u32),
+}
+
+/// Scancodes spell out the password, so `Debug` never prints them.
+impl core::fmt::Debug for Action {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Report(_) => f.write_str("Report(<redacted>)"),
+            Self::Pause(ms) => write!(f, "Pause({ms})"),
+        }
+    }
 }
 
 /// A request contained a character with no US-ASCII mapping. Position only,
@@ -57,9 +67,15 @@ pub struct Refused {
 }
 
 /// A validated, ready-to-run typing plan.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Plan {
     actions: Vec<Action>,
+}
+
+impl core::fmt::Debug for Plan {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Plan(<redacted, {} reports>)", self.report_count())
+    }
 }
 
 impl Plan {
@@ -256,6 +272,14 @@ mod tests {
     fn refusal_does_not_expose_character() {
         let e = Plan::build(&["\u{1f600}"], T).unwrap_err();
         assert_eq!(format!("{e:?}"), "Refused { step: 0, position: 0 }");
+    }
+
+    #[test]
+    fn debug_shows_no_scancodes() {
+        let plan = Plan::build(&["Ab"], T).unwrap();
+        assert_eq!(format!("{plan:?}"), "Plan(<redacted, 4 reports>)");
+        assert_eq!(format!("{:?}", plan.actions()[0]), "Report(<redacted>)");
+        assert_eq!(format!("{:?}", HidReport::key_down(4, 0)), "HidReport(<redacted>)");
     }
 
     #[test]

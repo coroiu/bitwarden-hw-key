@@ -6,6 +6,7 @@
 
 extern "C" {
     fn bhk_usb_start(keyboard: bool) -> bool;
+    fn bhk_usb_kbd_send(report8: *const u8) -> bool;
     fn bhk_usb_kbd_leds() -> u8;
     fn bhk_usb_kbd_present() -> bool;
     fn bhk_usb_stop_to_jtag();
@@ -35,8 +36,15 @@ pub fn start(keyboard: bool) -> bool {
     unsafe { bhk_usb_start(keyboard) }
 }
 
+/// Queues one keyboard input report if the endpoint is free; never waits. One
+/// caller thread only, holding the link lock.
+pub fn kbd_send(report: &[u8; 8]) -> bool {
+    // SAFETY: the shim reads 8 bytes and copies them before returning.
+    unsafe { bhk_usb_kbd_send(report.as_ptr()) }
+}
+
 /// Last LED byte the host set on the keyboard interface (Caps Lock is bit 1).
-// Consumed by the typing worker (USB-KB-6).
+// Not read yet: the Caps Lock guard is deferred.
 #[allow(dead_code)]
 pub fn kbd_leds() -> u8 {
     // SAFETY: no preconditions; reads a byte.
@@ -44,8 +52,6 @@ pub fn kbd_leds() -> u8 {
 }
 
 /// True while running with the keyboard interface in the configuration.
-// Consumed by the transport router (USB-KB-6).
-#[allow(dead_code)]
 pub fn kbd_present() -> bool {
     // SAFETY: no preconditions; reads flags.
     unsafe { bhk_usb_kbd_present() }

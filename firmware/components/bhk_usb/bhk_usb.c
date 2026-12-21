@@ -362,6 +362,13 @@ bool bhk_usb_hid_send(const uint8_t *buf64, uint32_t timeout_ms) {
     return true;
 }
 
+bool bhk_usb_kbd_send(const uint8_t *report8) {
+    if (!s_running || !s_keyboard || !tud_hid_n_ready(BHK_HID_INSTANCE_KBD)) {
+        return false;
+    }
+    return tud_hid_n_report(BHK_HID_INSTANCE_KBD, 0, report8, 8);
+}
+
 uint8_t bhk_usb_kbd_leds(void) {
     return s_kbd_leds;
 }

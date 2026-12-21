@@ -61,6 +61,11 @@ bool bhk_usb_hid_recv(uint8_t *buf64, uint32_t timeout_ms);
 // for queue space. buf64 must hold BHK_USB_HID_REPORT_SIZE bytes.
 bool bhk_usb_hid_send(const uint8_t *buf64, uint32_t timeout_ms);
 
+// Queues one 8-byte keyboard input report. Never blocks on the host: false if
+// the interface is absent, the host has not configured or has suspended the
+// bus, or the previous report is still unread. One caller thread only.
+bool bhk_usb_kbd_send(const uint8_t *report8);
+
 // Last LED report byte the host set on the keyboard interface (Caps Lock is
 // bit 1). Zero before any, and after each mount.
 uint8_t bhk_usb_kbd_leds(void);

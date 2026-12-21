@@ -13,12 +13,9 @@
 //! the synced vault blob, replacing the `46o.1`-era temporary alias to
 //! [`nvs_storage::NvsStorage`] — see that module's doc comment.
 //!
-//! [`ble_keyboard::BleHidKeyboard`] is the real `KeyboardOutput`
-//! capability (bead `ai-bitwarden-hw-key-gty.9`, M2 "Type it"'s BLE HID
-//! actuator), replacing the `ai-bitwarden-hw-key-gty.1` placeholder
-//! (`UnavailableKeyboard`, now removed — see `ble_keyboard`'s doc comment
-//! for the real implementation and its scope boundary vs. bead
-//! `ai-bitwarden-hw-key-gty.10`).
+//! [`typing::BoardKeyboard`] is the `KeyboardOutput` capability: it routes a
+//! request to the USB keyboard or the BLE one
+//! ([`ble_keyboard::BleHidKeyboard`]) and types it on one worker thread.
 //!
 //! # What is and isn't verified
 //!
@@ -67,6 +64,8 @@ pub mod reboot;
 pub mod remote_verify;
 pub mod rotary_input;
 pub mod st7789_surface;
+// The keyboard: transport router and the one typing thread.
+pub mod typing;
 // Composite USB shim declarations (bead ai-bitwarden-hw-key-qqo.6), only
 // with the `usb-otg` feature (on by default).
 #[cfg(all(feature = "usb-otg", not(feature = "usb-link-echo")))]

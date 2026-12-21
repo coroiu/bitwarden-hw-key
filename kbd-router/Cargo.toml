@@ -1,0 +1,15 @@
+[package]
+name = "kbd-router"
+version = "0.1.0"
+authors = ["Andreas Coroiu <andreas.coroiu@gmail.com>"]
+edition = "2021"
+rust-version = "1.77"
+
+# The hardware-independent half of typing: the transport router and the one
+# typing worker shared by USB and BLE. The firmware only implements the two
+# sinks, so everything else is host-tested here.
+
+[dependencies]
+bhk-core = { path = "../core" }
+hid-keymap = { path = "../hid-keymap" }
+log = { version = "0.4", default-features = false }

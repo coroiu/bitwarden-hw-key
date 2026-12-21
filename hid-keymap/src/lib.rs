@@ -74,7 +74,7 @@ pub const MODIFIER_LEFT_SHIFT: u8 = 0x02;
 ///
 /// This is the 8-byte-on-the-wire shape (`[modifiers, reserved=0, key0,
 /// key1, key2, key3, key4, key5]`); see [`HidReport::to_bytes`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub struct HidReport {
     /// Modifier byte, e.g. [`MODIFIER_LEFT_SHIFT`].
     pub modifiers: u8,
@@ -108,6 +108,17 @@ impl HidReport {
         bytes[0] = self.modifiers;
         bytes[2..8].copy_from_slice(&self.keys);
         bytes
+    }
+}
+
+/// A key-down spells out what is being typed, so `Debug` does not print it.
+impl core::fmt::Debug for HidReport {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if *self == Self::default() {
+            f.write_str("HidReport(key-up)")
+        } else {
+            f.write_str("HidReport(<redacted>)")
+        }
     }
 }
 
