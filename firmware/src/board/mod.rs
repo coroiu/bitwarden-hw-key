@@ -32,6 +32,7 @@
 //! its own piece (pin electrical behavior, panel init sequence, encoder
 //! timing, BLE HID advertising/pairing/typing, ...).
 
+pub mod battery;
 pub mod ble_keyboard;
 pub mod board_config;
 // Crash counter and last panic message across resets.
@@ -47,6 +48,7 @@ pub mod fido_test;
 pub mod fido_usb;
 pub mod framed_log;
 pub mod hw_rng;
+pub mod i2c_bus;
 #[cfg_attr(feature = "usb-link-echo", allow(dead_code))]
 pub mod mem_report;
 #[cfg(feature = "nfc")]

@@ -25,6 +25,7 @@ use pn532_frame::{Received, TargetStatus};
 use rand_core::CryptoRngCore;
 
 use crate::board::board_config::NfcPeripherals;
+use crate::board::i2c_bus::{NfcSession, SharedBus};
 use crate::board::nfc_pn532::{Error, Pn532};
 
 /// A reader keeps talking (presence checks at least) while the card is there.
@@ -38,15 +39,15 @@ const STACK_BYTES: usize = 24 * 1024;
 /// Starts the NFC thread. Call with peripheral power (GPIO15) on, and after
 /// the other threads exist. Failures are logged and leave the device without
 /// NFC.
-pub fn spawn<S, R>(peripherals: NfcPeripherals, authenticator: fido_core::Shared<S, R>)
+pub fn spawn<S, R>(bus: SharedBus, peripherals: NfcPeripherals, authenticator: fido_core::Shared<S, R>)
 where
     S: FidoStore + Send + 'static,
     R: CryptoRngCore + Send + 'static,
 {
-    let pn532 = match Pn532::new(peripherals) {
+    let pn532 = match Pn532::new(bus, peripherals) {
         Ok(pn532) => pn532,
         Err(e) => {
-            log::error!("nfc: I2C or pin setup failed: {e}");
+            log::error!("nfc: pin setup failed: {e}");
             return;
         }
     };
@@ -184,6 +185,8 @@ impl<S: FidoStore, R: CryptoRngCore> Task<S, R> {
 
     /// One activation. `Err` is a PN532 failure; a reader going away is not.
     fn session(&mut self, mut target: Target) -> Result<(), Error> {
+        // Keeps the battery thread off the bus until the session is over.
+        let _busy = NfcSession::begin();
         let started = Instant::now();
         // Nothing may come between the RATS and its answer, logging included.
         let status = self.pn532.send(&ATS)?;

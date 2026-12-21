@@ -51,6 +51,8 @@ use crate::render::screen::union;
 use crate::render::{Action, ConfirmView, FrameBuffer565, MenuItem, MessageView, Navigator, Redraw, Screen};
 use crate::security_view::security_screen;
 use crate::settings_view::SettingsView;
+use crate::battery::{BatteryMonitor, BatteryReading};
+use crate::battery_view::BatteryView;
 use crate::sync_source::SyncSource;
 use crate::vault_item::VaultItem;
 use crate::vault_store::{SyncStatus, VaultStore};
@@ -72,6 +74,7 @@ fn home_screen(
     vault_clear_requested: Rc<Cell<bool>>,
     passkeys: Rc<RefCell<Passkeys>>,
     button_held: Rc<Cell<Option<bool>>>,
+    battery: Rc<Cell<BatteryMonitor>>,
 ) -> Screen {
     let store_for_activate = Rc::clone(&store);
     let store_for_settings = Rc::clone(&store);
@@ -95,8 +98,9 @@ fn home_screen(
             let vault_clear_requested = Rc::clone(&vault_clear_requested);
             let passkeys = Rc::clone(&passkeys_for_settings);
             let button_held = Rc::clone(&button_held);
+            let battery = Rc::clone(&battery);
             Action::PushView(Box::new(move || {
-                settings_screen(store, idle_power, settings_dirty, vault_clear_requested, passkeys, button_held)
+                settings_screen(store, idle_power, settings_dirty, vault_clear_requested, passkeys, button_held, battery)
             }))
         }
         // Unreachable in practice: `HomeMenu` always clamps `selected`
@@ -112,10 +116,11 @@ fn home_screen(
 }
 
 /// Builds the Settings screen (bead `ai-bitwarden-hw-key-gty.15`, Uma's
-/// design): a [`SettingsView`] with three fixed rows — "Screen sleep" (index
+/// design): a [`SettingsView`] with four fixed rows — "Screen sleep" (index
 /// 0, a live toggle), "Clear all items" (index 1, a destructive action
 /// pushing [`confirm_clear_screen`]) and "Security key" (index 2, see
-/// `crate::security_view`). Reached from [`home_screen`]'s
+/// `crate::security_view`) and "Battery" (index 3, see [`BatteryView`]).
+/// Reached from [`home_screen`]'s
 /// Settings row, replacing the old stub [`placeholder_screen`].
 fn settings_screen(
     store: Rc<RefCell<VaultStore>>,
@@ -124,7 +129,9 @@ fn settings_screen(
     vault_clear_requested: Rc<Cell<bool>>,
     passkeys: Rc<RefCell<Passkeys>>,
     button_held: Rc<Cell<Option<bool>>>,
+    battery: Rc<Cell<BatteryMonitor>>,
 ) -> Screen {
+    let battery_for_view = Rc::clone(&battery);
     let idle_power_for_view = Rc::clone(&idle_power);
     let settings = SettingsView::new(idle_power_for_view, move |index| match index {
         0 => {
@@ -151,11 +158,18 @@ fn settings_screen(
             let button_held = Rc::clone(&button_held);
             Action::PushView(Box::new(move || security_screen(&passkeys, button_held)))
         }
-        // Unreachable in practice: `SettingsView` always has exactly three
+        3 => {
+            let battery = Rc::clone(&battery);
+            Action::PushView(Box::new(move || {
+                Screen::new("Battery", vec![Box::new(BatteryView::new(battery))]).with_hint("Hold: back")
+            }))
+        }
+        // Unreachable in practice: `SettingsView` always has exactly four
         // fixed rows -- see `home_screen`'s identical `_ => Action::None`
         // choice above.
         _ => Action::None,
-    });
+    })
+    .with_battery(battery_for_view);
     Screen::new("Settings", vec![Box::new(settings)]).with_hint("Rotate to move - Press to select - Hold: back")
 }
 
@@ -334,6 +348,8 @@ pub struct App {
     passkeys: Rc<RefCell<Passkeys>>,
     /// Whether the select button is down, for hold-to-confirm screens.
     button_held: Rc<Cell<Option<bool>>>,
+    /// The latest battery reading, shared with the screens that show it.
+    battery: Rc<Cell<BatteryMonitor>>,
     navigator: Navigator,
     framebuffer: FrameBuffer565,
     /// Whether the current screen state has changed since the last
@@ -393,6 +409,7 @@ impl App {
 
         let passkeys = Rc::new(RefCell::new(Passkeys::default()));
         let button_held = Rc::new(Cell::new(None));
+        let battery = Rc::new(Cell::new(BatteryMonitor::default()));
 
         let navigator = Navigator::new(home_screen(
             Rc::clone(&store),
@@ -402,6 +419,7 @@ impl App {
             Rc::clone(&vault_clear_requested),
             Rc::clone(&passkeys),
             Rc::clone(&button_held),
+            Rc::clone(&battery),
         ));
         Self {
             store,
@@ -411,6 +429,7 @@ impl App {
             vault_clear_requested,
             passkeys,
             button_held,
+            battery,
             navigator,
             framebuffer: FrameBuffer565::new(width, height),
             dirty: true,
@@ -477,6 +496,21 @@ impl App {
     pub fn set_keyboard_indicator(&mut self, indicator: KeyboardIndicator) {
         if self.link_state.get() != indicator {
             self.link_state.set(indicator);
+            self.dirty = true;
+        }
+    }
+
+    /// Publishes the platform's newest battery sample. `display_off` feeds
+    /// the display-off current average. Marks the app dirty only when what
+    /// can be shown changed.
+    pub fn set_battery(&mut self, reading: Option<BatteryReading>, display_off: bool) {
+        let mut monitor = self.battery.get();
+        let before = monitor.latest();
+        monitor.record(reading, display_off);
+        self.battery.set(monitor);
+        let shown = |r: Option<BatteryReading>| r.map(|r| BatteryReading { sample: 0, ..r });
+        if shown(before) != shown(reading) {
+            self.navigator.set_battery(reading.map(|r| r.indicator()));
             self.dirty = true;
         }
     }

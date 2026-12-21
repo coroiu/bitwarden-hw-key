@@ -10,6 +10,7 @@
 //! and later popping back restores exactly the focus state that was there
 //! before the push — no explicit save/restore step needed.
 
+use crate::battery::BatteryIndicator;
 use std::convert::Infallible;
 use std::time::Instant;
 
@@ -40,6 +41,7 @@ pub struct Navigator {
     interrupt_floor: Option<usize>,
     test_build: bool,
     safe_usb: bool,
+    battery: Option<BatteryIndicator>,
 }
 
 impl Navigator {
@@ -57,6 +59,7 @@ impl Navigator {
             interrupt_floor: None,
             test_build: false,
             safe_usb: false,
+            battery: None,
         }
     }
 
@@ -244,6 +247,11 @@ impl Navigator {
         self.safe_usb = safe_usb;
     }
 
+    /// The battery level shown on every screen; `None` hides it.
+    pub fn set_battery(&mut self, battery: Option<BatteryIndicator>) {
+        self.battery = battery;
+    }
+
     pub fn dispatch(&mut self, intent: NavIntent) {
         match intent {
             NavIntent::Next | NavIntent::NextN(_) => {
@@ -298,7 +306,7 @@ impl Navigator {
     pub fn render(&self, target: &mut FrameBuffer565) -> Result<(), Infallible> {
         target.clear(palette::BACKGROUND)?;
         let chrome = compute_chrome(target.size());
-        self.current().render(&chrome, target, self.test_build, self.safe_usb)
+        self.current().render(&chrome, target, self.test_build, self.safe_usb, self.battery)
     }
 }
 

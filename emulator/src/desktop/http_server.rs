@@ -1,4 +1,5 @@
 use crate::desktop::{DesktopStorage, PushSyncSource};
+use crate::platform::SimulatedBattery;
 use crate::fido::{FidoEndpoints, Rejection};
 use crate::loopback;
 use crate::platform::{CapturingKeyboard, HeadlessSurface};
@@ -33,8 +34,17 @@ fn is_forbidden(request: &tiny_http::Request) -> bool {
             || hosts.peek().is_none()
             || !hosts.all(loopback::is_loopback_host);
     }
-    matches!(request.url(), "/api/sync" | "/api/clear" | "/api/input" | "/api/button" | "/api/nfc/key" | "/api/keyboard/links")
+    matches!(request.url(), "/api/sync" | "/api/clear" | "/api/input" | "/api/button" | "/api/nfc/key" | "/api/keyboard/links" | "/api/battery")
         && !values("Origin").all(loopback::is_loopback_origin)
+}
+
+#[derive(serde::Deserialize)]
+struct BatterySetting {
+    percent: u8,
+    #[serde(default)]
+    external_power: bool,
+    #[serde(default)]
+    charging: bool,
 }
 
 pub struct SyncServer {
@@ -64,6 +74,8 @@ pub struct SyncServer {
     typed_keyboard: Option<Arc<Mutex<CapturingKeyboard>>>,
     /// Serves `/api/nfc/*` and `/api/fido/*`; 404 without it.
     fido: Option<FidoEndpoints>,
+    /// Set by `POST /api/battery`; 404 without it.
+    battery: Option<SimulatedBattery>,
 }
 
 impl SyncServer {
@@ -91,6 +103,7 @@ impl SyncServer {
             screenshot_surface: None,
             typed_keyboard: None,
             fido: None,
+            battery: None,
         })
     }
 
@@ -174,6 +187,11 @@ impl SyncServer {
         self.typed_keyboard = Some(keyboard);
     }
 
+    /// Registers the battery `POST /api/battery` changes.
+    pub fn set_battery(&mut self, battery: SimulatedBattery) {
+        self.battery = Some(battery);
+    }
+
     /// Registers the security key endpoints. Call before moving the server
     /// into its request-loop thread.
     pub fn set_fido(&mut self, fido: FidoEndpoints) {
@@ -213,6 +231,7 @@ impl SyncServer {
             (&Method::Get, "/api/screenshot") => self.handle_screenshot(request),
             (&Method::Get, "/api/typed") => self.handle_typed(request),
             (&Method::Post | &Method::Get, "/api/keyboard/links") => self.handle_keyboard_links(request),
+            (&Method::Post, "/api/battery") => self.handle_battery(request),
             (&Method::Post, "/api/shutdown") => self.handle_shutdown(request),
             (_, url) if FIDO_ROUTES.contains(&url) => self.handle_fido(request),
             _ => request
@@ -346,6 +365,20 @@ impl SyncServer {
                     ),
             )
             .map_err(|e| e.into())
+    }
+
+    /// `POST /api/battery`: `{"percent":10,"external_power":true,"charging":true}`
+    /// sets the simulated battery.
+    fn handle_battery(&self, mut request: tiny_http::Request) -> Result<(), Box<dyn Error>> {
+        let status = match &self.battery {
+            Some(battery) => {
+                let setting: BatterySetting = serde_json::from_reader(request.as_reader())?;
+                battery.set(setting.percent, setting.external_power, setting.charging);
+                200
+            }
+            None => 404,
+        };
+        request.respond(Response::empty(status)).map_err(Into::into)
     }
 
     /// `POST /api/nfc/key`: one press of the extra button (the T-Embed's side

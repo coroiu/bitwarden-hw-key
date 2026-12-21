@@ -71,6 +71,8 @@
 //! See: .planning/decisions/2026-08-11-portability-boundary-and-workspace-split.md
 
 pub mod app;
+pub mod battery;
+pub mod battery_view;
 pub mod credential_detail_view;
 pub mod credential_list_view;
 pub mod fido;
@@ -93,6 +95,7 @@ pub mod vault_persistence;
 pub mod vault_store;
 
 pub use app::App;
+pub use battery::{BatteryReading, ChargeState};
 pub use credential_detail_view::CredentialDetailView;
 pub use credential_list_view::CredentialListView;
 pub use home_menu::HomeMenu;

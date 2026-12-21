@@ -31,6 +31,7 @@ use std::rc::Rc;
 use embedded_graphics::prelude::Size;
 use embedded_graphics::primitives::Rectangle;
 
+use crate::battery::BatteryMonitor;
 use crate::input::NavIntent;
 use crate::power::IdlePowerSetting;
 use crate::render::theme::palette;
@@ -40,6 +41,7 @@ use crate::render::{Action, ChromeContribution, FocusEvent, FrameBuffer565, Menu
 /// design.
 pub struct SettingsView {
     idle_power: Rc<Cell<IdlePowerSetting>>,
+    battery: Rc<Cell<BatteryMonitor>>,
     selected: Cell<usize>,
     focused: Cell<bool>,
     on_activate_index: Rc<dyn Fn(usize) -> Action>,
@@ -48,10 +50,17 @@ pub struct SettingsView {
 impl SettingsView {
     #[must_use]
     pub fn new(idle_power: Rc<Cell<IdlePowerSetting>>, on_activate_index: impl Fn(usize) -> Action + 'static) -> Self {
-        Self { idle_power, selected: Cell::new(0), focused: Cell::new(false), on_activate_index: Rc::new(on_activate_index) }
+        Self { idle_power, battery: Rc::default(), selected: Cell::new(0), focused: Cell::new(false), on_activate_index: Rc::new(on_activate_index) }
     }
 
-    /// The three fixed rows, with the toggle row's trailing "On"/"Off"
+    /// Where the "Battery" row reads its level from.
+    #[must_use]
+    pub fn with_battery(mut self, battery: Rc<Cell<BatteryMonitor>>) -> Self {
+        self.battery = battery;
+        self
+    }
+
+    /// The four fixed rows, with the toggle row's trailing "On"/"Off"
     /// label resolved live from `self.idle_power` on every call — never
     /// cached, for the same reason `HomeMenu::vault_sublabel` reads its
     /// store live (see the module doc).
@@ -67,6 +76,10 @@ impl SettingsView {
             // this is a "press to drill in" row, not a toggle.
             MenuItem::new("Clear all items"),
             MenuItem::new("Security key"),
+            match self.battery.get().latest() {
+                Some(r) => MenuItem::new("Battery").with_trailing_label(format!("{}%", r.percent), palette::TEXT_SECONDARY),
+                None => MenuItem::new("Battery"),
+            },
         ]
     }
 
@@ -77,6 +90,7 @@ impl SettingsView {
     fn build_list(&self) -> MenuList {
         let callback = Rc::clone(&self.on_activate_index);
         MenuList::new(self.items())
+            .compact()
             .with_selected(self.selected.get())
             .with_focused(self.focused.get())
             .on_activate_index(move |index| callback(index))
@@ -149,7 +163,7 @@ mod tests {
     }
 
     #[test]
-    fn next_and_prev_move_selection_and_clamp_across_the_three_fixed_rows() {
+    fn next_and_prev_move_selection_and_clamp_across_the_four_fixed_rows() {
         let mut settings = view(true, |_| Action::None);
         settings.on_intent(NavIntent::Prev); // clamp below zero
         assert_eq!(settings.selected.get(), 0);
@@ -157,8 +171,9 @@ mod tests {
         settings.on_intent(NavIntent::Next);
         assert_eq!(settings.selected.get(), 1);
         settings.on_intent(NavIntent::Next);
+        settings.on_intent(NavIntent::Next);
         settings.on_intent(NavIntent::Next); // clamp at the end
-        assert_eq!(settings.selected.get(), 2);
+        assert_eq!(settings.selected.get(), 3);
     }
 
     #[test]

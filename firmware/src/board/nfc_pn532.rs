@@ -6,21 +6,17 @@
 
 use std::fmt;
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
 use esp_idf_hal::delay::{Ets, FreeRtos, TickType};
 use esp_idf_hal::gpio::{AnyIOPin, AnyOutputPin, Input, InterruptType, Output, PinDriver, Pull};
-use esp_idf_hal::i2c::{I2cConfig, I2cDriver};
 use esp_idf_hal::task::notification::Notification;
 use esp_idf_hal::task::wait_notification;
-use esp_idf_hal::units::Hertz;
 use esp_idf_svc::sys::EspError;
 
 use super::board_config::NfcPeripherals;
-
-/// The I2C0 bus, which the BQ27220 and BQ25896 share.
-pub type SharedBus = Arc<Mutex<I2cDriver<'static>>>;
+use super::i2c_bus::SharedBus;
 
 const ADDRESS: u8 = 0x24;
 const I2C_TIMEOUT_MS: u64 = 100;
@@ -77,19 +73,14 @@ pub struct Pn532 {
 impl Pn532 {
     /// # Errors
     ///
-    /// `EspError` if the bus or a pin cannot be configured.
-    pub fn new(p: NfcPeripherals) -> Result<Self, EspError> {
-        let config = I2cConfig::new()
-            .baudrate(Hertz(400_000))
-            .sda_enable_pullup(true)
-            .scl_enable_pullup(true);
-        let bus = I2cDriver::new(p.i2c, p.sda, p.scl, &config)?;
+    /// `EspError` if a pin cannot be configured.
+    pub fn new(bus: SharedBus, p: NfcPeripherals) -> Result<Self, EspError> {
         let mut irq = PinDriver::input(AnyIOPin::from(p.irq))?;
         irq.set_pull(Pull::Up)?;
         // Level, so that enabling it after IRQ already fell still fires.
         irq.set_interrupt_type(InterruptType::LowLevel)?;
         Ok(Self {
-            bus: Arc::new(Mutex::new(bus)),
+            bus,
             reset: PinDriver::output(AnyOutputPin::from(p.reset))?,
             irq,
             listening: false,

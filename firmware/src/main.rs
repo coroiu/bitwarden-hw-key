@@ -758,10 +758,22 @@ fn main() -> Result<(), EspError> {
     mem_report::stage("BLE");
 
     // After the RX thread, which must exist whatever happens here. The
-    // display has raised GPIO15 (peripheral power) by now.
-    #[cfg(feature = "nfc")]
+    // display has raised GPIO15 (peripheral power) by now. The I2C bus and
+    // everything on it sit out a crash loop together.
     if optional.nfc {
-        nfc_task::spawn(peripherals.nfc, Arc::clone(&fido));
+        match board::i2c_bus::open(peripherals.i2c) {
+            Ok(bus) => {
+                #[cfg(feature = "nfc")]
+                nfc_task::spawn(Arc::clone(&bus), peripherals.nfc, Arc::clone(&fido));
+                let authenticator = Arc::clone(&fido);
+                // NFC mode waits for a tap: leave the bus to it. Never waits
+                // for the authenticator.
+                platform.set_battery(board::battery::spawn(bus, move || {
+                    authenticator.try_lock().is_ok_and(|auth| !auth.is_nfc_mode(bhk_core::fido::now_ms()))
+                }));
+            }
+            Err(e) => log::error!("i2c: bus setup failed, no NFC or battery: {e}"),
+        }
     }
     mem_report::stage("NFC");
     // Spawned here, ahead of the vault load, though it idles until composite

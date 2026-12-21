@@ -112,6 +112,10 @@ nfc = ["dep:pn532-frame", "dep:iso-dep"]
 #   cargo build -p firmware --no-default-features \
 #     --features std,esp-idf-svc/native,esp-idf-svc/experimental
 usb-otg = []
+# MEASUREMENT ONLY, never part of `default`: twice after boot, take the
+# charger input away for 20 s (BQ25896 EN_HIZ) so the battery current can be
+# read while USB stays connected. See `board::battery`.
+power-probe = []
 # For unattended hardware runs: also fall back to safe mode when the host sends
 # no device-link frame for 60 s after boot, or 10 min later on. Restarts a
 # healthy idle device, so never part of `default`.

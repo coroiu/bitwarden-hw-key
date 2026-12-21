@@ -150,6 +150,8 @@ const CARET_RIGHT_MARGIN: i32 = 6;
 /// Deliberately its own constant, not `list::ROW_PADDING` (tuned for a
 /// two-line block) — see [`row_height`]'s doc comment.
 const ROW_PADDING: i32 = 10;
+/// [`MenuList::compact`]'s padding: four rows fit the 170 px panel.
+const COMPACT_ROW_PADDING: i32 = 8;
 /// Fallback line height (px), same rationale/value as
 /// `credential_detail_view.rs`'s private `FALLBACK_LINE_HEIGHT`: only used
 /// if a font's metrics are somehow unavailable.
@@ -284,13 +286,21 @@ pub struct MenuList {
     items: Vec<MenuItem>,
     selected: usize,
     focused: bool,
+    row_padding: i32,
     on_activate_index: Option<OnActivateIndex>,
 }
 
 impl MenuList {
     #[must_use]
     pub fn new(items: Vec<MenuItem>) -> Self {
-        Self { items, selected: 0, focused: false, on_activate_index: None }
+        Self { items, selected: 0, focused: false, row_padding: ROW_PADDING, on_activate_index: None }
+    }
+
+    /// Shorter rows, for a menu that would not otherwise fit the screen.
+    #[must_use]
+    pub fn compact(mut self) -> Self {
+        self.row_padding = COMPACT_ROW_PADDING;
+        self
     }
 
     /// Registers a callback invoked with the selected row's index when the
@@ -377,7 +387,7 @@ impl Widget for MenuList {
 
     fn render(&self, area: Rectangle, target: &mut FrameBuffer565) -> Result<(), Infallible> {
         let mut clipped = target.clipped(&area);
-        let height = row_height();
+        let height = (self.row_padding * 2 + line_height(&font::value())) as u32;
 
         for (index, item) in self.items.iter().enumerate() {
             let row_top = area.top_left.y + (index as u32 * height) as i32;

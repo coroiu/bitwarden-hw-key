@@ -39,6 +39,7 @@
 //! `InputSource` counterpart, draining a `NavIntent` queue `POST
 //! /api/input` feeds.
 
+pub mod battery;
 pub mod clock;
 pub mod headless_surface;
 pub mod host_platform;
@@ -55,6 +56,7 @@ pub mod power;
 pub mod remote_verify_png;
 pub mod storage;
 
+pub use battery::SimulatedBattery;
 pub use clock::HostClock;
 pub use headless_surface::{HeadlessSurface, SharedHeadlessSurface};
 pub use host_platform::HostPlatform;
