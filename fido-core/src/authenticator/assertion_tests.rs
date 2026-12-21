@@ -396,6 +396,7 @@ fn done_notice(operation: NfcOperation, outcome: NfcOutcome, account: Option<&st
         outcome,
         rp_id: RP.to_owned(),
         account: account.map(str::to_owned),
+        client_chooses: false,
     }
 }
 
@@ -436,7 +437,7 @@ fn nfc_mode_signs_in_with_the_pin_verified() {
 }
 
 #[test]
-fn several_accounts_over_nfc_sign_in_as_the_most_recently_used() {
+fn several_accounts_over_nfc_start_with_the_most_recently_used() {
     let mut auth = authenticator();
     auth.set_vault_passkeys(vec![vault_passkey(7, "vaulted", 0)]);
     let (first, first_key) = register(&mut auth, 1);
@@ -453,7 +454,13 @@ fn several_accounts_over_nfc_sign_in_as_the_most_recently_used() {
     assert!(!assertion.user_selected, "picked by recency, not by the user");
     assert_eq!(
         auth.take_nfc_notice(),
-        Some(done_notice(NfcOperation::SignIn, NfcOutcome::Succeeded, Some("user1")))
+        Some(NfcNotice::Done {
+            operation: NfcOperation::SignIn,
+            outcome: NfcOutcome::Succeeded,
+            rp_id: RP.to_owned(),
+            account: None,
+            client_chooses: true,
+        })
     );
 }
 
@@ -754,4 +761,190 @@ fn up_false_preflight_is_unprompted_and_leaves_the_mode() {
     assert_eq!(response[0], 0x00);
     assert!(auth.is_nfc_mode(11));
     assert_eq!(auth.take_nfc_notice(), None);
+}
+
+// Several accounts over NFC
+
+const NEXT: [u8; 1] = [0x08];
+const NOT_ALLOWED: [u8; 1] = [0x30];
+
+/// Two device passkeys and a vault one, most recently used first: the vault's,
+/// then the newer device one. Returns their keys in that order, in NFC mode.
+fn three_accounts() -> (Auth, Vec<(Vec<u8>, VerifyingKey)>) {
+    let mut auth = authenticator();
+    auth.set_vault_passkeys(vec![vault_passkey(7, "vaulted", 41)]);
+    let older = register(&mut auth, 1);
+    let newer = register(&mut auth, 2);
+    let request = GetAssertionRequest {
+        allow: vec![vec![7; 16]],
+        ..GetAssertionRequest::new(RP)
+    };
+    sign_in(&mut auth, &request, None, &vault_key());
+    in_mode(&mut auth, 100);
+    let vaulted = (vec![7; 16], vault_key());
+    (auth, vec![vaulted, newer, older])
+}
+
+/// The first response of a sign-in over NFC with [`three_accounts`].
+fn first_of_three(auth: &mut Auth, keys: &[(Vec<u8>, VerifyingKey)]) -> Assertion {
+    let request = GetAssertionRequest::new(RP);
+    let response = nfc(auth, &request.to_bytes(), 200);
+    verify_assertion(&response, &request, &keys[0].1)
+}
+
+#[test]
+fn nfc_sign_in_with_several_accounts_lets_the_client_list_them() {
+    let (mut auth, keys) = three_accounts();
+    let request = GetAssertionRequest::new(RP);
+
+    let first = first_of_three(&mut auth, &keys);
+    assert_eq!(first.number_of_credentials, Some(3));
+    let mut all = vec![first];
+    for (_, key) in &keys[1..] {
+        let response = nfc(&mut auth, &NEXT, 300);
+        let next = verify_assertion(&response, &request, key);
+        assert_eq!(next.number_of_credentials, None);
+        all.push(next);
+    }
+    assert_eq!(nfc(&mut auth, &NEXT, 300), NOT_ALLOWED, "all returned");
+
+    let ids: Vec<&Vec<u8>> = all.iter().map(|a| &a.credential_id).collect();
+    assert_eq!(ids, keys.iter().map(|(id, _)| id).collect::<Vec<_>>());
+    for assertion in &all {
+        assert_eq!(assertion.flags, FLAG_UP | FLAG_UV);
+        assert!(!assertion.user_selected);
+    }
+    let names: Vec<_> = all.iter().map(|a| a.user_name.as_deref()).collect();
+    assert_eq!(names, [Some("vaulted"), Some("user2"), Some("user1")]);
+    let users: Vec<_> = all.iter().map(|a| a.user_id.clone()).collect();
+    assert_eq!(users, [Some(vec![7]), Some(vec![2]), Some(vec![1])]);
+    // The vault's counter went 42 before the tap; device ones stay at 0.
+    assert_eq!(all.iter().map(|a| a.counter).collect::<Vec<_>>(), [43, 0, 0]);
+    assert_eq!(
+        auth.take_nfc_notice(),
+        Some(NfcNotice::Done {
+            operation: NfcOperation::SignIn,
+            outcome: NfcOutcome::Succeeded,
+            rp_id: RP.to_owned(),
+            account: None,
+            client_chooses: true,
+        })
+    );
+}
+
+#[test]
+fn listing_accounts_counts_each_and_keeps_their_order() {
+    let mut auth = authenticator();
+    auth.set_vault_passkeys(vec![
+        vault_passkey(7, "seven", 41),
+        vault_passkey(8, "eight", 10),
+    ]);
+    let request = GetAssertionRequest::new(RP);
+    let round = |auth: &mut Auth, now_ms| {
+        in_mode(auth, now_ms);
+        [request.to_bytes(), NEXT.to_vec()].map(|message| {
+            let response = nfc(auth, &message, now_ms);
+            let assertion = verify_assertion(&response, &request, &vault_key());
+            (assertion.credential_id[0], assertion.counter)
+        })
+    };
+    assert_eq!(round(&mut auth, 0), [(7, 42), (8, 11)]);
+    assert_eq!(round(&mut auth, 1), [(7, 43), (8, 12)]);
+    assert_eq!(auth.credentials().device().last_used_seq(&[8; 16]), 0);
+}
+
+#[test]
+fn an_allow_list_or_a_single_account_has_no_next_assertion() {
+    let (mut auth, keys) = three_accounts();
+    let request = GetAssertionRequest {
+        allow: keys.iter().map(|(id, _)| id.clone()).collect(),
+        ..GetAssertionRequest::new(RP)
+    };
+    let response = nfc(&mut auth, &request.to_bytes(), 200);
+    let assertion = verify_assertion(&response, &request, &keys[0].1);
+    assert_eq!(assertion.number_of_credentials, None);
+    assert_eq!(nfc(&mut auth, &NEXT, 200), NOT_ALLOWED);
+
+    let mut auth = authenticator();
+    let (_, key) = register(&mut auth, 1);
+    in_mode(&mut auth, 0);
+    let request = GetAssertionRequest::new(RP);
+    let response = nfc(&mut auth, &request.to_bytes(), 1);
+    assert_eq!(verify_assertion(&response, &request, &key).number_of_credentials, None);
+    assert_eq!(nfc(&mut auth, &NEXT, 1), NOT_ALLOWED);
+}
+
+#[test]
+fn the_next_assertion_has_thirty_seconds_from_the_call_before() {
+    let (mut auth, keys) = three_accounts();
+    first_of_three(&mut auth, &keys);
+    let late = 200 + NEXT_ASSERTION_TIMEOUT_MS;
+    assert_eq!(nfc(&mut auth, &NEXT, late)[0], 0);
+    // Each call restarts the time.
+    assert_eq!(nfc(&mut auth, &NEXT, late + NEXT_ASSERTION_TIMEOUT_MS)[0], 0);
+
+    let (mut auth, keys) = three_accounts();
+    first_of_three(&mut auth, &keys);
+    assert_eq!(nfc(&mut auth, &NEXT, late + 1), NOT_ALLOWED);
+    assert_eq!(nfc(&mut auth, &NEXT, 201), NOT_ALLOWED, "and it is gone");
+}
+
+#[test]
+fn whatever_else_happens_ends_the_listing() {
+    type Interruption = fn(&mut Auth);
+    let interruptions: [(&str, Interruption); 11] = [
+        ("getInfo", |a| {
+            a.begin(&[0x04], Transport::Nfc, 200);
+        }),
+        ("a USB command", |a| {
+            a.begin(&[0x04], Transport::Usb, 200);
+        }),
+        ("a USB getNextAssertion", |a| {
+            assert_eq!(done(a, &NEXT, Transport::Usb, 200), NOT_ALLOWED);
+        }),
+        ("parameters", |a| {
+            assert_eq!(nfc(a, &[0x08, 0xA0], 200), [0x03]);
+        }),
+        ("NFC mode starting", |a| in_mode(a, 200)),
+        ("NFC mode ending", |a| a.end_nfc_mode()),
+        ("PIN lock", |a| a.lock_pin()),
+        ("a wrong PIN", |a| {
+            assert!(a.verify_pin("0000", 200).is_err());
+        }),
+        ("NFC switched off", |a| a.set_nfc_enabled(false).unwrap()),
+        ("factory reset", |a| a.factory_reset().unwrap()),
+        ("a registration refused", |a| {
+            assert_eq!(nfc(a, &registration(3).to_bytes(), 200), NOT_APPROVED);
+        }),
+    ];
+    for (what, interrupt) in interruptions {
+        let (mut auth, keys) = three_accounts();
+        first_of_three(&mut auth, &keys);
+        interrupt(&mut auth);
+        assert_eq!(nfc(&mut auth, &NEXT, 200), NOT_ALLOWED, "after {what}");
+    }
+}
+
+#[test]
+fn an_account_removed_while_listing_is_no_credentials() {
+    let (mut auth, keys) = three_accounts();
+    first_of_three(&mut auth, &keys);
+    assert_eq!(nfc(&mut auth, &NEXT, 200)[0], 0);
+    let (older, _) = &keys[2];
+    auth.credentials.device_mut().delete(older).unwrap();
+    assert_eq!(nfc(&mut auth, &NEXT, 200), [0x2E]);
+    assert_eq!(nfc(&mut auth, &NEXT, 200), NOT_ALLOWED);
+}
+
+#[test]
+fn a_usb_sign_in_leaves_nothing_to_list() {
+    let mut auth = authenticator();
+    register(&mut auth, 1);
+    let (_, key) = register(&mut auth, 2);
+    let request = GetAssertionRequest::new(RP);
+    let assertion = sign_in(&mut auth, &request, None, &key);
+    assert_eq!(assertion.number_of_credentials, None);
+    for transport in [Transport::Usb, Transport::Nfc] {
+        assert_eq!(done(&mut auth, &NEXT, transport, 20), NOT_ALLOWED);
+    }
 }

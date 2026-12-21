@@ -125,11 +125,34 @@ impl<S: FidoStore> CredentialSet<S> {
         rp_id_hash: &[u8; 32],
         credential_id: &[u8],
     ) -> Result<u32, StoreError<S::Error>> {
-        let record = self
-            .find(rp_id_hash, credential_id)
-            .ok_or(StoreError::NotFound)?;
-        let vault_counter = vault_counter(record);
+        let vault_counter = self.vault_counter_of(rp_id_hash, credential_id)?;
         self.device.record_use(credential_id, vault_counter)
+    }
+
+    /// As [`Self::record_use`], for a signature that does not say the account
+    /// was chosen: the counter advances and the order of
+    /// [`Self::discoverable`] stays.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::record_use`].
+    pub fn record_signature(
+        &mut self,
+        rp_id_hash: &[u8; 32],
+        credential_id: &[u8],
+    ) -> Result<u32, StoreError<S::Error>> {
+        let vault_counter = self.vault_counter_of(rp_id_hash, credential_id)?;
+        self.device.record_signature(credential_id, vault_counter)
+    }
+
+    fn vault_counter_of(
+        &self,
+        rp_id_hash: &[u8; 32],
+        credential_id: &[u8],
+    ) -> Result<Option<u32>, StoreError<S::Error>> {
+        self.find(rp_id_hash, credential_id)
+            .map(vault_counter)
+            .ok_or(StoreError::NotFound)
     }
 }
 

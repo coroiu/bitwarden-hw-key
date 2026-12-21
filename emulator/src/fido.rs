@@ -377,12 +377,13 @@ impl FidoEndpoints {
 fn notice_json(notice: &NfcNotice) -> Value {
     match notice {
         NfcNotice::NeedsNfcMode { rp_id } => json!({ "kind": "needs_nfc_mode", "rp_id": rp_id }),
-        NfcNotice::Done { operation, outcome, rp_id, account } => json!({
+        NfcNotice::Done { operation, outcome, rp_id, account, client_chooses } => json!({
             "kind": "done",
             "operation": format!("{operation:?}"),
             "outcome": format!("{outcome:?}"),
             "rp_id": rp_id,
             "account": account,
+            "client_chooses": client_chooses,
         }),
     }
 }

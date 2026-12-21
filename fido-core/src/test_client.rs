@@ -285,6 +285,8 @@ pub struct Assertion {
     pub user_id: Option<Vec<u8>>,
     pub user_name: Option<String>,
     pub user_selected: bool,
+    pub user_display_name: Option<String>,
+    pub number_of_credentials: Option<u64>,
 }
 
 /// Checks a successful `getAssertion` response against the credential's
@@ -306,7 +308,6 @@ pub fn verify_assertion(
         let found = entries.iter().find(|(k, _)| *k == Value::from(key));
         found.map(|(_, v)| v.clone())
     };
-    assert_eq!(optional(5), None, "numberOfCredentials");
 
     let auth_data = bytes(lookup(&body, 0x02));
     assert_eq!(auth_data.len(), 37);
@@ -332,6 +333,11 @@ pub fn verify_assertion(
         user_id: field("id").map(bytes),
         user_name: field("name").and_then(|v| v.into_text().ok()),
         user_selected: optional(6) == Some(Value::Bool(true)),
+        user_display_name: field("displayName").and_then(|v| v.into_text().ok()),
+        number_of_credentials: optional(5).map(|v| {
+            let number = v.into_integer().expect("numberOfCredentials");
+            u64::try_from(number).expect("numberOfCredentials")
+        }),
     }
 }
 

@@ -63,7 +63,7 @@ Flash a production build (no test features) and use Chrome on the Mac. 2026-12-2
 
 ## 5. NFC mode (extra button)
 
-Requires a build with `nfc`. On the home menu press the extra button (GPIO6). Enter the PIN (no PIN set: the screen says so). NFC mode then lasts 60 s: one tap performs one registration or sign-in with no confirmation and ends the mode. The extra button is Back on every other screen. Two-tap consent was removed (Android treats removing the phone as the end of the request). It works on a second Android phone. On the first phone Google Play services never closes the "Remove your key" sheet. See the ADR section 3. Not verified by the author of this doc: the flashed build 4b6be3c+nfc+usb-otg is awaiting the user's morning test.
+Requires a build with `nfc`. On the home menu press the extra button (GPIO6). Enter the PIN (no PIN set: the screen says so). NFC mode then lasts 60 s: one tap performs one registration or sign-in with no confirmation and ends the mode. The extra button is Back on every other screen. With several accounts for the site and no `allowList`, the phone shows its own account chooser and the device screen says to choose there (neh; not yet checked on a phone). Two-tap consent was removed (Android treats removing the phone as the end of the request). It works on a second Android phone. On the first phone Google Play services never closes the "Remove your key" sheet. See the ADR section 3. Not verified by the author of this doc: the flashed build 4b6be3c+nfc+usb-otg is awaiting the user's morning test.
 
 Antenna: on the SIDE of the board, not the end face opposite USB-C.
 

@@ -9,6 +9,7 @@ use crate::params::{self, as_array, as_bytes, as_map, descriptor_ids, get, optio
 use crate::status::Status;
 
 /// A parsed and validated request.
+#[derive(Clone)]
 pub(crate) struct GetAssertion {
     client_data_hash: [u8; 32],
     pub(crate) rp_id: String,
@@ -26,6 +27,8 @@ pub(crate) struct Signing {
     pub(crate) counter: u32,
     /// The user picked this account on the device.
     pub(crate) user_selected: bool,
+    /// How many accounts the client is to choose from, on the first of them.
+    pub(crate) number_of_credentials: Option<usize>,
 }
 
 impl GetAssertion {
@@ -62,9 +65,6 @@ impl GetAssertion {
     }
 
     /// The success response (status byte and body) for `record`.
-    ///
-    /// `numberOfCredentials` is never sent: the account is picked on the
-    /// device.
     pub(crate) fn response(
         &self,
         record: &CredentialRecord,
@@ -98,6 +98,10 @@ impl GetAssertion {
                 }
             }
             body = body.entry(0x04, user);
+        }
+        if let Some(number) = signing.number_of_credentials {
+            let number = u64::try_from(number).map_err(|_| Status::Other)?;
+            body = body.entry(0x05, number);
         }
         if signing.user_selected {
             body = body.entry(0x06, true);
