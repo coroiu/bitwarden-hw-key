@@ -18,6 +18,7 @@ use esp_idf_hal::delay::{Ets, TickType};
 use esp_idf_svc::sys::EspError;
 
 use super::i2c_bus::{nfc_session_active, SharedBus};
+use super::power_state;
 
 const GAUGE: u8 = 0x55;
 const VOLTAGE: u8 = 0x08;
@@ -286,6 +287,13 @@ fn run<F: Fn() -> bool>(monitor: &Monitor<F>, cache: &BatteryCache) -> ! {
         match monitor.sample(number) {
             Ok((reading, raw)) => {
                 failures = 0;
+                // In a probe window the board does run from the battery,
+                // though VBUS stays visible to the charger.
+                #[cfg(feature = "power-probe")]
+                let external = reading.external_power && !probe.window_open();
+                #[cfg(not(feature = "power-probe"))]
+                let external = reading.external_power;
+                power_state::set_external_power(Some(external));
                 *cache.lock().unwrap_or_else(PoisonError::into_inner) = Some(reading);
                 let power = (reading.external_power, reading.charge);
                 if number % LOG_EVERY == 1 || logged_power != Some(power) || interval < SAMPLE_EVERY {
@@ -305,6 +313,7 @@ fn run<F: Fn() -> bool>(monitor: &Monitor<F>, cache: &BatteryCache) -> ! {
                 } else if failures == STALE_AFTER {
                     log::warn!("battery: still failing, dropping the last reading: {e}");
                     *cache.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                    power_state::set_external_power(None);
                 }
             }
         }
@@ -336,9 +345,14 @@ mod probe {
         Duration, Error, Instant, Monitor, PoisonError, TickType, CHARGER, REG_INPUT, REG_STATUS,
         SAMPLE_EVERY, TRANSFER_TIMEOUT_MS, VOLTAGE,
     };
-    /// Seconds after start: once with the screen still on, once after the
+    /// Seconds after start: once with the screen still on, twice after the
     /// 120 s screensaver has blanked it.
-    const WINDOWS_AT: [u64; 2] = [45, 180];
+    const WINDOWS_AT: [u64; 3] = [45, 160, 200];
+    /// Built with `BHK_PROBE_NO_RESTORE` set, the first window is left open to
+    /// check that the charger's watchdog clears `EN_HIZ` on its own.
+    const SELF_RESTORE_TEST: bool = option_env!("BHK_PROBE_NO_RESTORE").is_some();
+    /// The firmware clears `EN_HIZ` itself after this in that check.
+    const SELF_RESTORE_LIMIT: Duration = Duration::from_secs(60);
     /// Shorter than the shortest watchdog period.
     const WINDOW: Duration = Duration::from_secs(20);
     const DURING: Duration = Duration::from_secs(1);
@@ -372,6 +386,10 @@ mod probe {
             }
         }
 
+        pub fn window_open(&self) -> bool {
+            self.open_until.is_some()
+        }
+
         /// Opens or closes a window as due; returns how long to wait before
         /// the next sample.
         pub fn step<F: Fn() -> bool>(&mut self, monitor: &Monitor<F>) -> Duration {
@@ -382,6 +400,16 @@ mod probe {
                 }
             }
             if let Some(until) = self.open_until {
+                let until = if SELF_RESTORE_TEST && self.next == 1 {
+                    if monitor.charger(REG_INPUT).is_ok_and(|input| input & EN_HIZ == 0) {
+                        log::warn!("power-probe: EN_HIZ cleared by the charger watchdog");
+                        self.open_until = None;
+                        return SAMPLE_EVERY;
+                    }
+                    until + (SELF_RESTORE_LIMIT - WINDOW)
+                } else {
+                    until
+                };
                 let low = monitor.gauge(VOLTAGE).is_ok_and(|mv| mv < ABORT_MV);
                 if Instant::now() >= until || low {
                     restore(monitor);

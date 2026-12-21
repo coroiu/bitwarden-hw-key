@@ -72,7 +72,7 @@
 //! if now - last_input >= Tb
 //!    and keyboard().link_state() not in {Connected, Pairing}
 //!    and not power().on_external_power():
-//!     power().enter_deep_sleep()   // fires at most once per `run` call
+//!     power().enter_deep_sleep()   // once until the next input
 //! ```
 //!
 //! `Tb` is expected to be well past `Ta` (see `crate::power`'s doc
@@ -84,13 +84,9 @@
 //! The link-state and external-power vetoes exist so deep sleep can never
 //! pull the rug out from under an active BLE HID session or a
 //! USB-connected dev/flash/charging session — see
-//! `crate::platform::PowerControl`'s doc comment. Once armed (see
-//! `crate::power::IdlePowerSetting`/`DEEP_SLEEP_ARMED` — **not armed by
-//! default today**), firing is a one-way trip on real hardware
-//! (`PowerControl::enter_deep_sleep`'s doc comment); the `deep_sleep_
-//! triggered` guard below only matters for host testing (a no-op
-//! recording stub would otherwise keep "firing" every subsequent
-//! iteration once eligible).
+//! `crate::platform::PowerControl`'s doc comment. On real hardware it does
+//! not return: the wake is a fresh boot. It does return if the platform would
+//! not sleep (a button stuck down), which is not retried until there is input.
 //!
 //! # Why `should_continue` instead of an unconditional `loop`
 //!
@@ -548,11 +544,10 @@ pub fn run<P: Platform, S: SyncSource>(
 
     let mut power_state = PowerState::Active;
     let mut last_input = platform.clock().now();
-    // Set once `PowerControl::enter_deep_sleep` has fired, so a host test's
-    // no-op recording stub (which, unlike real hardware, actually returns)
-    // doesn't re-fire it every subsequent iteration once eligible -- see
-    // the module doc's "Deep sleep" section.
-    let mut deep_sleep_triggered = false;
+    // The `last_input` for which `PowerControl::enter_deep_sleep` was called.
+    // It returns if the platform did not sleep, and is then not asked again
+    // until there has been input.
+    let mut deep_sleep_asked = None;
     let mut shown: Option<Interrupt> = None;
     // Set while a wink holds the display dark.
     let mut wink_until = None;
@@ -704,13 +699,13 @@ pub fn run<P: Platform, S: SyncSource>(
             if let Some(deep_sleep_timeout) = deep_sleep_timeout {
                 let idle_elapsed = frame_start.saturating_duration_since(last_input);
                 let link_blocks_sleep = matches!(link_state, HidLinkState::Connected | HidLinkState::Pairing);
-                if !deep_sleep_triggered
+                if deep_sleep_asked != Some(last_input)
                     && idle_elapsed >= deep_sleep_timeout
                     && !link_blocks_sleep
                     && !platform.power().on_external_power()
                 {
                     platform.power().enter_deep_sleep();
-                    deep_sleep_triggered = true;
+                    deep_sleep_asked = Some(last_input);
                 }
             }
         } else {
@@ -1983,6 +1978,27 @@ mod tests {
             1,
             "a no-op host stub keeps returning from enter_deep_sleep, unlike real hardware -- run must still guard against firing on every later iteration"
         );
+    }
+
+    #[test]
+    fn deep_sleep_is_asked_again_after_input_if_the_platform_did_not_sleep() {
+        let deep_sleep_timeout = Duration::from_secs(600);
+        let (mut platform, clock, power) = power_test_platform(20, HidLinkState::Disconnected, false);
+        // One intent on the eleventh poll, long after the first refusal.
+        platform.input.0[10] = vec![NavIntent::Next];
+        let mut app = App::new(320, 170, Vec::new());
+        let mut sync = EmptySyncSource;
+
+        let mut iterations = 0;
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, Some(deep_sleep_timeout), || {
+            iterations += 1;
+            if iterations == 2 || iterations == 14 {
+                clock.advance(deep_sleep_timeout + Duration::from_millis(1));
+            }
+            iterations <= 20
+        });
+
+        assert_eq!(power.deep_sleep_call_count(), 2);
     }
 
     // Bead ai-bitwarden-hw-key-dh9: `run`'s vault-persistence hook (see

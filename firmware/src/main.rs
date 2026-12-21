@@ -593,6 +593,9 @@ fn main() -> Result<(), EspError> {
     // Before anything installs the GPIO interrupt service.
     board::board_config::disable_stale_interrupts();
 
+    // Pins a deep sleep held.
+    board::power::release_holds();
+
     // Before anything that can panic, so a crash during init is counted and
     // its message kept.
     let (boot_report, safe_requested) = boot_guard::init();
@@ -714,17 +717,11 @@ fn main() -> Result<(), EspError> {
     mem_report::stage("storage");
 
     // The single persisted idle-power toggle (epic `ai-bitwarden-hw-key-194`)
-    // covering both the screensaver and (once armed -- see `bhk_core::
-    // power::DEEP_SLEEP_ARMED`) deep-sleep tiers, loaded once here before
+    // covering both the screensaver and the deep-sleep tiers, loaded once here before
     // `storage` is moved into `BoardPlatform::new` below. Defaults to
     // enabled (screensaver on, matching every build before this setting
     // existed) if never explicitly saved.
     let idle_power = IdlePowerSetting::load(&storage);
-
-    // `BoardPowerControl::on_external_power` reads USB connection state off
-    // the same shared link the framed logger and RX thread hold. Without a
-    // link it assumes "connected" (fail-safe, see its doc comment).
-    let power_usb_link = shared_usb_link.clone();
 
     // The RX thread owns the receiver. Under `demo-seed` nothing reads the
     // vault it fills; the thread is there for `Ping` and `Reboot`.
@@ -766,7 +763,7 @@ fn main() -> Result<(), EspError> {
         (sync, initial_items)
     };
 
-    let power = BoardPowerControl::new(power_usb_link);
+    let power = BoardPowerControl;
     let mut platform = BoardPlatform::new(display, input, storage, vault_storage, power, Arc::clone(&fido), optional.ble);
     mem_report::stage("BLE");
 
@@ -883,12 +880,18 @@ fn main() -> Result<(), EspError> {
     // iteration, from `App::idle_power()` -- see its doc comment's "Live
     // idle-power gating" section.
     let deep_sleep_timeout = if bhk_core::power::DEEP_SLEEP_ARMED { Some(bhk_core::power::DEFAULT_DEEP_SLEEP_TIMEOUT) } else { None };
+    // Long enough past the screensaver to still reflash the board.
+    #[cfg(feature = "sleep-test")]
+    let deep_sleep_timeout = deep_sleep_timeout.map(|_| Duration::from_secs(150));
+    // Boot lines from before the USB switch never reach the host.
+    let loaded_items = app.vault_items().len();
     let mut report_due = Some(Instant::now() + MEM_REPORT_AFTER);
     run(&mut platform, &mut app, &mut sync, FRAME_BUDGET, Some(bhk_core::power::DEFAULT_IDLE_TIMEOUT), deep_sleep_timeout, move || {
         if report_due.is_some_and(|due| Instant::now() >= due) {
             report_due = None;
             mem_report::stage("running");
             mem_report::stacks();
+            log::info!("boot: woke by {}, {loaded_items} vault item(s) at boot", board::power::wake_cause());
         }
         true
     });

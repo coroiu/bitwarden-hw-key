@@ -76,7 +76,7 @@
 
 use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bhk_core::{platform::InputSource, NavIntent};
 use button_driver::{Button, ButtonConfig, State};
@@ -240,6 +240,38 @@ pub struct RotaryEncoderInput {
     button: Button<PinDriver<'static, Gpio0, Input>, Instant>,
     /// The extra button, active low on a pull-up (see `USER_KEY_PIN`).
     extra: Button<PinDriver<'static, Gpio6, Input>, Instant>,
+    button_at_start: HeldAtStart,
+    extra_at_start: HeldAtStart,
+}
+
+/// A button already down when the driver starts (the press that woke the device
+/// from deep sleep) is not input until it has been up for a while.
+struct HeldAtStart {
+    pin: i32,
+    pending: bool,
+    up_since: Option<Instant>,
+}
+
+impl HeldAtStart {
+    fn new(pin: i32) -> Self {
+        // SAFETY: reads the level of a configured input.
+        let down = unsafe { gpio_get_level(pin) } == 0;
+        Self { pin, pending: down, up_since: None }
+    }
+
+    /// Whether to drop what the button did since the last call.
+    fn swallow(&mut self) -> bool {
+        if !self.pending {
+            return false;
+        }
+        // SAFETY: as above.
+        if unsafe { gpio_get_level(self.pin) } == 0 {
+            self.up_since = None;
+        } else if self.up_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(300) {
+            self.pending = false;
+        }
+        true
+    }
 }
 
 impl RotaryEncoderInput {
@@ -267,6 +299,8 @@ impl RotaryEncoderInput {
         btn.set_pull(Pull::Up)?;
         let mut extra = PinDriver::input(extra_pin)?;
         extra.set_pull(Pull::Up)?;
+        let button_at_start = HeldAtStart::new(btn.pin());
+        let extra_at_start = HeldAtStart::new(extra.pin());
 
         // Direction: see `EncoderIsrState::lead_pin`'s doc comment for
         // the full history. `lead = a` (GPIO4/ENCODER_PIN_A), `lag = b`
@@ -302,6 +336,8 @@ impl RotaryEncoderInput {
         b.enable_interrupt()?;
 
         Ok(Self {
+            button_at_start,
+            extra_at_start,
             pin_a: a,
             pin_b: b,
             encoder,
@@ -351,7 +387,9 @@ impl InputSource for RotaryEncoderInput {
         }
 
         self.button.tick();
-        if self.button.is_clicked() {
+        if self.button_at_start.swallow() {
+            // Dropped by the reset below.
+        } else if self.button.is_clicked() {
             intents.push(NavIntent::Activate);
         } else if self.button.held_time().is_some() {
             intents.push(NavIntent::Back);
@@ -374,7 +412,7 @@ impl InputSource for RotaryEncoderInput {
     }
 
     fn button_held(&self) -> bool {
-        matches!(
+        !self.button_at_start.pending && matches!(
             self.button.raw_state(),
             State::Down(_) | State::Pressed(_) | State::Held(_)
         )
@@ -383,7 +421,7 @@ impl InputSource for RotaryEncoderInput {
     fn take_extra_key(&mut self) -> bool {
         // A click, so a hold is not also a press; debounced by the driver.
         self.extra.tick();
-        let clicked = self.extra.is_clicked();
+        let clicked = !self.extra_at_start.swallow() && self.extra.is_clicked();
         self.extra.reset();
         clicked
     }

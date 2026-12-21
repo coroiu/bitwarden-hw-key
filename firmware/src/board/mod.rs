@@ -61,6 +61,8 @@ pub mod platform;
 // comment, in particular the SAFETY note on why it is not armed by
 // default despite being part of every build.
 pub mod power;
+// Screen and external-power state shared between threads.
+pub mod power_state;
 #[cfg(not(feature = "usb-link-echo"))]
 pub mod reboot;
 // WS5 (bead ai-bitwarden-hw-key-2ox.5), gated entirely behind the

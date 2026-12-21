@@ -6,8 +6,9 @@
 //! Only APDU headers, lengths and status codes are logged.
 //!
 //! The PN532 is re-configured after every release and hard reset, with
-//! backoff, after any PN532 error. While NFC is switched off it is held in
-//! reset, so there is no RF at all.
+//! backoff, after any PN532 error. While NFC is switched off, and while the
+//! screen is off on battery outside NFC mode, it is held in reset, so there is
+//! no RF at all.
 
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
@@ -27,6 +28,7 @@ use rand_core::CryptoRngCore;
 use crate::board::board_config::NfcPeripherals;
 use crate::board::i2c_bus::{NfcSession, SharedBus};
 use crate::board::nfc_pn532::{Error, Pn532};
+use crate::board::power_state;
 
 /// A reader keeps talking (presence checks at least) while the card is there.
 const SESSION_IDLE: Duration = Duration::from_secs(5);
@@ -122,14 +124,14 @@ impl<S: FidoStore, R: CryptoRngCore> Task<S, R> {
         let mut needs_reset = true;
         let mut off = false;
         loop {
-            if !enabled(&self.authenticator) {
+            if !wanted(&self.authenticator) {
                 if !off {
                     self.pn532.power_down();
                     log::info!("nfc: off");
                     off = true;
                 }
                 needs_reset = true;
-                FreeRtos::delay_ms(500);
+                FreeRtos::delay_ms(100);
                 continue;
             }
             off = false;
@@ -152,7 +154,7 @@ impl<S: FidoStore, R: CryptoRngCore> Task<S, R> {
             needs_reset = false;
 
             let authenticator = Arc::clone(&self.authenticator);
-            match self.pn532.target_init(&|| enabled(&authenticator)) {
+            match self.pn532.target_init(&|| wanted(&authenticator)) {
                 Ok(first) => {
                     // The first byte is the PN532's mode, then the frame.
                     let Some(target) = first.get(1..).and_then(Target::activate) else {
@@ -296,6 +298,14 @@ fn lock<S, R>(
     authenticator: &fido_core::Shared<S, R>,
 ) -> std::sync::MutexGuard<'_, Authenticator<S, R>> {
     authenticator.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether the PN532 should listen: switched on, and not held down to save
+/// power. A session already running is not cut off.
+fn wanted<S: FidoStore, R: CryptoRngCore>(authenticator: &fido_core::Shared<S, R>) -> bool {
+    let held = !power_state::screen_on() && power_state::external_power() == Some(false);
+    let auth = lock(authenticator);
+    auth.nfc_enabled() && (!held || auth.is_nfc_mode(now_ms()))
 }
 
 /// The NFC switch in Settings.

@@ -175,8 +175,7 @@ fn main() {
     server.seed_if_empty(persisted_vault_items.iter().map(vault_item_to_credential).collect());
 
     // The single persisted idle-power toggle (epic `ai-bitwarden-hw-key-194`)
-    // covering both the screensaver and (once armed -- see `bhk_core::
-    // power::DEEP_SLEEP_ARMED`) deep-sleep tiers, loaded once here before
+    // covering both the screensaver and the deep-sleep tiers, loaded once here before
     // `kv_storage` is moved into whichever `HostPlatform` gets built below.
     // Defaults to enabled (screensaver on, matching every build before this
     // setting existed) if never explicitly saved.

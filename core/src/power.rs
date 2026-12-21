@@ -12,8 +12,7 @@
 //!   `Tb` > `Ta` so the screen is already blanked by the time this tier can
 //!   fire) idle, `run` additionally calls
 //!   `crate::platform::PowerControl::enter_deep_sleep` — but only if
-//!   [`IdlePowerSetting`] is armed (see its doc comment for why "armed" is
-//!   currently always `false`, regardless of the persisted setting).
+//!   [`IdlePowerSetting`] is enabled and [`DEEP_SLEEP_ARMED`].
 //!
 //! [`IdlePowerSetting`] is the single persisted toggle covering both tiers:
 //! disabling it disables the screensaver AND deep sleep together (by
@@ -44,23 +43,8 @@ pub const DEFAULT_DEEP_SLEEP_TIMEOUT: Duration = Duration::from_secs(600);
 /// Whether the deep-sleep tier is armed at all, independent of
 /// [`IdlePowerSetting::enabled`].
 ///
-/// **Deliberately `false` today.** Deep sleep on this device is a cold
-/// boot: the RAM-only vault (no persistence yet — see bead
-/// `ai-bitwarden-hw-key-dh9`) is wiped on wake, forcing a re-sync before
-/// the device is useful again. Ada's design (bead
-/// `ai-bitwarden-hw-key-194`, 2026-08-19) explicitly calls for landing
-/// `dh9` (or at least deciding to ship with a documented "re-sync after
-/// deep wake" limitation) *before* arming this tier by default — that
-/// sequencing decision is still pending. Flipping this to `true` (or
-/// wiring it to a build feature) is the one-line change that arms it once
-/// that decision lands; nothing else in this module, `run`, or either
-/// `Platform` impl needs to change.
-///
-/// Kept as a plain module constant (not a cargo feature) for now: it's
-/// read in exactly one place ([`IdlePowerSetting::deep_sleep_timeout`]),
-/// and a constant is enough to guarantee today's builds never arm it
-/// while still being a one-line flip later.
-pub const DEEP_SLEEP_ARMED: bool = false;
+/// A deep-sleep wake is a cold boot, which the persisted vault survives.
+pub const DEEP_SLEEP_ARMED: bool = true;
 
 /// The persisted idle-power toggle: one bool controlling both power tiers
 /// together (epic `ai-bitwarden-hw-key-194`'s "disabling the screensaver
@@ -97,9 +81,7 @@ impl IdlePowerSetting {
 
     /// The `deep_sleep_timeout` to hand `crate::run::run`: `Some(Tb)` only
     /// if this setting is enabled **and** the deep-sleep tier is armed
-    /// (see [`DEEP_SLEEP_ARMED`]) — `None` in every other case, including
-    /// "enabled but not yet armed," which is exactly today's shipped
-    /// default (see that constant's doc comment for why).
+    /// (see [`DEEP_SLEEP_ARMED`]) — `None` in every other case.
     #[must_use]
     pub fn deep_sleep_timeout(&self) -> Option<Duration> {
         deep_sleep_timeout_for(self.enabled, DEEP_SLEEP_ARMED)
@@ -139,18 +121,15 @@ impl Default for IdlePowerSetting {
     /// before this setting existed (`run` always received
     /// `Some(DEFAULT_IDLE_TIMEOUT)` unconditionally), so a fresh device
     /// (or a `Storage` that has never had this key written) is
-    /// indistinguishable from today's shipped firmware. Deep sleep stays
-    /// off regardless (see [`DEEP_SLEEP_ARMED`]), so this default can
-    /// never itself put a RAM-only vault at risk.
+    /// indistinguishable from earlier firmware.
     fn default() -> Self {
         Self { enabled: true }
     }
 }
 
 /// The pure decision [`IdlePowerSetting::deep_sleep_timeout`] delegates
-/// to, factored out so it's testable independent of the current
-/// [`DEEP_SLEEP_ARMED`] value (which is `false` today and, by design,
-/// changes only via a source edit — see that constant's doc comment).
+/// to, factored out so it's testable independent of
+/// [`DEEP_SLEEP_ARMED`].
 fn deep_sleep_timeout_for(enabled: bool, armed: bool) -> Option<Duration> {
     if enabled && armed {
         Some(DEFAULT_DEEP_SLEEP_TIMEOUT)
@@ -223,18 +202,9 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::assertions_on_constants)] // deliberate: see the comment below
-    fn deep_sleep_timeout_is_none_today_even_when_enabled_because_the_tier_is_not_yet_armed() {
-        // The load-bearing safety assertion for bead `ai-bitwarden-hw-key-194`:
-        // as long as `DEEP_SLEEP_ARMED` is `false`, enabling the setting
-        // must never itself arm deep sleep -- only the screensaver. This is
-        // deliberately an assertion on a constant (clippy's default lint
-        // against that is for the usual "dead code" case, not this one):
-        // the whole point is to fail loudly and specifically here, not
-        // silently pass by construction, if `DEEP_SLEEP_ARMED` is ever
-        // flipped without deliberately updating this test.
-        assert!(!DEEP_SLEEP_ARMED, "this test documents today's intended default; update it deliberately if this ever flips");
-        assert_eq!(IdlePowerSetting { enabled: true }.deep_sleep_timeout(), None);
+    fn the_setting_alone_decides_whether_deep_sleep_is_on() {
+        assert_eq!(IdlePowerSetting { enabled: true }.deep_sleep_timeout(), Some(DEFAULT_DEEP_SLEEP_TIMEOUT));
+        assert_eq!(IdlePowerSetting { enabled: false }.deep_sleep_timeout(), None);
     }
 
     #[test]
@@ -244,9 +214,6 @@ mod tests {
 
     #[test]
     fn enabled_and_armed_together_yield_the_deep_sleep_timeout() {
-        // Proves the mapping itself is correct, independent of
-        // `DEEP_SLEEP_ARMED`'s current value -- the one-line flip
-        // documented on that constant will "just work" once flipped.
         assert_eq!(deep_sleep_timeout_for(true, true), Some(DEFAULT_DEEP_SLEEP_TIMEOUT));
     }
 

@@ -1,139 +1,160 @@
-//! [`bhk_core::platform::PowerControl`] for the T-Embed CC1101 -- the
-//! deep-sleep mechanism's real ESP32-S3 actuator (epic
-//! `ai-bitwarden-hw-key-194`, Ada's design 2026-08-19).
+//! [`bhk_core::platform::PowerControl`] for the T-Embed CC1101: deep sleep.
 //!
-//! # SAFETY / NOT ARMED BY DEFAULT
+//! The run loop decides when (idle, not connected over BLE, no request or NFC
+//! mode); this module says whether the board is on external power and does the
+//! sleeping. External power is the charger's VBUS status, not the USB link:
+//! composite USB leaves the USB-Serial-JTAG link with nothing to say. An unknown
+//! state counts as external power, so safe mode and a silent charger never
+//! sleep.
 //!
-//! This code **builds and links** but is not reachable in any default
-//! build: `bhk_core::power::DEEP_SLEEP_ARMED` is `false`, so
-//! `bhk_core::power::IdlePowerSetting::deep_sleep_timeout` always returns
-//! `None`, so `main.rs` always passes `deep_sleep_timeout: None` into
-//! `bhk_core::run::run` -- [`BoardPowerControl::enter_deep_sleep`] is
-//! never called today. See `DEEP_SLEEP_ARMED`'s doc comment for exactly
-//! what has to be decided (bead `ai-bitwarden-hw-key-dh9`, RAM-only vault
-//! persistence) before that flips. **Do not wire this up to fire by
-//! default without re-reading that constant's doc comment first.**
+//! # What stays off
 //!
-//! # Wake source: rotary encoder only, never GPIO0
+//! The backlight, the PN532 reset and the peripheral rail (GPIO15, which
+//! `LilyGo`'s factory firmware also drives low) are driven low and held through
+//! the sleep. [`release_holds`] lets go of them at boot.
 //!
-//! Wakes via `esp_sleep_enable_ext1_wakeup` (ext1, works even with RTC
-//! peripherals powered down) on the encoder's quadrature pins only
-//! (GPIO4/GPIO5 -- see `board_config::ENCODER_PIN_A`/`B`), triggered on
-//! ANY_LOW (both pins idle HIGH via internal pull-ups -- see
-//! `rotary_input`'s `Pull::Up` configuration -- so a quadrature edge from
-//! rotating the encoder pulls one low). The encoder's push-button
-//! (GPIO0) is deliberately **excluded** from the wake mask: GPIO0 is also
-//! this chip's BOOT strap pin, and a board README-documented gotcha
-//! (`CLAUDE.md`'s "T-Embed CC1101 flash / boot / reset gotchas") already
-//! confirms holding it low at reset wedges the chip into ROM download
-//! mode instead of booting the app -- wiring it as a wake source as well
-//! would risk the exact same wedge on every wake, not just a cold flash.
-//! Rotating the encoder is a fully adequate "wake me up" gesture on its
-//! own.
+//! # Wake
 //!
-//! # What is and isn't verified
+//! Either button, GPIO0 or GPIO6, pressed (ext1, any low). Not the encoder's
+//! A/B lines: a detent can rest with one low. GPIO0 is also the BOOT strap, but
+//! straps are not sampled on a deep-sleep wake. The wake is a fresh boot.
 //!
-//! This module **builds and links** for `xtensa-esp32s3-espidf`. Nothing
-//! here has run against real hardware -- entering deep sleep, the ext1
-//! wake firing, and the resulting cold-boot-with-empty-vault behavior are
-//! all UNVERIFIED (and, per the SAFETY note above, unreachable without a
-//! source edit) until a board session explicitly re-arms this tier. Only
-//! [`BoardPowerControl::on_external_power`] (a plain read of
-//! `UsbSerialJtagLink::is_connected`, already used elsewhere) carries
-//! meaningfully lower risk.
+//! Feature `sleep-test` (never in a default build) ignores external power and
+//! adds a timer wake, so that the sleep can be tried over USB.
+
+use std::time::{Duration, Instant};
 
 use bhk_core::platform::PowerControl;
-use esp_idf_svc::sys::{
-    esp_deep_sleep_start, esp_sleep_enable_ext1_wakeup, esp_sleep_ext1_wakeup_mode_t_ESP_EXT1_WAKEUP_ANY_LOW,
-    gpio_num_t_GPIO_NUM_4, gpio_num_t_GPIO_NUM_5, rtc_gpio_pullup_en, EspError,
-};
+use esp_idf_svc::sys::{self, EspError};
 
-use super::board_config::{ENCODER_PIN_A, ENCODER_PIN_B};
-use super::framed_log::SharedUsbLink;
+use super::board_config::{ENCODER_BUTTON_PIN, LCD_BACKLIGHT_PIN, PERIPHERAL_POWER_ON_PIN, USER_KEY_PIN};
+#[cfg(not(feature = "sleep-test"))]
+use super::power_state;
 
-/// [`bhk_core::platform::PowerControl`] for the T-Embed CC1101.
-///
-/// Holds an `Option<SharedUsbLink>` (the same `Arc<Mutex<UsbLink>>`
-/// handle `main.rs` already threads to the framed logger and the
-/// serial-sync RX thread) purely to read `is_connected()` off it --
-/// `BoardPowerControl` never itself reads or writes bytes on the link.
-pub struct BoardPowerControl {
-    usb_link: Option<SharedUsbLink>,
-}
+const PN532_RESET_PIN: i32 = 45;
+const WAKE_PINS: [u8; 2] = [ENCODER_BUTTON_PIN, USER_KEY_PIN];
+/// Driven low and held while asleep.
+const HELD_PINS: [i32; 3] = [LCD_BACKLIGHT_PIN as i32, PERIPHERAL_POWER_ON_PIN as i32, PN532_RESET_PIN];
+/// A button counts as released after this long up.
+const RELEASED_FOR: Duration = Duration::from_millis(100);
+/// A button down for longer than this calls the sleep off.
+const RELEASE_LIMIT: Duration = Duration::from_secs(10);
+#[cfg(feature = "sleep-test")]
+const TEST_WAKE_AFTER: Duration = Duration::from_secs(20);
 
-impl BoardPowerControl {
-    /// `usb_link` is `None` exactly when `main.rs`'s own
-    /// `UsbSerialJtagLink::new` failed at boot (see that call site's doc
-    /// comment) -- in that case [`Self::on_external_power`] conservatively
-    /// reports `true` (see that method's doc comment) rather than
-    /// asserting a USB connection state this adapter has no way to check.
-    #[must_use]
-    pub fn new(usb_link: Option<SharedUsbLink>) -> Self {
-        Self { usb_link }
+fn check(what: &str, result: sys::esp_err_t) {
+    if let Err(e) = EspError::convert(result) {
+        log::warn!("deep sleep: {what} failed: {e}");
     }
 }
+
+/// Lets go of the pins a deep sleep held, and hands the wake pins back to the
+/// GPIO matrix. Call at boot, before anything drives them; a no-op otherwise.
+pub fn release_holds() {
+    // SAFETY: valid pin numbers; these calls only change pad hold and mux
+    // state, and nothing has configured the pins yet.
+    unsafe {
+        sys::gpio_deep_sleep_hold_dis();
+        for pin in HELD_PINS {
+            check("releasing a pin", sys::gpio_hold_dis(pin));
+        }
+        for pin in WAKE_PINS {
+            check("releasing a wake pin", sys::rtc_gpio_deinit(i32::from(pin)));
+        }
+    }
+}
+
+/// What woke the chip, for the log.
+pub fn wake_cause() -> &'static str {
+    // SAFETY: reads a value latched at startup.
+    #[allow(non_upper_case_globals)]
+    match unsafe { sys::esp_sleep_get_wakeup_cause() } {
+        sys::esp_sleep_source_t_ESP_SLEEP_WAKEUP_EXT1 => "button",
+        sys::esp_sleep_source_t_ESP_SLEEP_WAKEUP_TIMER => "timer",
+        sys::esp_sleep_source_t_ESP_SLEEP_WAKEUP_UNDEFINED => "none",
+        _ => "other",
+    }
+}
+
+fn a_button_is_down() -> bool {
+    // SAFETY: reads the level of pins the input driver configured.
+    WAKE_PINS.iter().any(|&pin| unsafe { sys::gpio_get_level(i32::from(pin)) } == 0)
+}
+
+/// Waits until both buttons have been up for [`RELEASED_FOR`]; `false` if that
+/// does not happen within [`RELEASE_LIMIT`].
+fn wait_for_release() -> bool {
+    let started = Instant::now();
+    let mut up_since = Instant::now();
+    while up_since.elapsed() < RELEASED_FOR {
+        if a_button_is_down() {
+            if started.elapsed() >= RELEASE_LIMIT {
+                return false;
+            }
+            up_since = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+fn arm_wake() -> Result<(), EspError> {
+    let mut mask = 0u64;
+    // SAFETY: valid RTC-capable pins and plain arguments.
+    unsafe {
+        // The internal pull-ups only work with this domain powered.
+        EspError::convert(sys::esp_sleep_pd_config(
+            sys::esp_sleep_pd_domain_t_ESP_PD_DOMAIN_RTC_PERIPH,
+            sys::esp_sleep_pd_option_t_ESP_PD_OPTION_ON,
+        ))?;
+        for pin in WAKE_PINS {
+            EspError::convert(sys::rtc_gpio_pullup_en(i32::from(pin)))?;
+            EspError::convert(sys::rtc_gpio_pulldown_dis(i32::from(pin)))?;
+            mask |= 1 << pin;
+        }
+        EspError::convert(sys::esp_sleep_enable_ext1_wakeup(mask, sys::esp_sleep_ext1_wakeup_mode_t_ESP_EXT1_WAKEUP_ANY_LOW))?;
+        #[cfg(feature = "sleep-test")]
+        EspError::convert(sys::esp_sleep_enable_timer_wakeup(
+            u64::try_from(TEST_WAKE_AFTER.as_micros()).unwrap_or(u64::MAX),
+        ))?;
+    }
+    Ok(())
+}
+
+/// [`PowerControl`] for the T-Embed CC1101.
+pub struct BoardPowerControl;
 
 impl PowerControl for BoardPowerControl {
-    /// Reads `UsbLink::is_connected` off the shared link. If the
-    /// link never came up this boot (`usb_link: None`), conservatively
-    /// reports `true` ("assume connected, never sleep") rather than `false`
-    /// -- per this crate's "prefer safe abstractions first" / fail-safe
-    /// standard, an inability to verify "safe to sleep" should veto
-    /// sleeping, not default to permitting it. In practice this only
-    /// matters once `bhk_core::power::DEEP_SLEEP_ARMED` is flipped (see
-    /// this module's doc comment); today `enter_deep_sleep` below is never
-    /// reachable regardless of what this returns.
     fn on_external_power(&self) -> bool {
-        match &self.usb_link {
-            Some(link) => link.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_connected(),
-            None => true,
-        }
+        #[cfg(feature = "sleep-test")]
+        return false;
+        #[cfg(not(feature = "sleep-test"))]
+        return power_state::external_power().unwrap_or(true);
     }
 
-    /// Configures the rotary encoder's quadrature pins as an ext1 wake
-    /// source (see this module's doc comment) and calls
-    /// `esp_deep_sleep_start`, which never returns -- the device powers
-    /// down and, on wake, cold-boots `main` from the top exactly like a
-    /// power-on reset.
-    ///
-    /// # Safety
-    ///
-    /// Calls three raw ESP-IDF FFI functions
-    /// (`rtc_gpio_pullup_en`/`esp_sleep_enable_ext1_wakeup`/
-    /// `esp_deep_sleep_start`). All three are safe to call from any
-    /// context on this chip: they take plain `gpio_num_t`/`u64`/no
-    /// arguments (no raw pointers, no aliasing/lifetime requirements this
-    /// code must uphold), and are the ESP-IDF-documented, intended way to
-    /// arm ext1 wakeup and enter deep sleep -- there is no safe wrapper
-    /// for either in `esp-idf-hal`/`esp-idf-svc` as of this writing. The
-    /// pull-up calls target GPIO4/GPIO5 specifically (via the
-    /// `board_config` constants, not raw literals), matching the exact
-    /// pins `rotary_input` already configures as inputs with the same
-    /// pull-up direction.
+    /// Does not return once asleep. Returns, having changed nothing that
+    /// matters, if a button stays down or the wake source cannot be armed.
     fn enter_deep_sleep(&mut self) {
-        // Internal pullups don't survive deep sleep on their own for RTC
-        // GPIOs unless explicitly (re-)enabled here -- see
-        // `esp_sleep_enable_ext1_wakeup`'s ESP-IDF doc comment ("Internal
-        // pullups and pulldowns don't work when RTC peripherals are shut
-        // down... call this func to keep them"). Both pins idle HIGH
-        // (`rotary_input`'s `Pull::Up`), so ANY_LOW below fires on either
-        // quadrature edge.
-        for gpio in [gpio_num_t_GPIO_NUM_4, gpio_num_t_GPIO_NUM_5] {
-            let err = unsafe { rtc_gpio_pullup_en(gpio) };
-            if let Err(e) = EspError::convert(err) {
-                log::warn!("BoardPowerControl::enter_deep_sleep: rtc_gpio_pullup_en({gpio}) failed: {e:?} -- wake on this pin may be unreliable");
+        if !wait_for_release() {
+            log::warn!("deep sleep: a button stays down, not sleeping");
+            return;
+        }
+        // A device that cannot wake would need RESET: stay up instead.
+        if let Err(e) = arm_wake() {
+            log::error!("deep sleep: cannot arm the wake source, not sleeping: {e}");
+            return;
+        }
+        log::info!("deep sleep: entering, wake with either button");
+        // SAFETY: valid output-capable pins; their drivers are never used
+        // again, as `esp_deep_sleep_start` does not return.
+        unsafe {
+            for pin in HELD_PINS {
+                check("setting a pin", sys::gpio_set_direction(pin, sys::gpio_mode_t_GPIO_MODE_OUTPUT));
+                check("setting a pin", sys::gpio_set_level(pin, 0));
+                check("holding a pin", sys::gpio_hold_en(pin));
             }
+            sys::gpio_deep_sleep_hold_en();
+            sys::esp_deep_sleep_start()
         }
-
-        let io_mask = (1u64 << u32::from(ENCODER_PIN_A)) | (1u64 << u32::from(ENCODER_PIN_B));
-        let err = unsafe { esp_sleep_enable_ext1_wakeup(io_mask, esp_sleep_ext1_wakeup_mode_t_ESP_EXT1_WAKEUP_ANY_LOW) };
-        if let Err(e) = EspError::convert(err) {
-            log::warn!("BoardPowerControl::enter_deep_sleep: esp_sleep_enable_ext1_wakeup failed: {e:?} -- proceeding into deep sleep anyway, but wake may not work");
-        }
-
-        log::info!("Entering deep sleep -- wake by rotating the encoder");
-        // Never returns: the device powers down here and cold-boots `main`
-        // from the top on wake.
-        unsafe { esp_deep_sleep_start() };
     }
 }
