@@ -433,7 +433,7 @@ pub trait PowerControl {
     /// running process: the ESP32-S3's `esp_deep_sleep_start` never
     /// returns — the device is off until a button press wakes it and the chip
     /// cold boots, re-running `main` from scratch. It returns only if it did
-    /// not sleep. Host implementations (no
+    /// not sleep, which `run` counts as input. Host implementations (no
     /// real hardware to power down) instead just record that the call
     /// happened, so `crate::run::run`'s policy is testable without a
     /// device.

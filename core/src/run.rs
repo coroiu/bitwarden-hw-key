@@ -69,10 +69,12 @@
 //! already tracks:
 //!
 //! ```text
-//! if now - last_input >= Tb
-//!    and keyboard().link_state() not in {Connected, Pairing}
-//!    and not power().on_external_power():
-//!     power().enter_deep_sleep()   // once until the next input
+//! if keyboard().link_state() in {Connected, Pairing}
+//!    or power().on_external_power()
+//!    or a request or NFC screen is up:
+//!     vetoed_at = now
+//! else if now - last_input >= Tb and now - vetoed_at >= 60 s:
+//!     power().enter_deep_sleep()
 //! ```
 //!
 //! `Tb` is expected to be well past `Ta` (see `crate::power`'s doc
@@ -84,9 +86,11 @@
 //! The link-state and external-power vetoes exist so deep sleep can never
 //! pull the rug out from under an active BLE HID session or a
 //! USB-connected dev/flash/charging session — see
-//! `crate::platform::PowerControl`'s doc comment. On real hardware it does
-//! not return: the wake is a fresh boot. It does return if the platform would
-//! not sleep (a button stuck down), which is not retried until there is input.
+//! `crate::platform::PowerControl`'s doc comment. The 60 s after the last one
+//! clears lets a cable or a host that has just gone come back. On real
+//! hardware `enter_deep_sleep` does not return: the wake is a fresh boot. It
+//! returns if the platform would not sleep (a button is down), which counts as
+//! input.
 //!
 //! # Why `should_continue` instead of an unconditional `loop`
 //!
@@ -257,6 +261,10 @@ impl FrameTiming {
         }
     }
 }
+
+/// How long deep sleep waits after the last veto clears, so that a cable or a
+/// host that has just gone can come back.
+const DEEP_SLEEP_GRACE: Duration = Duration::from_secs(60);
 
 /// How long a wink blanks the display.
 const WINK_DARK: Duration = Duration::from_millis(200);
@@ -439,7 +447,7 @@ pub(crate) fn serve_security_key(fido: &mut impl FidoLink, app: &mut App) -> boo
 /// `None` disables it entirely, mirroring `idle_timeout`'s own contract;
 /// `Some` calls `PowerControl::enter_deep_sleep` after that much idle
 /// time, provided the link isn't `Connected`/`Pairing` and the platform
-/// isn't on external power.
+/// isn't on external power, and neither has been so for 60 s.
 ///
 /// # Live idle-power gating (bead `ai-bitwarden-hw-key-gty.15`)
 ///
@@ -464,7 +472,7 @@ pub(crate) fn serve_security_key(fido: &mut impl FidoLink, app: &mut App) -> boo
 /// live-gated only on the boolean — deliberately NOT derived from
 /// `IdlePowerSetting::idle_timeout()`/`deep_sleep_timeout()` directly
 /// (which hardcode `DEFAULT_IDLE_TIMEOUT`/`DEFAULT_DEEP_SLEEP_TIMEOUT` and
-/// the not-yet-armed `DEEP_SLEEP_ARMED` gate), which would make the
+/// the `DEEP_SLEEP_ARMED` gate), which would make the
 /// *values* untestable independent of those constants. This makes the
 /// toggle take effect live, with no restart, while every existing caller
 /// (including this module's own extensive idle/deep-sleep policy tests,
@@ -544,10 +552,8 @@ pub fn run<P: Platform, S: SyncSource>(
 
     let mut power_state = PowerState::Active;
     let mut last_input = platform.clock().now();
-    // The `last_input` for which `PowerControl::enter_deep_sleep` was called.
-    // It returns if the platform did not sleep, and is then not asked again
-    // until there has been input.
-    let mut deep_sleep_asked = None;
+    // When something last stood in the way of deep sleep.
+    let mut deep_sleep_vetoed_at: Option<Instant> = None;
     let mut shown: Option<Interrupt> = None;
     // Set while a wink holds the display dark.
     let mut wink_until = None;
@@ -676,7 +682,6 @@ pub fn run<P: Platform, S: SyncSource>(
             // would drop the input that wakes the display.
             let may_sleep = shown.is_none() && !input_guard.awaits_flush();
             let idle_timeout = idle_timeout.filter(|_| may_sleep);
-            let deep_sleep_timeout = deep_sleep_timeout.filter(|_| may_sleep);
             if let Some(idle_timeout) = idle_timeout {
                 if power_state == PowerState::Active && frame_start.saturating_duration_since(last_input) >= idle_timeout {
                     match platform.display().set_power(DisplayPower::Off) {
@@ -690,22 +695,23 @@ pub fn run<P: Platform, S: SyncSource>(
                 }
             }
 
-            // Deep sleep (epic `ai-bitwarden-hw-key-194`, see the module
-            // doc's "Deep sleep" section): independent of `power_state`
-            // above (not gated on already being `Asleep`) -- in practice
-            // `Tb` is well past `Ta` so the screen is already blanked by
-            // the time this can fire, but the check itself only cares
-            // about elapsed idle time, link state, and external power.
+            // Deep sleep: see the module doc. Independent of `power_state`; in
+            // practice `Tb` is well past `Ta`, so the screen is already off.
+            // The vetoes are read on every iteration, to know when the last
+            // one cleared.
             if let Some(deep_sleep_timeout) = deep_sleep_timeout {
-                let idle_elapsed = frame_start.saturating_duration_since(last_input);
-                let link_blocks_sleep = matches!(link_state, HidLinkState::Connected | HidLinkState::Pairing);
-                if deep_sleep_asked != Some(last_input)
-                    && idle_elapsed >= deep_sleep_timeout
-                    && !link_blocks_sleep
-                    && !platform.power().on_external_power()
+                if !may_sleep
+                    || matches!(link_state, HidLinkState::Connected | HidLinkState::Pairing)
+                    || platform.power().on_external_power()
+                {
+                    deep_sleep_vetoed_at = Some(frame_start);
+                } else if frame_start.saturating_duration_since(last_input) >= deep_sleep_timeout
+                    && deep_sleep_vetoed_at.map_or(true, |at| frame_start.saturating_duration_since(at) >= DEEP_SLEEP_GRACE)
                 {
                     platform.power().enter_deep_sleep();
-                    deep_sleep_asked = Some(last_input);
+                    // It only returns if the platform did not sleep (a button
+                    // is down): that counts as input.
+                    last_input = frame_start;
                 }
             }
         } else {
@@ -1981,24 +1987,68 @@ mod tests {
     }
 
     #[test]
-    fn deep_sleep_is_asked_again_after_input_if_the_platform_did_not_sleep() {
-        let deep_sleep_timeout = Duration::from_secs(600);
+    fn a_refused_deep_sleep_counts_as_input() {
+        let tb = Duration::from_secs(600);
         let (mut platform, clock, power) = power_test_platform(20, HidLinkState::Disconnected, false);
-        // One intent on the eleventh poll, long after the first refusal.
-        platform.input.0[10] = vec![NavIntent::Next];
         let mut app = App::new(320, 170, Vec::new());
         let mut sync = EmptySyncSource;
 
+        let mut calls = Vec::new();
         let mut iterations = 0;
-        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, Some(deep_sleep_timeout), || {
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, Some(tb), || {
             iterations += 1;
-            if iterations == 2 || iterations == 14 {
-                clock.advance(deep_sleep_timeout + Duration::from_millis(1));
+            calls.push(power.deep_sleep_call_count());
+            match iterations {
+                2 => clock.advance(tb),
+                3 => clock.advance(tb - Duration::from_secs(1)),
+                4 => clock.advance(Duration::from_secs(1)),
+                _ => {}
             }
-            iterations <= 20
+            iterations <= 4
         });
 
-        assert_eq!(power.deep_sleep_call_count(), 2);
+        // Seen before each iteration: the calls made by the ones before it.
+        assert_eq!(calls, [0, 0, 1, 1, 2]);
+    }
+
+    /// Stays vetoed well past `Tb`, then clears the veto: sleep comes 60 s
+    /// later, not at once.
+    fn deep_sleep_after_a_veto_clears(link: HidLinkState, external_power: bool) {
+        let tb = Duration::from_secs(600);
+        let (mut platform, clock, power) = power_test_platform(20, link, external_power);
+        let link_state = platform.keyboard.0.clone();
+        let mut app = App::new(320, 170, Vec::new());
+        let mut sync = EmptySyncSource;
+
+        let mut calls = Vec::new();
+        let mut iterations = 0;
+        run(&mut platform, &mut app, &mut sync, Duration::from_millis(0), None, Some(tb), || {
+            iterations += 1;
+            calls.push(power.deep_sleep_call_count());
+            match iterations {
+                2 => clock.advance(tb * 2),
+                3 => {
+                    link_state.set(HidLinkState::Disconnected);
+                    power.external_power.set(false);
+                    clock.advance(DEEP_SLEEP_GRACE - Duration::from_secs(1));
+                }
+                4 => clock.advance(Duration::from_secs(1)),
+                _ => {}
+            }
+            iterations <= 4
+        });
+
+        assert_eq!(calls, [0, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn deep_sleep_waits_after_external_power_goes() {
+        deep_sleep_after_a_veto_clears(HidLinkState::Disconnected, true);
+    }
+
+    #[test]
+    fn deep_sleep_waits_after_the_ble_link_goes() {
+        deep_sleep_after_a_veto_clears(HidLinkState::Connected, false);
     }
 
     // Bead ai-bitwarden-hw-key-dh9: `run`'s vault-persistence hook (see

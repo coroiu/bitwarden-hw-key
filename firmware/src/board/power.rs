@@ -22,7 +22,7 @@
 //! Feature `sleep-test` (never in a default build) ignores external power and
 //! adds a timer wake, so that the sleep can be tried over USB.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bhk_core::platform::PowerControl;
 use esp_idf_svc::sys::{self, EspError};
@@ -34,10 +34,6 @@ const PN532_RESET_PIN: i32 = 45;
 const WAKE_PINS: [u8; 2] = [ENCODER_BUTTON_PIN, USER_KEY_PIN];
 /// Driven low and held while asleep.
 const HELD_PINS: [i32; 3] = [LCD_BACKLIGHT_PIN as i32, PERIPHERAL_POWER_ON_PIN as i32, PN532_RESET_PIN];
-/// A button counts as released after this long up.
-const RELEASED_FOR: Duration = Duration::from_millis(100);
-/// A button down for longer than this calls the sleep off.
-const RELEASE_LIMIT: Duration = Duration::from_secs(10);
 #[cfg(feature = "sleep-test")]
 const TEST_WAKE_AFTER: Duration = Duration::from_secs(20);
 
@@ -80,23 +76,6 @@ fn a_button_is_down() -> bool {
     WAKE_PINS.iter().any(|&pin| unsafe { sys::gpio_get_level(i32::from(pin)) } == 0)
 }
 
-/// Waits until both buttons have been up for [`RELEASED_FOR`]; `false` if that
-/// does not happen within [`RELEASE_LIMIT`].
-fn wait_for_release() -> bool {
-    let started = Instant::now();
-    let mut up_since = Instant::now();
-    while up_since.elapsed() < RELEASED_FOR {
-        if a_button_is_down() {
-            if started.elapsed() >= RELEASE_LIMIT {
-                return false;
-            }
-            up_since = Instant::now();
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    true
-}
-
 fn arm_wake() -> Result<(), EspError> {
     let mut mask = 0u64;
     // SAFETY: valid RTC-capable pins and plain arguments.
@@ -133,12 +112,8 @@ impl PowerControl for BoardPowerControl {
     }
 
     /// Does not return once asleep. Returns, having changed nothing that
-    /// matters, if a button stays down or the wake source cannot be armed.
+    /// matters, if a button is down or the wake source cannot be armed.
     fn enter_deep_sleep(&mut self) {
-        if !wait_for_release() {
-            log::warn!("deep sleep: a button stays down, not sleeping");
-            return;
-        }
         // A device that cannot wake would need RESET: stay up instead.
         if let Err(e) = arm_wake() {
             log::error!("deep sleep: cannot arm the wake source, not sleeping: {e}");
@@ -147,6 +122,11 @@ impl PowerControl for BoardPowerControl {
         log::info!("deep sleep: entering, wake with either button");
         // Time for that line to reach a host that is listening.
         std::thread::sleep(Duration::from_millis(100));
+        // Someone is there. Sleeping would wake at once.
+        if a_button_is_down() {
+            log::info!("deep sleep: a button is down, not sleeping");
+            return;
+        }
         // SAFETY: valid output-capable pins; their drivers are never used
         // again, as `esp_deep_sleep_start` does not return.
         unsafe {
