@@ -267,6 +267,11 @@ impl DevicePin {
         now_ms < self.unlocked_until
     }
 
+    /// When the open unlock window ends; in the past when none is open.
+    pub(crate) fn unlocked_until(&self) -> u64 {
+        self.unlocked_until
+    }
+
     /// How long the windows opened from now on last. A shorter time also
     /// applies to an open one, counted from its PIN entry; a longer one does
     /// not extend it.

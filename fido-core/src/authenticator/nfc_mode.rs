@@ -80,7 +80,8 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
     ///
     /// # Errors
     ///
-    /// [`NfcModeError`]; the mode stays as it was.
+    /// [`NfcModeError`]. A PIN that is not accepted ends NFC mode; with NFC
+    /// off the mode stays as it was.
     pub fn start_nfc_mode(
         &mut self,
         pin: &str,
@@ -95,7 +96,7 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
     }
 
     /// Starts NFC mode inside the unlock window, without the PIN. The window
-    /// is not extended.
+    /// is not extended, and the mode ends with it at the latest.
     ///
     /// # Errors
     ///
@@ -108,6 +109,8 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
             return Err(NfcModeError::PinRequired);
         }
         self.enter_nfc_mode(now_ms);
+        let window_end = self.pin.unlocked_until();
+        self.nfc_mode_until = self.nfc_mode_until.map(|until| until.min(window_end));
         Ok(())
     }
 

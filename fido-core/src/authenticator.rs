@@ -291,17 +291,21 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         self.pin.set(storage, pin, &mut self.rng)
     }
 
-    /// See [`DevicePin::verify`].
+    /// See [`DevicePin::verify`]. A failure also ends NFC mode.
     ///
     /// # Errors
     ///
     /// As [`DevicePin::verify`].
     pub fn verify_pin(&mut self, pin: &str, now_ms: u64) -> Result<(), PinError<S::Error>> {
         let storage = self.credentials.device_mut().storage_mut();
-        self.pin.verify(storage, pin, now_ms)
+        let result = self.pin.verify(storage, pin, now_ms);
+        if result.is_err() {
+            self.nfc_mode_until = None;
+        }
+        result
     }
 
-    /// See [`DevicePin::change`].
+    /// See [`DevicePin::change`]. A wrong current PIN also ends NFC mode.
     ///
     /// # Errors
     ///
@@ -313,8 +317,13 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         now_ms: u64,
     ) -> Result<(), PinError<S::Error>> {
         let storage = self.credentials.device_mut().storage_mut();
-        self.pin
-            .change(storage, current, new, now_ms, &mut self.rng)
+        let result = self
+            .pin
+            .change(storage, current, new, now_ms, &mut self.rng);
+        if matches!(result, Err(PinError::Wrong { .. } | PinError::Locked)) {
+            self.nfc_mode_until = None;
+        }
+        result
     }
 
     /// The user's NFC setting; on unless switched off. The NFC transport

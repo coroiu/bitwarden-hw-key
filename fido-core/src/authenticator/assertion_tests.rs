@@ -546,7 +546,6 @@ fn inside_the_window_nfc_mode_starts_without_the_pin_and_does_not_extend_it() {
     let end = PinCache::default().window_ms();
 
     auth.start_nfc_mode_unlocked(end - 1).unwrap();
-    assert!(auth.is_nfc_mode(end));
     assert!(!auth.pin().is_unlocked(end));
     assert!(matches!(
         auth.start_nfc_mode_unlocked(end),
@@ -559,6 +558,45 @@ fn inside_the_window_nfc_mode_starts_without_the_pin_and_does_not_extend_it() {
         auth.start_nfc_mode_unlocked(end + 1),
         Err(NfcModeError::NfcOff)
     ));
+}
+
+#[test]
+fn nfc_mode_started_from_the_cache_ends_with_the_window() {
+    let mut auth = authenticator();
+    auth.set_pin(PIN).unwrap();
+    auth.verify_pin(PIN, 0).unwrap();
+    let end = PinCache::default().window_ms();
+
+    auth.start_nfc_mode_unlocked(end - 1_000).unwrap();
+    assert_eq!(auth.nfc_mode_remaining_ms(end - 1_000), 1_000);
+    assert!(auth.is_nfc_mode(end - 1));
+    assert!(!auth.is_nfc_mode(end));
+    assert_eq!(nfc(&mut auth, &registration(1).to_bytes(), end), NOT_APPROVED);
+
+    // With more of the window left than the mode lasts, the timeout holds.
+    auth.verify_pin(PIN, end).unwrap();
+    auth.start_nfc_mode_unlocked(end + 1).unwrap();
+    assert_eq!(auth.nfc_mode_remaining_ms(end + 1), NFC_MODE_TIMEOUT_MS);
+}
+
+#[test]
+fn a_failed_pin_verification_ends_nfc_mode() {
+    let mut auth = authenticator();
+    in_mode(&mut auth, 0);
+    assert!(auth.verify_pin("9999", 1).is_err());
+    assert!(!auth.is_nfc_mode(2));
+    assert_eq!(nfc(&mut auth, &registration(1).to_bytes(), 2), NOT_APPROVED);
+}
+
+#[test]
+fn a_wrong_current_pin_in_a_pin_change_ends_nfc_mode() {
+    let mut auth = authenticator();
+    in_mode(&mut auth, 0);
+    // A new PIN that is not one is refused before the current one is checked.
+    assert!(auth.change_pin(PIN, "x", 1).is_err());
+    assert!(auth.is_nfc_mode(2));
+    assert!(auth.change_pin("9999", "5678", 2).is_err());
+    assert!(!auth.is_nfc_mode(3));
 }
 
 #[test]
