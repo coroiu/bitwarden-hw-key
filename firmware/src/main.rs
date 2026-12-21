@@ -75,7 +75,7 @@ use std::convert::Infallible;
 #[cfg(not(feature = "usb-link-echo"))]
 use std::time::Duration;
 #[cfg(not(feature = "usb-link-echo"))]
-use bhk_core::{run, App, IdlePowerSetting};
+use bhk_core::{run, App, BluetoothSetting, IdlePowerSetting};
 // Bead ai-bitwarden-hw-key-46o.3: brings `Storage::remove` into scope for
 // the one-shot stale-NVS-key cleanup call below (`storage.remove(...)`) --
 // `NvsStorage` implements the trait but doesn't inherently expose its
@@ -722,6 +722,7 @@ fn main() -> Result<(), EspError> {
     // enabled (screensaver on, matching every build before this setting
     // existed) if never explicitly saved.
     let idle_power = IdlePowerSetting::load(&storage);
+    let bluetooth = BluetoothSetting::load(&storage);
 
     // The RX thread owns the receiver. Under `demo-seed` nothing reads the
     // vault it fills; the thread is there for `Ping` and `Reboot`.
@@ -766,7 +767,7 @@ fn main() -> Result<(), EspError> {
     let power = BoardPowerControl;
     // A sleep test on a desk would otherwise be vetoed by a bonded host.
     let ble = optional.ble && !(cfg!(feature = "sleep-test") && option_env!("BHK_SLEEP_TEST_NO_BLE").is_some());
-    let mut platform = BoardPlatform::new(display, input, storage, vault_storage, power, Arc::clone(&fido), ble);
+    let mut platform = BoardPlatform::new(display, input, storage, vault_storage, power, Arc::clone(&fido), ble, bluetooth.enabled);
     mem_report::stage("BLE");
 
     // After the RX thread, which must exist whatever happens here. NFC and the
@@ -848,6 +849,7 @@ fn main() -> Result<(), EspError> {
     // comment) -- this is the one-time boot seed; `run` reads/persists it
     // live from here on (see that module's doc comment).
     app.set_idle_power(idle_power);
+    app.set_bluetooth(bluetooth);
     // Serial commands can press buttons or answer FIDO prompts in this build:
     // say so on every screen.
     #[cfg(feature = "fido-test-approve")]

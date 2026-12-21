@@ -1,8 +1,8 @@
 //! `SettingsView`: the Settings screen's content widget (bead
 //! `ai-bitwarden-hw-key-gty.15`, Uma's design) — a "Screen sleep" toggle
 //! row, a "Clear all items" destructive-action row, a "Security key" row
-//! (see `crate::security_view`), a "PIN cache" row (press for the next choice)
-//! and a "Battery" row, rendered via the
+//! (see `crate::security_view`), a "PIN cache" row (press for the next choice),
+//! a "Bluetooth" toggle and a "Battery" row, rendered via the
 //! chip-less [`MenuList`] vocabulary (bead `ai-bitwarden-hw-key-gty.13`),
 //! not `VerticalList`'s two-line credential-row style.
 //!
@@ -33,6 +33,7 @@ use embedded_graphics::prelude::Size;
 use embedded_graphics::primitives::Rectangle;
 
 use crate::battery::BatteryMonitor;
+use crate::bluetooth::BluetoothSetting;
 use crate::fido::{FidoError, FidoStatus, PinCache, PinRequest};
 use crate::input::NavIntent;
 use crate::power::IdlePowerSetting;
@@ -40,12 +41,22 @@ use crate::render::theme::palette;
 use crate::render::{Action, ChromeContribution, FocusEvent, FrameBuffer565, MenuItem, MenuList, Widget};
 
 const PIN_CACHE_ROW: usize = 3;
+const BLUETOOTH_ROW: usize = 4;
+
+/// What the "Bluetooth" row shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BluetoothState {
+    pub setting: BluetoothSetting,
+    /// The radio could not follow the setting; it will after a restart.
+    pub needs_restart: bool,
+}
 
 /// The Settings screen's content widget. See the module doc for the full
 /// design.
 pub struct SettingsView {
     idle_power: Rc<Cell<IdlePowerSetting>>,
     battery: Rc<Cell<BatteryMonitor>>,
+    bluetooth: Rc<Cell<BluetoothState>>,
     selected: Cell<usize>,
     /// The "PIN cache" setting, unknown until the security key has said.
     pin_cache: Option<PinCache>,
@@ -58,7 +69,7 @@ pub struct SettingsView {
 impl SettingsView {
     #[must_use]
     pub fn new(idle_power: Rc<Cell<IdlePowerSetting>>, on_activate_index: impl Fn(usize) -> Action + 'static) -> Self {
-        Self { idle_power, battery: Rc::default(), selected: Cell::new(0), pin_cache: None, pin_cache_failed: false, focused: Cell::new(false), on_activate_index: Rc::new(on_activate_index) }
+        Self { idle_power, battery: Rc::default(), bluetooth: Rc::default(), selected: Cell::new(0), pin_cache: None, pin_cache_failed: false, focused: Cell::new(false), on_activate_index: Rc::new(on_activate_index) }
     }
 
     /// Where the "Battery" row reads its level from.
@@ -68,7 +79,24 @@ impl SettingsView {
         self
     }
 
-    /// The five fixed rows, with the toggle row's trailing "On"/"Off"
+    /// Where the "Bluetooth" row reads its state from.
+    #[must_use]
+    pub fn with_bluetooth(mut self, bluetooth: Rc<Cell<BluetoothState>>) -> Self {
+        self.bluetooth = bluetooth;
+        self
+    }
+
+    fn bluetooth_item(&self) -> MenuItem {
+        let state = self.bluetooth.get();
+        let item = MenuItem::new("Bluetooth");
+        match (state.needs_restart, state.setting.enabled) {
+            (true, _) => item.with_trailing_label("After restart", palette::STATUS_WARNING),
+            (false, true) => item.with_trailing_label("On", palette::BRAND_BRIGHT),
+            (false, false) => item.with_trailing_label("Off", palette::TEXT_SECONDARY),
+        }
+    }
+
+    /// The six fixed rows, with the toggle row's trailing "On"/"Off"
     /// label resolved live from `self.idle_power` on every call — never
     /// cached, for the same reason `HomeMenu::vault_sublabel` reads its
     /// store live (see the module doc).
@@ -85,6 +113,7 @@ impl SettingsView {
             MenuItem::new("Clear all items"),
             MenuItem::new("Security key"),
             self.pin_cache_item(),
+            self.bluetooth_item(),
             match self.battery.get().latest() {
                 Some(r) => MenuItem::new("Battery").with_trailing_label(format!("{}%", r.percent), palette::TEXT_SECONDARY),
                 None => MenuItem::new("Battery"),
@@ -177,7 +206,7 @@ impl Widget for SettingsView {
     /// fixed Settings rows.
     fn chrome_contribution(&self) -> Option<ChromeContribution> {
         let hint = match self.selected.get() {
-            0 | PIN_CACHE_ROW => "Rotate to move - Press to toggle - Hold: back",
+            0 | PIN_CACHE_ROW | BLUETOOTH_ROW => "Rotate to move - Press to toggle - Hold: back",
             _ => "Rotate to move - Press to open - Hold: back",
         };
         Some(ChromeContribution { hint: Some(hint.to_string()), ..Default::default() })
@@ -199,7 +228,7 @@ mod tests {
     }
 
     #[test]
-    fn next_and_prev_move_selection_and_clamp_across_the_five_fixed_rows() {
+    fn next_and_prev_move_selection_and_clamp_across_the_six_fixed_rows() {
         let mut settings = view(true, |_| Action::None);
         settings.on_intent(NavIntent::Prev); // clamp below zero
         assert_eq!(settings.selected.get(), 0);
@@ -209,8 +238,9 @@ mod tests {
         settings.on_intent(NavIntent::Next);
         settings.on_intent(NavIntent::Next);
         settings.on_intent(NavIntent::Next);
+        settings.on_intent(NavIntent::Next);
         settings.on_intent(NavIntent::Next); // clamp at the end
-        assert_eq!(settings.selected.get(), 4);
+        assert_eq!(settings.selected.get(), 5);
     }
 
     #[test]

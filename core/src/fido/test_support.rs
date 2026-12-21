@@ -280,14 +280,15 @@ impl Clock for TestClock {
 }
 
 #[derive(Default)]
-pub(crate) struct NullStorage;
+pub(crate) struct NullStorage(std::collections::HashMap<String, Vec<u8>>);
 
 impl Storage for NullStorage {
     type Error = Infallible;
-    fn get(&self, _key: &str) -> Option<Vec<u8>> {
-        None
+    fn get(&self, key: &str) -> Option<Vec<u8>> {
+        self.0.get(key).cloned()
     }
-    fn set(&mut self, _key: &str, _value: Vec<u8>) -> Result<(), Infallible> {
+    fn set(&mut self, key: &str, value: Vec<u8>) -> Result<(), Infallible> {
+        self.0.insert(key.to_owned(), value);
         Ok(())
     }
 }
@@ -332,7 +333,7 @@ impl<F: FidoLink> TestPlatform<F> {
             display: Display::default(),
             input: Input::default(),
             clock: TestClock::default(),
-            storage: NullStorage,
+            storage: NullStorage::default(),
             keyboard: NullKeyboard,
             power: NullPower::default(),
             fido,

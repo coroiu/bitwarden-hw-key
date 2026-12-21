@@ -406,6 +406,15 @@ pub trait KeyboardOutput {
     /// connected, else the BLE state (pairing/disconnected/unavailable).
     fn link_state(&self) -> HidLinkState;
 
+    /// Turns the Bluetooth radio on or off. Off: no advertising, any
+    /// connection is dropped and the BLE link reads `Unavailable`; bonds are
+    /// kept. Idempotent. `false` if the radio could not be brought to `on`
+    /// until a restart. Default: there is no radio to switch.
+    fn set_bluetooth(&mut self, on: bool) -> bool {
+        let _ = on;
+        true
+    }
+
     /// The transport a request enqueued now would be pinned to, `None` when
     /// there is no target. Default: BLE when `Connected` (single-transport
     /// implementations).

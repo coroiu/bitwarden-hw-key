@@ -50,7 +50,8 @@ use crate::render::theme::palette;
 use crate::render::screen::union;
 use crate::render::{Action, ConfirmView, FrameBuffer565, MenuItem, MessageView, Navigator, Redraw, Screen};
 use crate::security_view::security_screen;
-use crate::settings_view::SettingsView;
+use crate::bluetooth::BluetoothSetting;
+use crate::settings_view::{BluetoothState, SettingsView};
 use crate::battery::{BatteryMonitor, BatteryReading};
 use crate::battery_view::BatteryView;
 use crate::sync_source::SyncSource;
@@ -67,6 +68,8 @@ struct SettingsHandles {
     passkeys: Rc<RefCell<Passkeys>>,
     button_held: Rc<Cell<Option<bool>>>,
     battery: Rc<Cell<BatteryMonitor>>,
+    bluetooth: Rc<Cell<BluetoothState>>,
+    bluetooth_dirty: Rc<Cell<bool>>,
 }
 
 /// Builds the app root screen: a [`HomeMenu`] with four fixed rows — Vault
@@ -111,15 +114,17 @@ fn home_screen(link_state: Rc<Cell<KeyboardIndicator>>, handles: SettingsHandles
 }
 
 /// Builds the Settings screen (bead `ai-bitwarden-hw-key-gty.15`, Uma's
-/// design): a [`SettingsView`] with five fixed rows — "Screen sleep" (index
+/// design): a [`SettingsView`] with six fixed rows — "Screen sleep" (index
 /// 0, a live toggle), "Clear all items" (index 1, a destructive action
 /// pushing [`confirm_clear_screen`]) and "Security key" (index 2, see
 /// `crate::security_view`), "PIN cache" (index 3, handled by the view itself)
-/// and "Battery" (index 4, see [`BatteryView`]).
+/// "Bluetooth" (index 4, a toggle) and "Battery" (index 5, see
+/// [`BatteryView`]).
 /// Reached from [`home_screen`]'s
 /// Settings row, replacing the old stub [`placeholder_screen`].
 fn settings_screen(handles: SettingsHandles) -> Screen {
-    let SettingsHandles { store, idle_power, settings_dirty, vault_clear_requested, passkeys, button_held, battery } = handles;
+    let SettingsHandles { store, idle_power, settings_dirty, vault_clear_requested, passkeys, button_held, battery, bluetooth, bluetooth_dirty } = handles;
+    let bluetooth_for_view = Rc::clone(&bluetooth);
     let battery_for_view = Rc::clone(&battery);
     let idle_power_for_view = Rc::clone(&idle_power);
     let settings = SettingsView::new(idle_power_for_view, move |index| match index {
@@ -148,18 +153,28 @@ fn settings_screen(handles: SettingsHandles) -> Screen {
             Action::PushView(Box::new(move || security_screen(&passkeys, button_held)))
         }
         // Row 3, "PIN cache", is the widget's own: it needs the security key.
+        // "Bluetooth": `crate::run::run` persists it and switches the radio.
         4 => {
+            let mut state = bluetooth.get();
+            state.setting.enabled = !state.setting.enabled;
+            state.needs_restart = false;
+            bluetooth.set(state);
+            bluetooth_dirty.set(true);
+            Action::None
+        }
+        5 => {
             let battery = Rc::clone(&battery);
             Action::PushView(Box::new(move || {
                 Screen::new("Battery", vec![Box::new(BatteryView::new(battery))]).with_hint("Hold: back")
             }))
         }
-        // Unreachable in practice: `SettingsView` always has exactly five
+        // Unreachable in practice: `SettingsView` always has exactly six
         // fixed rows -- see `home_screen`'s identical `_ => Action::None`
         // choice above.
         _ => Action::None,
     })
-    .with_battery(battery_for_view);
+    .with_battery(battery_for_view)
+    .with_bluetooth(bluetooth_for_view);
     Screen::new("Settings", vec![Box::new(settings)]).with_hint("Rotate to move - Press to select - Hold: back")
 }
 
@@ -334,6 +349,10 @@ pub struct App {
     /// a direct call for the same reason `settings_dirty` is: core
     /// widgets are platform-free and can't reach `Storage` themselves.
     vault_clear_requested: Rc<Cell<bool>>,
+    /// The "Bluetooth" setting, shared with the Settings screen.
+    bluetooth: Rc<Cell<BluetoothState>>,
+    /// The setting changed and is not yet saved or applied.
+    bluetooth_dirty: Rc<Cell<bool>>,
     /// The security key's passkeys, shared with the screens that show them.
     passkeys: Rc<RefCell<Passkeys>>,
     /// Whether the select button is down, for hold-to-confirm screens.
@@ -397,6 +416,8 @@ impl App {
         let settings_dirty = Rc::new(Cell::new(false));
         let vault_clear_requested = Rc::new(Cell::new(false));
 
+        let bluetooth = Rc::new(Cell::new(BluetoothState::default()));
+        let bluetooth_dirty = Rc::new(Cell::new(false));
         let passkeys = Rc::new(RefCell::new(Passkeys::default()));
         let button_held = Rc::new(Cell::new(None));
         let battery = Rc::new(Cell::new(BatteryMonitor::default()));
@@ -409,6 +430,8 @@ impl App {
             passkeys: Rc::clone(&passkeys),
             button_held: Rc::clone(&button_held),
             battery: Rc::clone(&battery),
+            bluetooth: Rc::clone(&bluetooth),
+            bluetooth_dirty: Rc::clone(&bluetooth_dirty),
         };
         let navigator = Navigator::new(home_screen(Rc::clone(&link_state), handles));
         Self {
@@ -417,6 +440,8 @@ impl App {
             idle_power,
             settings_dirty,
             vault_clear_requested,
+            bluetooth,
+            bluetooth_dirty,
             passkeys,
             button_held,
             battery,
@@ -538,6 +563,38 @@ impl App {
     /// rather than replaying an old change.
     pub fn take_settings_dirty(&mut self) -> bool {
         self.settings_dirty.take()
+    }
+
+    #[must_use]
+    pub fn bluetooth(&self) -> BluetoothSetting {
+        self.bluetooth.get().setting
+    }
+
+    /// Seeds the setting with what was loaded at boot; nothing to save.
+    pub fn set_bluetooth(&mut self, setting: BluetoothSetting) {
+        self.bluetooth.set(BluetoothState { setting, needs_restart: false });
+        self.dirty = true;
+    }
+
+    /// Back to the default, for a factory reset.
+    pub(crate) fn reset_bluetooth(&mut self) {
+        self.set_bluetooth(BluetoothSetting::default());
+        self.bluetooth_dirty.set(true);
+    }
+
+    /// Whether the setting changed since the last call.
+    pub fn take_bluetooth_dirty(&mut self) -> bool {
+        self.bluetooth_dirty.take()
+    }
+
+    /// Records whether the radio followed the setting.
+    pub(crate) fn set_bluetooth_applied(&mut self, applied: bool) {
+        let mut state = self.bluetooth.get();
+        if state.needs_restart == applied {
+            state.needs_restart = !applied;
+            self.bluetooth.set(state);
+            self.dirty = true;
+        }
     }
 
     /// Drains and returns whether the Settings screen's "Clear all items"
@@ -887,9 +944,9 @@ mod tests {
     fn voltage_alone_redraws_the_battery_screen() {
         let mut app = App::new(320, 170, Vec::new());
         app.set_battery(battery_reading(1, 50, 3840), false);
-        // Home -> Settings (row 3) -> Battery (row 4).
+        // Home -> Settings (row 3) -> Battery (row 5).
         app.handle_input(vec![NavIntent::Next, NavIntent::Next, NavIntent::Next, NavIntent::Activate]);
-        app.handle_input(vec![NavIntent::NextN(4), NavIntent::Activate]);
+        app.handle_input(vec![NavIntent::NextN(5), NavIntent::Activate]);
         app.render();
         app.set_battery(battery_reading(2, 50, 3840), false);
         assert!(!app.dirty(), "a new sample with the same figures");

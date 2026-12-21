@@ -39,10 +39,12 @@
 //! the orchestrator + Andreas do together.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bhk_core::platform::{HidLinkState, KeyboardOutput, OutputRequest, OutputRequestBody, OutputStep};
+use esp_idf_svc::sys;
 use esp32_nimble::{
     enums::{AuthReq, SecurityIOCap},
     hid::*,
@@ -142,41 +144,76 @@ const INTER_STEP_DELAY: Duration = Duration::from_millis(50);
 /// and `usb-link-echo`'s own "sleep between polls" pattern in `main.rs`.
 const QUEUE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
+/// Least free internal RAM to bring the radio back up at runtime: `NimBLE`'s
+/// init hangs, rather than fails, when the controller cannot allocate. About
+/// 90K is free with the radio up, and more with it down.
+const RADIO_MIN_FREE_INTERNAL: usize = 64 * 1024;
+
+/// How long to wait for a dropped connection to close before the stack goes
+/// down (which closes it anyway).
+const DISCONNECT_WAIT: Duration = Duration::from_secs(1);
+
+/// The input characteristics of the running stack.
+struct Radio {
+    input_report: Arc<NimbleMutex<BLECharacteristic>>,
+    boot_input: Arc<NimbleMutex<BLECharacteristic>>,
+}
+
+/// What the typing worker shares with the render thread.
+#[derive(Default)]
+struct Shared {
+    queue: Mutex<VecDeque<OutputRequest>>,
+    /// `None` while the radio is down. Held while a report is sent, so the
+    /// stack is never torn down under a notify.
+    radio: Mutex<Option<Radio>>,
+    /// Counts teardowns: a request never carries over to a restarted radio.
+    generation: AtomicU32,
+}
+
 /// The real BLE HID keyboard actuator. `type_text` only pushes onto a
-/// shared, bounded queue (`Arc<Mutex<VecDeque<OutputRequest>>>`) and
-/// returns immediately; a dedicated typing-worker thread (spawned by
-/// [`BleHidKeyboard::new`]) drains it and writes HID reports over BLE.
+/// shared, bounded queue and returns immediately; a dedicated typing-worker
+/// thread drains it and writes HID reports over BLE.
+///
+/// Off means the `NimBLE` host and the controller are deinitialized, not just
+/// not advertising. Bonds live in NVS and survive.
 pub struct BleHidKeyboard {
-    queue: Arc<Mutex<VecDeque<OutputRequest>>>,
-    /// False for [`BleHidKeyboard::off`]: `NimBLE` must then not be touched,
-    /// as `BLEDevice::take` initializes it.
+    shared: Arc<Shared>,
+    /// False for a boot that sits out BLE (safe mode): `NimBLE` must then not
+    /// be touched, whatever the setting says.
+    allowed: bool,
+    /// The stack is running.
     on: bool,
+    worker_started: bool,
 }
 
 impl BleHidKeyboard {
-    /// A keyboard that is never connected, for a boot without BLE.
-    #[must_use]
-    pub fn off() -> Self {
-        Self { queue: Arc::default(), on: false }
-    }
-
-    /// Initializes `NimBLE` security + the HID-over-GATT service set, starts
-    /// advertising, and spawns the typing-worker thread.
+    /// Brings the radio up if `allowed` and `on`; see
+    /// [`KeyboardOutput::set_bluetooth`] for later changes.
     ///
     /// # Errors
     ///
     /// Returns [`BLEError`] if any `NimBLE` GATT/advertising call fails
     /// (e.g. `BLEAdvertisementData` construction or `start()`).
+    pub fn new(allowed: bool, on: bool) -> Result<Self, BLEError> {
+        let mut keyboard = Self { shared: Arc::default(), allowed, on: false, worker_started: false };
+        if allowed && on {
+            keyboard.start()?;
+        }
+        Ok(keyboard)
+    }
+
+    /// Initializes `NimBLE` security + the HID-over-GATT service set, starts
+    /// advertising, and spawns the typing-worker thread the first time.
     ///
     /// # Panics
     ///
     /// Panics if the typing-worker thread fails to spawn (an
     /// `std::thread::Builder::spawn` failure here means the OS/FreeRTOS
-    /// couldn't allocate the thread's stack at all — not a recoverable
-    /// runtime condition, mirroring `main.rs`'s own
-    /// `.expect("failed to spawn the serial-sync RX thread")` for the
-    /// same class of failure).
-    pub fn new() -> Result<Self, BLEError> {
+    /// couldn't allocate the thread's stack at all).
+    fn start(&mut self) -> Result<(), BLEError> {
+        // A no-op on the first start, where `take` below initializes; needed
+        // after a `deinit`, where `take` does not.
+        BLEDevice::init();
         let device = BLEDevice::take();
         // "Just Works" pairing + bonding — see this module's doc comment
         // for why this is the deliberately minimal security config for
@@ -221,27 +258,57 @@ impl BleHidKeyboard {
         )?;
         advertising.lock().start()?;
 
-        let queue: Arc<Mutex<VecDeque<OutputRequest>>> = Arc::new(Mutex::new(VecDeque::new()));
+        *self.shared.radio.lock().unwrap_or_else(PoisonError::into_inner) = Some(Radio { input_report, boot_input });
+        if !self.worker_started {
+            let shared = Arc::clone(&self.shared);
+            std::thread::Builder::new()
+                .name("ble-hid-typing".into())
+                .stack_size(16 * 1024)
+                .spawn(move || typing_worker_loop(&shared))
+                .expect("failed to spawn the BLE HID typing-worker thread");
+            self.worker_started = true;
+        }
+        self.on = true;
+        Ok(())
+    }
 
-        let worker_queue = Arc::clone(&queue);
-        std::thread::Builder::new()
-            .name("ble-hid-typing".into())
-            .stack_size(16 * 1024)
-            .spawn(move || typing_worker_loop(worker_queue, input_report, boot_input))
-            .expect("failed to spawn the BLE HID typing-worker thread");
+    /// Drops any connection, stops advertising and deinitializes the host and
+    /// the controller. `false` if the stack would not stop.
+    fn stop(&mut self) -> bool {
+        self.shared.generation.fetch_add(1, Ordering::SeqCst);
+        *self.shared.radio.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner).clear();
 
-        Ok(Self { queue, on: true })
+        let device = BLEDevice::take();
+        let server = device.get_server();
+        // Else the disconnect below starts advertising again.
+        server.advertise_on_disconnect(false);
+        if let Err(e) = device.get_advertising().lock().stop() {
+            log::debug!("bluetooth off: advertising was not running: {e:?}");
+        }
+        let connections: Vec<u16> = server.connections().map(|c| c.conn_handle()).collect();
+        for connection in connections {
+            if let Err(e) = server.disconnect(connection) {
+                log::warn!("bluetooth off: disconnect failed: {e:?}");
+            }
+        }
+        let started = Instant::now();
+        while server.connected_count() > 0 && started.elapsed() < DISCONNECT_WAIT {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if let Err(e) = BLEDevice::deinit_full() {
+            log::error!("bluetooth off: the BLE stack did not stop: {e}");
+            return false;
+        }
+        self.on = false;
+        log::info!("bluetooth off");
+        super::mem_report::stage("bluetooth off");
+        true
     }
 }
 
-/// `true` if a BLE central is currently connected. Calls
-/// `BLEDevice::take().get_server()` fresh rather than caching a
-/// `&'static mut BLEServer` field — `esp32-nimble` itself does the same
-/// thing internally (e.g. `BLEServer::handle_gap_event`,
-/// `BLECharacteristic::send_value`) since `get_server()` always resolves
-/// to the same lazily-initialized static singleton
-/// (`Lazy::force_mut(&mut BLE_SERVER)`), so this is calling the crate's
-/// own sanctioned access pattern, not inventing a new one.
+/// `true` if a BLE central is currently connected. Only call with the stack
+/// running: `take` initializes it on first use.
 fn ble_connected() -> bool {
     BLEDevice::take().get_server().connected_count() > 0
 }
@@ -262,7 +329,7 @@ impl KeyboardOutput for BleHidKeyboard {
             return false;
         }
 
-        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut queue = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
         if queue.len() >= QUEUE_CAPACITY {
             log::warn!("BleHidKeyboard::type_text: rejecting {request:?}, outbound queue full ({QUEUE_CAPACITY})");
             return false;
@@ -272,15 +339,49 @@ impl KeyboardOutput for BleHidKeyboard {
     }
 
     fn link_state(&self) -> HidLinkState {
-        if self.on && ble_connected() {
+        if !self.on {
+            HidLinkState::Unavailable
+        } else if ble_connected() {
             HidLinkState::Connected
         } else {
             HidLinkState::Disconnected
         }
     }
+
+    fn set_bluetooth(&mut self, on: bool) -> bool {
+        if on == self.on {
+            return true;
+        }
+        if !on {
+            return self.stop();
+        }
+        if !self.allowed {
+            log::warn!("bluetooth on: this boot sits out BLE");
+            return false;
+        }
+        // SAFETY: reads a heap statistic.
+        let free = unsafe { sys::heap_caps_get_free_size(sys::MALLOC_CAP_INTERNAL) };
+        if free < RADIO_MIN_FREE_INTERNAL {
+            log::error!("bluetooth on: only {free} bytes of internal RAM free, on at the next boot");
+            return false;
+        }
+        match self.start() {
+            Ok(()) => {
+                log::info!("bluetooth on");
+                super::mem_report::stage("bluetooth on");
+                true
+            }
+            Err(e) => {
+                log::error!("bluetooth on failed: {e:?}");
+                // `stop` leaves `on` false either way.
+                self.stop();
+                false
+            }
+        }
+    }
 }
 
-/// The typing-worker thread body (spawned by [`BleHidKeyboard::new`]):
+/// The typing-worker thread body (spawned by the first radio start):
 /// drains `queue`, resolves each request into its ordered
 /// [`OutputStep`]s (a plain `TypeText` is one `Type` step; a `Sequence`,
 /// e.g. Autofill's bead `ai-bitwarden-hw-key-gty.13`
@@ -297,21 +398,17 @@ impl KeyboardOutput for BleHidKeyboard {
 /// would stall every other frame's input polling and rendering if it ran
 /// on the main task instead.
 ///
-/// `queue`/`input_report`/`boot_input` are locked only around the actual
+/// The queue and the radio are locked only around the actual
 /// pop/write calls, never across `hid_keymap::text_to_reports` or the
 /// inter-report/inter-step sleeps — keeping lock scope minimal so
 /// `type_text` (called from the render-loop thread) is never kept waiting
 /// on this thread's sleep.
-fn typing_worker_loop(
-    queue: Arc<Mutex<VecDeque<OutputRequest>>>,
-    input_report: Arc<NimbleMutex<BLECharacteristic>>,
-    boot_input: Arc<NimbleMutex<BLECharacteristic>>,
-) -> ! {
+fn typing_worker_loop(shared: &Shared) -> ! {
     super::mem_report::register_thread("ble-hid-typing");
     loop {
-        let next = {
-            let mut guard = queue.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.pop_front()
+        let (next, generation) = {
+            let mut guard = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            (guard.pop_front(), shared.generation.load(Ordering::SeqCst))
         };
 
         let Some(request) = next else {
@@ -323,7 +420,8 @@ fn typing_worker_loop(
         // time check and this drain (e.g. a queued-but-not-yet-typed
         // request from just before a disconnect) -- drop rather than type
         // into whatever host connects next.
-        if !ble_connected() {
+        let ready = shared.radio.lock().unwrap_or_else(PoisonError::into_inner).is_some() && ble_connected();
+        if !ready {
             log::warn!("ble-hid-typing: dropping queued {request:?}, no host connected");
             continue;
         }
@@ -338,7 +436,7 @@ fn typing_worker_loop(
         // time, drop promptly" plaintext-lifetime rule the single-
         // `TypeText` predecessor of this loop already followed.
 
-        for (index, step) in steps.into_iter().enumerate() {
+        'steps: for (index, step) in steps.into_iter().enumerate() {
             // A control key (`Key(Tab)`/`Key(Enter)`) is itself just
             // another `hid_keymap::text_to_reports` input -- that table
             // already maps `'\t'`/`'\n'` to the Tab/Enter usage IDs (see
@@ -363,7 +461,13 @@ fn typing_worker_loop(
             }
 
             for report in result.reports {
-                send_report(&input_report, &boot_input, &report);
+                {
+                    let radio = shared.radio.lock().unwrap_or_else(PoisonError::into_inner);
+                    let Some(radio) = radio.as_ref().filter(|_| shared.generation.load(Ordering::SeqCst) == generation) else {
+                        break 'steps;
+                    };
+                    send_report(&radio.input_report, &radio.boot_input, &report);
+                }
                 std::thread::sleep(INTER_REPORT_DELAY);
             }
         }
@@ -371,7 +475,7 @@ fn typing_worker_loop(
 }
 
 /// Writes one HID report to both the report-mode and boot-mode input
-/// characteristics (see [`BleHidKeyboard::new`]'s doc comment on why
+/// characteristics (see [`BleHidKeyboard::start`]'s comments on why
 /// writing to both is safe) and notifies whichever connections are
 /// subscribed.
 fn send_report(input_report: &Arc<NimbleMutex<BLECharacteristic>>, boot_input: &Arc<NimbleMutex<BLECharacteristic>>, report: &HidReport) {
