@@ -663,6 +663,8 @@ pub fn run<P: Platform, S: SyncSource>(
             transport: transport.unwrap_or(crate::platform::OutputTransport::Ble),
         });
 
+        app.set_battery(platform.battery(), power_state == PowerState::Asleep);
+
         // Bead ai-bitwarden-hw-key-gty.15: live-gate this iteration's
         // idle/deep-sleep policy constants on the Settings screen's
         // "Screen sleep" toggle -- see this function's doc comment

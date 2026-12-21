@@ -186,8 +186,10 @@ pub struct BoardPeripherals {
     pub encoder_button: Gpio0,
     /// The extra (side) button, [`USER_KEY_PIN`].
     pub user_key: Gpio6,
-    /// PN532 NFC controller on I2C0 (`BOARD_PN532_*` in `utilities.h`). The
-    /// bus is shared with the BQ27220 and BQ25896.
+    /// I2C0: the BQ27220, the BQ25896 and the PN532.
+    pub i2c: I2cPeripherals,
+    /// The PN532 NFC controller's own lines (`BOARD_PN532_*` in
+    /// `utilities.h`).
     #[cfg(feature = "nfc")]
     pub nfc: NfcPeripherals,
     /// The ESP32-S3's dedicated USB-Serial-JTAG peripheral, for
@@ -225,12 +227,16 @@ pub fn disable_stale_interrupts() {
     unsafe { esp_idf_svc::sys::gpio_intr_disable(17) };
 }
 
-/// I2C0 (SDA 8, SCL 18) plus the PN532's reset (45) and IRQ (17) lines.
-#[cfg(feature = "nfc")]
-pub struct NfcPeripherals {
+/// I2C0, SDA 8 and SCL 18 (`BOARD_I2C_*` in `utilities.h`).
+pub struct I2cPeripherals {
     pub i2c: esp_idf_hal::i2c::I2C0,
     pub sda: esp_idf_hal::gpio::Gpio8,
     pub scl: esp_idf_hal::gpio::Gpio18,
+}
+
+/// The PN532's reset (45) and IRQ (17) lines.
+#[cfg(feature = "nfc")]
+pub struct NfcPeripherals {
     pub reset: esp_idf_hal::gpio::Gpio45,
     pub irq: esp_idf_hal::gpio::Gpio17,
 }
@@ -259,11 +265,13 @@ impl BoardPeripherals {
             encoder_pin_b: p.pins.gpio5,
             encoder_button: p.pins.gpio0,
             user_key: p.pins.gpio6,
-            #[cfg(feature = "nfc")]
-            nfc: NfcPeripherals {
+            i2c: I2cPeripherals {
                 i2c: p.i2c0,
                 sda: p.pins.gpio8,
                 scl: p.pins.gpio18,
+            },
+            #[cfg(feature = "nfc")]
+            nfc: NfcPeripherals {
                 reset: p.pins.gpio45,
                 irq: p.pins.gpio17,
             },

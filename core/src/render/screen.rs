@@ -17,6 +17,7 @@ use embedded_graphics::{
 use u8g2_fonts::types::{FontColor, HorizontalAlignment, VerticalPosition};
 use u8g2_fonts::FontRenderer;
 
+use crate::battery::BatteryIndicator;
 use crate::fido::{FidoError, FidoStatus, PendingPrompt};
 use crate::input::NavIntent;
 use crate::platform::{HidLinkState, KeyboardIndicator, OutputTransport};
@@ -155,6 +156,79 @@ fn draw_usb_glyph(right_cursor: i32, title_mid_y: i32, target: &mut FrameBuffer5
         }
     }
     left - TITLE_ELEMENT_GAP
+}
+
+/// At or below this level, on battery, the indicator turns red.
+const BATTERY_LOW_PERCENT: u8 = 15;
+/// Battery body, without the terminal nub.
+const BATTERY_WIDTH: i32 = 18;
+const BATTERY_HEIGHT: i32 = 10;
+/// The bolt beside the battery while on external power.
+const BOLT_ROWS: [&str; 9] = ["...##", "..##.", ".##..", "#####", "#####", "..##.", ".##..", "##...", "#...."];
+
+/// Draws the battery indicator ending at `right_cursor` (percentage, a bolt
+/// on external power, then the cell) and returns the next cursor. The bolt is
+/// green while charging and grey when powered but not charging.
+fn draw_battery(
+    battery: BatteryIndicator,
+    right_cursor: i32,
+    title_mid_y: i32,
+    target: &mut FrameBuffer565,
+) -> Result<i32, Infallible> {
+    let low = !battery.external_power && battery.percent <= BATTERY_LOW_PERCENT;
+    let level_color = if battery.charging {
+        palette::STATUS_SUCCESS
+    } else if low {
+        palette::STATUS_ERROR
+    } else {
+        palette::TEXT_PRIMARY
+    };
+    let outline_color = if low { palette::STATUS_ERROR } else { palette::TEXT_SECONDARY };
+
+    let left = right_cursor - BATTERY_WIDTH - 2;
+    let top = title_mid_y - BATTERY_HEIGHT / 2;
+    Rectangle::new(Point::new(left, top), Size::new(BATTERY_WIDTH as u32, BATTERY_HEIGHT as u32))
+        .into_styled(PrimitiveStyle::with_stroke(outline_color, 1))
+        .draw(target)?;
+    Rectangle::new(Point::new(left + BATTERY_WIDTH, top + 3), Size::new(2, BATTERY_HEIGHT as u32 - 6))
+        .into_styled(PrimitiveStyle::with_fill(outline_color))
+        .draw(target)?;
+    let inner = BATTERY_WIDTH - 4;
+    // Any charge at all shows as at least a sliver.
+    let filled = (i32::from(battery.percent.min(100)) * inner + 99) / 100;
+    if filled > 0 {
+        Rectangle::new(Point::new(left + 2, top + 2), Size::new(filled as u32, BATTERY_HEIGHT as u32 - 4))
+            .into_styled(PrimitiveStyle::with_fill(level_color))
+            .draw(target)?;
+    }
+
+    let mut cursor = left - 3;
+    if battery.external_power {
+        let color = if battery.charging { palette::STATUS_SUCCESS } else { palette::TEXT_SECONDARY };
+        cursor -= 5;
+        for (dy, row) in BOLT_ROWS.iter().enumerate() {
+            for (dx, ch) in row.bytes().enumerate() {
+                if ch == b'#' {
+                    Rectangle::new(Point::new(cursor + dx as i32, title_mid_y - 4 + dy as i32), Size::new(1, 1))
+                        .into_styled(PrimitiveStyle::with_fill(color))
+                        .draw(target)?;
+                }
+            }
+        }
+        cursor -= 3;
+    }
+
+    let text = format!("{}%", battery.percent);
+    let font = font::hint();
+    let _ = font.render_aligned(
+        text.as_str(),
+        Point::new(cursor, title_mid_y),
+        VerticalPosition::Center,
+        HorizontalAlignment::Right,
+        FontColor::Transparent(if low { palette::STATUS_ERROR } else { palette::TEXT_SECONDARY }),
+        target,
+    );
+    Ok(cursor - text_width(&font, &text) as i32 - TITLE_ELEMENT_GAP)
 }
 
 /// Drawn in the title bar of every screen of a build that lets the host
@@ -370,6 +444,10 @@ impl Screen {
         self.focused_index.map(|index| &mut self.widgets[index])
     }
 
+    pub(super) fn shows_battery_detail(&self) -> bool {
+        self.widgets.iter().any(|widget| widget.shows_battery_detail())
+    }
+
     pub(super) fn wants_fido_status(&self) -> bool {
         self.focused_index.is_some_and(|index| self.widgets[index].wants_fido_status())
     }
@@ -441,6 +519,7 @@ impl Screen {
         target: &mut FrameBuffer565,
         test_build: bool,
         safe_usb: bool,
+        battery: Option<BatteryIndicator>,
     ) -> Result<(), Infallible> {
         chrome.title.into_styled(PrimitiveStyle::with_fill(palette::SURFACE)).draw(target)?;
 
@@ -508,6 +587,10 @@ impl Screen {
                 OutputTransport::Usb if state == HidLinkState::Connected => draw_usb_glyph(right_cursor, title_mid_y, target),
                 _ => draw_ble_glyph(state, right_cursor, title_mid_y, target),
             };
+        }
+
+        if let Some(battery) = battery {
+            right_cursor = draw_battery(battery, right_cursor, title_mid_y, target)?;
         }
 
         let readout_font = font::title();
@@ -584,6 +667,29 @@ mod tests {
         Screen::new("Test", vec![Box::new(VerticalList::new(items))])
     }
 
+    fn title_bar_with(battery: Option<BatteryIndicator>) -> FrameBuffer565 {
+        let mut fb = FrameBuffer565::new(320, 170);
+        let chrome = super::super::chrome::compute_chrome(Size::new(320, 170));
+        Screen::new("Test", vec![]).render(&chrome, &mut fb, false, false, battery).unwrap();
+        fb
+    }
+
+    fn has(fb: &FrameBuffer565, color: Rgb565) -> bool {
+        fb.pixels().any(|p| p.0.x >= 200 && p.0.y < 15 && p.1 == color)
+    }
+
+    #[test]
+    fn battery_indicator_colours_follow_level_and_charging() {
+        let indicator = |percent, external_power, charging| Some(BatteryIndicator { percent, external_power, charging });
+        assert!(!has(&title_bar_with(None), palette::TEXT_SECONDARY));
+        let normal = title_bar_with(indicator(50, false, false));
+        assert!(has(&normal, palette::TEXT_PRIMARY) && !has(&normal, palette::STATUS_ERROR));
+        assert!(has(&title_bar_with(indicator(BATTERY_LOW_PERCENT, false, false)), palette::STATUS_ERROR));
+        let charging = title_bar_with(indicator(5, true, true));
+        assert!(has(&charging, palette::STATUS_SUCCESS) && !has(&charging, palette::STATUS_ERROR));
+        assert!(!has(&title_bar_with(indicator(100, true, false)), palette::STATUS_SUCCESS));
+    }
+
     #[test]
     fn initialize_focus_focuses_the_first_focusable_widget() {
         let mut screen = list_screen(3);
@@ -614,7 +720,7 @@ mod tests {
         screen.initialize_focus();
         let chrome = super::super::chrome::compute_chrome(Size::new(320, 170));
         let mut fb = FrameBuffer565::new(320, 170);
-        screen.render(&chrome, &mut fb, false, false).unwrap();
+        screen.render(&chrome, &mut fb, false, false, None).unwrap();
         // Title bar was filled with its background color.
         assert_eq!(fb.pixel(Point::new(0, 0)), palette::SURFACE);
     }
@@ -664,7 +770,7 @@ mod tests {
     fn any_pixel_near_the_right_title_edge(screen: &Screen, color: embedded_graphics::pixelcolor::Rgb565) -> bool {
         let chrome = super::super::chrome::compute_chrome(Size::new(320, 170));
         let mut fb = FrameBuffer565::new(320, 170);
-        screen.render(&chrome, &mut fb, false, false).unwrap();
+        screen.render(&chrome, &mut fb, false, false, None).unwrap();
         (300..320).any(|x| (0..super::super::chrome::TITLE_BAR_HEIGHT as i32).any(|y| fb.pixel(Point::new(x, y)) == color))
     }
 
@@ -700,7 +806,7 @@ mod tests {
         let chrome = super::super::chrome::compute_chrome(Size::new(320, 170));
         let render = |k| {
             let mut fb = FrameBuffer565::new(320, 170);
-            indicator_screen(Some(k)).render(&chrome, &mut fb, false, false).unwrap();
+            indicator_screen(Some(k)).render(&chrome, &mut fb, false, false, None).unwrap();
             fb
         };
         let usb = render(KeyboardIndicator::usb());
@@ -732,7 +838,7 @@ mod tests {
         let chrome = super::super::chrome::compute_chrome(Size::new(320, 170));
         let labelled = |safe_usb| {
             let mut fb = FrameBuffer565::new(320, 170);
-            list_screen(2).render(&chrome, &mut fb, false, safe_usb).unwrap();
+            list_screen(2).render(&chrome, &mut fb, false, safe_usb, None).unwrap();
             (0..320).any(|x| {
                 (0..super::super::chrome::TITLE_BAR_HEIGHT as i32)
                     .any(|y| fb.pixel(Point::new(x, y)) == palette::STATUS_WARNING)

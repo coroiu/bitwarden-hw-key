@@ -64,7 +64,7 @@ use emulator::desktop::{DesktopStorage, PushSyncSource, SyncServer};
 use emulator::fido::{self, EmulatorFido, FidoEndpoints};
 use emulator::platform::{
     FileStorage, HeadlessSurface, HostPlatform, HttpInput, MinifbSurface, RecordingPowerControl, SharedCapturingKeyboard,
-    SharedHeadlessSurface, WindowedInput,
+    SharedHeadlessSurface, SimulatedBattery, WindowedInput,
 };
 use minifb::{Window, WindowOptions};
 
@@ -146,6 +146,9 @@ fn main() {
     let keyboard = SharedCapturingKeyboard::new();
     server.set_typed_keyboard(keyboard.handle());
 
+    let battery = SimulatedBattery::new();
+    server.set_battery(battery.clone());
+
     let kv_storage = FileStorage::new_default().expect("Failed to open kv store");
     // Bead ai-bitwarden-hw-key-46o.1: the synced vault gets its own
     // large-capacity store, distinct from `kv_storage`'s settings
@@ -210,6 +213,7 @@ fn main() {
         println!("  POST /api/nfc/key - Press the extra button: Back, or NFC mode on the home menu (headless mode only)");
         println!("  POST /api/nfc/mode - Start NFC mode with {{\"pin\":...}}, or stop it with {{\"end\":true}} (--fido-test-approve only)");
         println!("  GET  /api/typed - JSON array of captured typed text (M2 output seam)");
+        println!("  POST /api/battery - Set the simulated battery (JSON percent, external_power, charging)");
         println!("  POST /api/shutdown - Shutdown emulator");
         println!("  POST /api/nfc/field - NFC field on or off");
         println!("  POST /api/nfc/apdu - One raw APDU, response raw");
@@ -251,7 +255,8 @@ fn main() {
         // ingredient.
         let surface_handle = surface.handle();
         let mut platform = HostPlatform::new(surface, HttpInput::new(input_queue).with_button(button).with_extra_key(extra_key), kv_storage, vault_storage, keyboard, power)
-            .with_fido(fido);
+            .with_fido(fido)
+            .with_battery(battery);
         run_headless(
             &mut platform,
             &mut app,
@@ -263,7 +268,7 @@ fn main() {
             deep_sleep_timeout,
         );
     } else {
-        run_windowed(&mut app, &mut sync_source, kv_storage, vault_storage, fido, &shutdown_signal, keyboard, power, idle_timeout, deep_sleep_timeout);
+        run_windowed(&mut app, &mut sync_source, kv_storage, vault_storage, fido, battery, &shutdown_signal, keyboard, power, idle_timeout, deep_sleep_timeout);
     }
 
     println!("Emulator closed.");
@@ -305,6 +310,7 @@ fn run_windowed(
     storage: FileStorage,
     vault_storage: FileStorage,
     fido: EmulatorFido,
+    battery: SimulatedBattery,
     shutdown_signal: &Arc<std::sync::atomic::AtomicBool>,
     keyboard: SharedCapturingKeyboard,
     power: RecordingPowerControl,
@@ -326,7 +332,7 @@ fn run_windowed(
 
     let display = MinifbSurface::new(Rc::clone(&window), WIDTH, HEIGHT, WINDOW_SCALE);
     let input = WindowedInput::new(Rc::clone(&window));
-    let mut platform = HostPlatform::new(display, input, storage, vault_storage, keyboard, power).with_fido(fido);
+    let mut platform = HostPlatform::new(display, input, storage, vault_storage, keyboard, power).with_fido(fido).with_battery(battery);
 
     println!("Emulator started!");
 

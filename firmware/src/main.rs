@@ -645,6 +645,19 @@ fn main() -> Result<(), EspError> {
     .expect("failed to initialize the ST7789 display");
     mem_report::stage("display");
 
+    // Every build and safe mode: the charger's default current is too high for
+    // the cell. The display has raised GPIO15 (peripheral power) by now.
+    let i2c = match board::i2c_bus::open(peripherals.i2c) {
+        Ok(bus) => {
+            let capped = board::battery::cap_charger(&bus);
+            Some((bus, capped))
+        }
+        Err(e) => {
+            log::error!("i2c: bus setup failed, charge current not capped, no NFC or battery: {e}");
+            None
+        }
+    };
+
     let input = RotaryEncoderInput::new(
         peripherals.encoder_pin_a,
         peripherals.encoder_pin_b,
@@ -757,11 +770,21 @@ fn main() -> Result<(), EspError> {
     let mut platform = BoardPlatform::new(display, input, storage, vault_storage, power, Arc::clone(&fido), optional.ble);
     mem_report::stage("BLE");
 
-    // After the RX thread, which must exist whatever happens here. The
-    // display has raised GPIO15 (peripheral power) by now.
-    #[cfg(feature = "nfc")]
-    if optional.nfc {
-        nfc_task::spawn(peripherals.nfc, Arc::clone(&fido));
+    // After the RX thread, which must exist whatever happens here. NFC and the
+    // battery reading sit out a crash loop together.
+    match i2c {
+        Some((bus, _)) if optional.nfc => {
+            #[cfg(feature = "nfc")]
+            nfc_task::spawn(Arc::clone(&bus), peripherals.nfc, Arc::clone(&fido));
+            let authenticator = Arc::clone(&fido);
+            // NFC mode waits for a tap: leave the bus to it. Never waits
+            // for the authenticator.
+            platform.set_battery(board::battery::spawn(bus, move || {
+                authenticator.try_lock().is_ok_and(|auth| !auth.is_nfc_mode(bhk_core::fido::now_ms()))
+            }));
+        }
+        Some((bus, false)) => board::battery::spawn_charger_keeper(bus),
+        _ => {}
     }
     mem_report::stage("NFC");
     // Spawned here, ahead of the vault load, though it idles until composite

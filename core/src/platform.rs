@@ -13,6 +13,7 @@
 //!
 //! See: .planning/decisions/2026-08-11-presentation-surface-run-mode-seam.md
 
+use crate::battery::BatteryReading;
 use crate::input::NavIntent;
 use std::time::Instant;
 
@@ -494,6 +495,13 @@ pub trait Platform {
 
     /// The security key (see [`crate::fido`]).
     fn fido(&mut self) -> &mut Self::Fido;
+
+    /// The newest battery sample, `None` on a platform without a battery or
+    /// before the first one. Called every frame, so it must not block on the
+    /// hardware: an implementation samples elsewhere and hands out its cache.
+    fn battery(&mut self) -> Option<BatteryReading> {
+        None
+    }
 }
 
 #[cfg(test)]
