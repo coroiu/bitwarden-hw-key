@@ -231,7 +231,7 @@ fn correct_pin_restores_retries_and_clears_the_cooldown() {
 }
 
 #[test]
-fn unlock_window_lasts_five_minutes_and_can_end_early() {
+fn unlock_window_lasts_five_minutes_by_default_and_can_end_early() {
     let (mut pin, mut store) = with_pin();
     pin.verify(&mut store, PIN, 1000).unwrap();
     assert!(pin.is_unlocked(1000));

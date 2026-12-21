@@ -29,6 +29,8 @@ pub(crate) struct FakeState {
     pub nfc_ends: u32,
     /// The PIN of every `start_nfc_mode` call.
     pub nfc_starts: Vec<String>,
+    /// Every `start_nfc_mode_unlocked` call.
+    pub nfc_unlocked_starts: u32,
     /// What `take_nfc_notice` hands out next.
     pub notice: Option<NfcNotice>,
     pub rng: Option<PinRng>,
@@ -109,6 +111,7 @@ impl FidoLink for FakeFido {
             }
             PinRequest::SetNfc(enabled) if outcome.is_ok() => self.set_nfc_enabled(*enabled),
             PinRequest::FactoryReset if outcome.is_ok() => self.factory_reset(),
+            PinRequest::SetPinCache(cache) if outcome.is_ok() => self.set_pin_cache(*cache),
             _ => outcome,
         }
     }
@@ -154,6 +157,13 @@ impl FidoLink for FakeFido {
         state.status.nfc_mode_remaining = Duration::from_millis(NFC_MODE_TIMEOUT_MS);
         Ok(())
     }
+    fn start_nfc_mode_unlocked(&mut self) -> Result<(), FidoError> {
+        let mut state = self.0.borrow_mut();
+        state.nfc_unlocked_starts += 1;
+        state.status.nfc_mode = true;
+        state.status.nfc_mode_remaining = Duration::from_millis(NFC_MODE_TIMEOUT_MS);
+        Ok(())
+    }
     fn end_nfc_mode(&mut self) {
         let mut state = self.0.borrow_mut();
         state.nfc_ends += 1;
@@ -169,6 +179,10 @@ impl FidoLink for FakeFido {
     }
     fn set_nfc_enabled(&mut self, enabled: bool) -> Result<(), FidoError> {
         self.0.borrow_mut().status.nfc_enabled = enabled;
+        Ok(())
+    }
+    fn set_pin_cache(&mut self, cache: PinCache) -> Result<(), FidoError> {
+        self.0.borrow_mut().status.pin_cache = cache;
         Ok(())
     }
     fn set_vault_passkeys(&mut self, items: &[VaultItem]) {
@@ -266,14 +280,15 @@ impl Clock for TestClock {
 }
 
 #[derive(Default)]
-pub(crate) struct NullStorage;
+pub(crate) struct NullStorage(std::collections::HashMap<String, Vec<u8>>);
 
 impl Storage for NullStorage {
     type Error = Infallible;
-    fn get(&self, _key: &str) -> Option<Vec<u8>> {
-        None
+    fn get(&self, key: &str) -> Option<Vec<u8>> {
+        self.0.get(key).cloned()
     }
-    fn set(&mut self, _key: &str, _value: Vec<u8>) -> Result<(), Infallible> {
+    fn set(&mut self, key: &str, value: Vec<u8>) -> Result<(), Infallible> {
+        self.0.insert(key.to_owned(), value);
         Ok(())
     }
 }
@@ -289,11 +304,15 @@ impl KeyboardOutput for NullKeyboard {
     }
 }
 
-pub(crate) struct NullPower;
+/// On external power unless a test says otherwise.
+#[derive(Default)]
+pub(crate) struct NullPower {
+    pub on_battery: bool,
+}
 
 impl PowerControl for NullPower {
     fn on_external_power(&self) -> bool {
-        true
+        !self.on_battery
     }
     fn enter_deep_sleep(&mut self) {}
 }
@@ -314,9 +333,9 @@ impl<F: FidoLink> TestPlatform<F> {
             display: Display::default(),
             input: Input::default(),
             clock: TestClock::default(),
-            storage: NullStorage,
+            storage: NullStorage::default(),
             keyboard: NullKeyboard,
-            power: NullPower,
+            power: NullPower::default(),
             fido,
         }
     }

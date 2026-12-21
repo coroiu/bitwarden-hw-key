@@ -117,7 +117,7 @@
 use std::time::{Duration, Instant};
 
 use crate::app::App;
-use crate::fido::{FidoLink, PendingPrompt, PromptAnswer};
+use crate::fido::{PinRequest, FidoLink, PendingPrompt, PromptAnswer};
 use crate::input::NavIntent;
 use crate::fido_request_view::{
     fido_request_screen, nfc_message_screen, nfc_mode_screen, InputGuard, NfcMessage,
@@ -309,11 +309,14 @@ impl NfcUi {
         self.message = None;
     }
 
-    /// The extra button on the home menu: ask for the PIN, or say why not.
+    /// The extra button on the home menu: start NFC mode if the PIN is
+    /// cached, else ask for the PIN, or say why not.
     fn start(&mut self, fido: &mut impl FidoLink, now: Instant) {
         let status = fido.status();
         if !status.nfc_enabled {
             self.post(NfcMessage::NfcOff, now);
+        } else if status.pin_set && status.pin_unlocked && fido.start_nfc_mode_unlocked().is_ok() {
+            self.clear();
         } else if !status.pin_set || fido.pin_rng().is_none() {
             self.post(NfcMessage::NoPin, now);
         } else {
@@ -400,6 +403,9 @@ pub(crate) fn serve_security_key(fido: &mut impl FidoLink, app: &mut App) -> boo
         }
         for request in requests {
             let result = fido.apply_pin(&request);
+            if matches!(request, PinRequest::FactoryReset) && result.is_ok() {
+                app.reset_bluetooth();
+            }
             app.deliver_fido_result(result.as_ref().map(|&()| ()));
         }
         for (prompt_id, answer) in answers {
@@ -561,6 +567,8 @@ pub fn run<P: Platform, S: SyncSource>(
     let mut nfc_ui = NfcUi::default();
 
     platform.fido().set_vault_passkeys(&app.vault_items());
+    let applied = platform.keyboard().set_bluetooth(app.bluetooth().enabled);
+    app.set_bluetooth_applied(applied);
 
     while should_continue() {
         let frame_start = platform.clock().now();
@@ -689,8 +697,8 @@ pub fn run<P: Platform, S: SyncSource>(
                         Err(error) => power_errors.on_err(&error),
                     }
                     power_state = PowerState::Asleep;
-                    // The PIN unlock window ends with the screen.
-                    platform.fido().lock_pin();
+                    // NFC mode ends with the screen; the PIN cache does not.
+                    platform.fido().end_nfc_mode();
                     app.sleep();
                 }
             }
@@ -708,6 +716,9 @@ pub fn run<P: Platform, S: SyncSource>(
                 } else if frame_start.saturating_duration_since(last_input) >= deep_sleep_timeout
                     && deep_sleep_vetoed_at.map_or(true, |at| frame_start.saturating_duration_since(at) >= DEEP_SLEEP_GRACE)
                 {
+                    // The PIN cache ends here, also if the platform turns
+                    // out not to sleep.
+                    platform.fido().lock_pin();
                     platform.power().enter_deep_sleep();
                     // It only returns if the platform did not sleep (a button
                     // is down): that counts as input.
@@ -765,6 +776,17 @@ pub fn run<P: Platform, S: SyncSource>(
             if let Err(error) = app.idle_power().save(platform.storage()) {
                 log::warn!("failed to persist idle-power setting to storage: {error:?}");
             }
+        }
+
+        // Saved before the radio is switched: a hang or crash in the switch
+        // then comes back up in the wanted state.
+        if app.take_bluetooth_dirty() {
+            let setting = app.bluetooth();
+            if let Err(error) = setting.save(platform.storage()) {
+                log::warn!("failed to persist the Bluetooth setting to storage: {error:?}");
+            }
+            let applied = platform.keyboard().set_bluetooth(setting.enabled);
+            app.set_bluetooth_applied(applied);
         }
 
         // Runs every iteration, asleep or not: a sync landing while
@@ -881,6 +903,7 @@ mod tests {
     fn no_fido() -> &'static mut NoFido {
         Box::leak(Box::new(NoFido))
     }
+    use crate::bluetooth::BluetoothSetting;
     use crate::power::IdlePowerSetting;
     use crate::input::NavIntent;
     use crate::platform::FrameBuffer565;
@@ -1002,16 +1025,22 @@ mod tests {
     struct RecordingKeyboard {
         calls: Rc<RefCell<Vec<crate::platform::OutputRequest>>>,
         accept: bool,
+        /// Every `set_bluetooth` call.
+        radio: Rc<RefCell<Vec<bool>>>,
     }
     impl RecordingKeyboard {
         fn new(accept: bool) -> Self {
-            Self { calls: Rc::new(RefCell::new(Vec::new())), accept }
+            Self { calls: Rc::new(RefCell::new(Vec::new())), accept, radio: Rc::default() }
         }
     }
     impl KeyboardOutput for RecordingKeyboard {
         fn type_text(&mut self, request: crate::platform::OutputRequest) -> bool {
             self.calls.borrow_mut().push(request);
             self.accept
+        }
+        fn set_bluetooth(&mut self, on: bool) -> bool {
+            self.radio.borrow_mut().push(on);
+            true
         }
         fn link_state(&self) -> crate::platform::HidLinkState {
             crate::platform::HidLinkState::Connected
@@ -1867,6 +1896,25 @@ mod tests {
         assert_eq!(power.deep_sleep_call_count(), 1, "eligible on every condition -- must fire, and exactly once");
     }
 
+    /// What the link reads with the "Bluetooth" setting off.
+    #[test]
+    fn deep_sleep_is_not_vetoed_by_an_unavailable_link() {
+        let deep_sleep_timeout = Duration::from_secs(600);
+        let (mut platform, clock, power) = power_test_platform(3, HidLinkState::Unavailable, false);
+        let mut app = App::new(320, 170, Vec::new());
+
+        let mut iterations = 0;
+        run(&mut platform, &mut app, &mut EmptySyncSource, Duration::ZERO, None, Some(deep_sleep_timeout), || {
+            iterations += 1;
+            if iterations == 2 {
+                clock.advance(deep_sleep_timeout + Duration::from_millis(1));
+            }
+            iterations <= 3
+        });
+
+        assert_eq!(power.deep_sleep_call_count(), 1);
+    }
+
     #[test]
     fn deep_sleep_never_fires_while_the_link_is_connected() {
         let deep_sleep_timeout = Duration::from_secs(600);
@@ -2266,6 +2314,37 @@ mod tests {
         assert_eq!(storage.set_calls.get(), 1, "exactly one save, for the one iteration that actually toggled the setting");
         let persisted = IdlePowerSetting::load(&storage);
         assert_eq!(persisted, IdlePowerSetting { enabled: false }, "the persisted setting must reflect the toggle");
+    }
+
+    #[test]
+    fn run_applies_the_bluetooth_setting_at_start_and_saves_and_applies_each_toggle() {
+        let storage = RecordingStorage::default();
+        let keyboard = RecordingKeyboard::new(true);
+        let radio = Rc::clone(&keyboard.radio);
+        let mut input = vec![
+            vec![NavIntent::Next; 3],   // Home -> Settings
+            vec![NavIntent::Activate], // push Settings
+            vec![NavIntent::Next; 4],   // -> Bluetooth
+        ];
+        input.push(vec![NavIntent::Activate]); // off
+        let mut platform = RecordingStoragePlatform {
+            display: StubDisplay { flush_count: Rc::new(RefCell::new(0)) },
+            input: QueuedInput(input),
+            clock: StubClock,
+            storage: storage.clone(),
+            keyboard,
+            power: RecordingPower::new(false),
+        };
+        let mut app = App::new(320, 170, Vec::new());
+        let mut iterations = 0;
+        run(&mut platform, &mut app, &mut EmptySyncSource, Duration::ZERO, None, None, || {
+            iterations += 1;
+            iterations <= 5
+        });
+
+        assert_eq!(*radio.borrow(), [true, false]);
+        assert!(!app.bluetooth().enabled);
+        assert_eq!(BluetoothSetting::load(&storage), BluetoothSetting { enabled: false });
     }
 
     #[test]

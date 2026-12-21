@@ -159,6 +159,9 @@ fn key_label(key: HidKey) -> &'static str {
 pub struct CapturingKeyboard {
     captured: Vec<TypedStep>,
     links: KeyboardLinks,
+    /// The "Bluetooth" setting is off: BLE reads unavailable whatever
+    /// `links` simulates.
+    bluetooth_off: bool,
     /// Requests cut short by a dropped link (`drop_after_reports`).
     aborted: usize,
 }
@@ -196,8 +199,16 @@ impl CapturingKeyboard {
         UsbKbdState { keyboard_present: true, mounted: self.links.usb_mounted, suspended: self.links.usb_suspended }
     }
 
+    fn ble_state(&self) -> HidLinkState {
+        if self.bluetooth_off {
+            HidLinkState::Unavailable
+        } else {
+            self.links.ble.into()
+        }
+    }
+
     fn chosen(&self) -> Option<OutputTransport> {
-        choose_transport(self.usb_state(), self.links.ble.into(), TypingTarget::Auto)
+        choose_transport(self.usb_state(), self.ble_state(), TypingTarget::Auto)
     }
 }
 
@@ -248,8 +259,13 @@ impl KeyboardOutput for CapturingKeyboard {
         if self.chosen().is_some() {
             HidLinkState::Connected
         } else {
-            self.links.ble.into()
+            self.ble_state()
         }
+    }
+
+    fn set_bluetooth(&mut self, on: bool) -> bool {
+        self.bluetooth_off = !on;
+        true
     }
 
     fn transport(&self) -> Option<OutputTransport> {
@@ -293,11 +309,28 @@ impl KeyboardOutput for SharedCapturingKeyboard {
     fn transport(&self) -> Option<OutputTransport> {
         self.0.lock().unwrap().transport()
     }
+
+    fn set_bluetooth(&mut self, on: bool) -> bool {
+        self.0.lock().unwrap().set_bluetooth(on)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bluetooth_off_leaves_only_usb() {
+        let mut keyboard = CapturingKeyboard::new();
+        keyboard.set_bluetooth(false);
+        assert_eq!(keyboard.link_state(), HidLinkState::Unavailable);
+        assert!(!keyboard.type_text(OutputRequest { body: OutputRequestBody::TypeText("x".to_string()) }));
+        keyboard.set_links(KeyboardLinks { usb_mounted: true, ..KeyboardLinks::default() });
+        assert_eq!(keyboard.transport(), Some(OutputTransport::Usb));
+        keyboard.set_links(KeyboardLinks::default());
+        keyboard.set_bluetooth(true);
+        assert_eq!(keyboard.link_state(), HidLinkState::Connected);
+    }
 
     #[test]
     fn type_text_always_accepts_and_reports_connected() {

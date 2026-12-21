@@ -58,7 +58,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bhk_core::{run, App, IdlePowerSetting, SyncSource};
+use bhk_core::{run, App, BluetoothSetting, IdlePowerSetting, SyncSource};
 use emulator::credentials::vault_item_to_credential;
 use emulator::desktop::{DesktopStorage, PushSyncSource, SyncServer};
 use emulator::fido::{self, EmulatorFido, FidoEndpoints};
@@ -180,6 +180,7 @@ fn main() {
     // Defaults to enabled (screensaver on, matching every build before this
     // setting existed) if never explicitly saved.
     let idle_power = IdlePowerSetting::load(&kv_storage);
+    let bluetooth = BluetoothSetting::load(&kv_storage);
     // Bead ai-bitwarden-hw-key-gty.15: these are `run`'s POLICY CONSTANTS
     // (the magnitude to use *if* the tier is enabled), not
     // `idle_power.idle_timeout()`/`.deep_sleep_timeout()` -- those bake in
@@ -233,6 +234,7 @@ fn main() {
     // sleep" row reflects it (and can toggle it) from the very first
     // frame -- see `App::set_idle_power`'s doc comment.
     app.set_idle_power(idle_power);
+    app.set_bluetooth(bluetooth);
     app.set_test_build(args.fido_test_approve);
 
     // The `PowerControl` capability, per `HostPlatform`'s doc comment: one

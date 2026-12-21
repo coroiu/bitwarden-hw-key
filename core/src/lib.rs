@@ -73,6 +73,7 @@
 pub mod app;
 pub mod battery;
 pub mod battery_view;
+pub mod bluetooth;
 pub mod charger;
 pub mod credential_detail_view;
 pub mod credential_list_view;
@@ -102,6 +103,7 @@ pub use credential_list_view::CredentialListView;
 pub use home_menu::HomeMenu;
 pub use fido::{FidoLink, NoFido};
 pub use input::NavIntent;
+pub use bluetooth::BluetoothSetting;
 pub use power::{IdlePowerSetting, DEFAULT_DEEP_SLEEP_TIMEOUT, DEFAULT_IDLE_TIMEOUT};
 pub use run::run;
 pub use settings_view::SettingsView;

@@ -1,6 +1,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use p256::ecdsa::VerifyingKey;
 
+use crate::pin::PinCache;
 use super::*;
 use crate::rng::tests::TestRng;
 use crate::test_client::{
@@ -515,7 +516,7 @@ fn nfc_mode_expires_ends_on_request_and_on_sleep() {
 }
 
 #[test]
-fn starting_nfc_mode_needs_the_right_pin_and_opens_no_unlock_window() {
+fn starting_nfc_mode_needs_the_right_pin_and_opens_the_unlock_window() {
     let mut auth = authenticator();
     assert!(matches!(
         auth.start_nfc_mode(PIN, 0),
@@ -526,15 +527,150 @@ fn starting_nfc_mode_needs_the_right_pin_and_opens_no_unlock_window() {
         auth.start_nfc_mode("9999", 0),
         Err(NfcModeError::Pin(PinError::Wrong { retries_left: 7 }))
     ));
+    assert!(matches!(
+        auth.start_nfc_mode_unlocked(1),
+        Err(NfcModeError::PinRequired)
+    ));
     assert!(!auth.is_nfc_mode(1));
 
     auth.start_nfc_mode(PIN, 2).unwrap();
     assert!(auth.is_nfc_mode(3));
-    assert!(!auth.pin().is_unlocked(3), "USB is not unlocked by it");
-    // An unlock window that was already open stays open.
-    auth.verify_pin(PIN, 4).unwrap();
-    auth.start_nfc_mode(PIN, 5).unwrap();
-    assert!(auth.pin().is_unlocked(6));
+    assert!(auth.pin().is_unlocked(3));
+}
+
+#[test]
+fn inside_the_window_nfc_mode_starts_without_the_pin_and_does_not_extend_it() {
+    let mut auth = authenticator();
+    auth.set_pin(PIN).unwrap();
+    auth.verify_pin(PIN, 0).unwrap();
+    let end = PinCache::default().window_ms();
+
+    auth.start_nfc_mode_unlocked(end - 1).unwrap();
+    assert!(!auth.pin().is_unlocked(end));
+    assert!(matches!(
+        auth.start_nfc_mode_unlocked(end),
+        Err(NfcModeError::PinRequired)
+    ));
+
+    auth.verify_pin(PIN, end).unwrap();
+    auth.set_nfc_enabled(false).unwrap();
+    assert!(matches!(
+        auth.start_nfc_mode_unlocked(end + 1),
+        Err(NfcModeError::NfcOff)
+    ));
+}
+
+#[test]
+fn nfc_mode_started_from_the_cache_ends_with_the_window() {
+    let mut auth = authenticator();
+    auth.set_pin(PIN).unwrap();
+    auth.verify_pin(PIN, 0).unwrap();
+    let end = PinCache::default().window_ms();
+
+    auth.start_nfc_mode_unlocked(end - 1_000).unwrap();
+    assert_eq!(auth.nfc_mode_remaining_ms(end - 1_000), 1_000);
+    assert!(auth.is_nfc_mode(end - 1));
+    assert!(!auth.is_nfc_mode(end));
+    assert_eq!(nfc(&mut auth, &registration(1).to_bytes(), end), NOT_APPROVED);
+
+    // With more of the window left than the mode lasts, the timeout holds.
+    auth.verify_pin(PIN, end).unwrap();
+    auth.start_nfc_mode_unlocked(end + 1).unwrap();
+    assert_eq!(auth.nfc_mode_remaining_ms(end + 1), NFC_MODE_TIMEOUT_MS);
+}
+
+#[test]
+fn a_failed_pin_verification_ends_nfc_mode() {
+    let mut auth = authenticator();
+    in_mode(&mut auth, 0);
+    assert!(auth.verify_pin("9999", 1).is_err());
+    assert!(!auth.is_nfc_mode(2));
+    assert_eq!(nfc(&mut auth, &registration(1).to_bytes(), 2), NOT_APPROVED);
+}
+
+#[test]
+fn a_wrong_current_pin_in_a_pin_change_ends_nfc_mode() {
+    let mut auth = authenticator();
+    in_mode(&mut auth, 0);
+    // A new PIN that is not one is refused before the current one is checked.
+    assert!(auth.change_pin(PIN, "x", 1).is_err());
+    assert!(auth.is_nfc_mode(2));
+    assert!(auth.change_pin("9999", "5678", 2).is_err());
+    assert!(!auth.is_nfc_mode(3));
+}
+
+#[test]
+fn the_pin_cache_setting_bounds_the_window_and_survives_a_restart() {
+    let mut auth = authenticator();
+    auth.set_pin(PIN).unwrap();
+    assert_eq!(auth.pin_cache(), PinCache::default());
+    let long = PinCache::from_minutes(30).unwrap();
+    auth.set_pin_cache(long).unwrap();
+    auth.verify_pin(PIN, 0).unwrap();
+    assert!(auth.pin().is_unlocked(30 * 60 * 1000 - 1));
+    assert!(!auth.pin().is_unlocked(30 * 60 * 1000));
+
+    let storage = auth.credentials().device().storage().clone();
+    let reloaded = Authenticator::new(storage, TestRng(1), 0);
+    assert_eq!(reloaded.pin_cache(), long);
+    assert!(!reloaded.pin().is_unlocked(1), "a restart ends the window");
+}
+
+#[test]
+fn a_shorter_pin_cache_applies_to_an_open_window_and_a_longer_one_does_not() {
+    let mut auth = authenticator();
+    auth.set_pin(PIN).unwrap();
+    auth.verify_pin(PIN, 0).unwrap();
+
+    auth.set_pin_cache(PinCache::from_minutes(30).unwrap()).unwrap();
+    assert!(!auth.pin().is_unlocked(5 * 60 * 1000), "not extended");
+
+    auth.set_pin_cache(PinCache::from_minutes(1).unwrap()).unwrap();
+    assert!(auth.pin().is_unlocked(59_999));
+    assert!(!auth.pin().is_unlocked(60_000), "counted from the entry");
+
+    auth.set_pin_cache(PinCache::OFF).unwrap();
+    assert!(!auth.pin().is_unlocked(1));
+    auth.set_pin_cache(PinCache::default()).unwrap();
+    assert!(!auth.pin().is_unlocked(1), "a closed window stays closed");
+
+    auth.set_pin_cache(PinCache::OFF).unwrap();
+    auth.start_nfc_mode(PIN, 10).unwrap();
+    assert!(auth.is_nfc_mode(11));
+    assert!(!auth.pin().is_unlocked(11));
+}
+
+#[test]
+fn factory_reset_returns_the_pin_cache_to_its_default() {
+    let mut auth = authenticator();
+    auth.set_pin_cache(PinCache::OFF).unwrap();
+    auth.factory_reset().unwrap();
+    assert_eq!(auth.pin_cache(), PinCache::default());
+    auth.set_pin(PIN).unwrap();
+    auth.verify_pin(PIN, 0).unwrap();
+    assert!(auth.pin().is_unlocked(1));
+}
+
+#[test]
+fn an_unreadable_pin_cache_setting_is_off() {
+    for stored in [vec![7], vec![], vec![5, 5]] {
+        let mut storage = MemStore::default();
+        storage.map.insert("pin_cache".to_owned(), stored);
+        let auth = Authenticator::new(storage, TestRng(1), 0);
+        assert_eq!(auth.pin_cache(), PinCache::OFF);
+    }
+}
+
+#[test]
+fn deleting_with_the_pin_works_with_the_cache_off() {
+    let mut auth = authenticator();
+    let (id, _) = register(&mut auth, 1);
+    auth.set_pin(PIN).unwrap();
+    auth.set_pin_cache(PinCache::OFF).unwrap();
+    assert!(auth.delete_device_credential_with_pin(&id, "9999", 2).is_err());
+    assert_eq!(auth.credentials().device().list().count(), 1);
+    auth.delete_device_credential_with_pin(&id, PIN, 3).unwrap();
+    assert_eq!(auth.credentials().device().list().count(), 0);
 }
 
 #[test]

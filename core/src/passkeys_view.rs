@@ -24,7 +24,7 @@ use embedded_graphics::primitives::Rectangle;
 use u8g2_fonts::types::{FontColor, HorizontalAlignment, VerticalPosition};
 use u8g2_fonts::FontRenderer;
 
-use crate::fido::{FidoError, FidoLink, FidoStatus, PasskeyInfo, PinRequest, PinRng, Source};
+use crate::fido::{FidoError, FidoLink, FidoStatus, PasskeyInfo, PinRequest, PinRng, Source, PinCache};
 use crate::fido_request_view::{
     draw_badge, draw_text, site_font, truncate_left, truncate_right, visible_name, visible_rp_id,
 };
@@ -460,14 +460,19 @@ fn no_pin_screen() -> Screen {
     Screen::new("Passkey", vec![Box::new(view)]).with_hint(HINT_BACK)
 }
 
+/// How long the delete confirmation keeps the PIN with the PIN cache off.
+const UNCACHED_PIN_HELD: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// "Delete passkey?", holding the PIN that was just accepted.
 struct DeleteConfirmView {
     view: ConfirmView,
-    /// Taken by the delete, dropped on sleep and when the unlock window ends.
+    /// Taken by the delete, dropped on sleep and when its time is up.
     pin: Rc<RefCell<Option<String>>>,
     waiting: bool,
     /// The delete was refused and the screen says so, which needs no PIN.
     refused: bool,
+    /// When the security key was first heard from.
+    opened: Option<std::time::Instant>,
 }
 
 impl Widget for DeleteConfirmView {
@@ -505,9 +510,16 @@ impl Widget for DeleteConfirmView {
     }
 
     /// The PIN is held no longer than the unlock window it opened, with or
-    /// without screen sleep.
-    fn on_fido_status(&mut self, status: &FidoStatus, _now: std::time::Instant) -> bool {
-        if !status.pin_unlocked {
+    /// without screen sleep. With the PIN cache off there is no window, and
+    /// [`UNCACHED_PIN_HELD`] bounds it instead.
+    fn on_fido_status(&mut self, status: &FidoStatus, now: std::time::Instant) -> bool {
+        let opened = *self.opened.get_or_insert(now);
+        let expired = if status.pin_cache == PinCache::OFF {
+            now.saturating_duration_since(opened) >= UNCACHED_PIN_HELD
+        } else {
+            !status.pin_unlocked
+        };
+        if expired {
             self.pin.borrow_mut().take();
         }
         false
@@ -571,6 +583,7 @@ fn delete_confirm_screen(credential_id: Vec<u8>, passkey: &PasskeyInfo, pin: Str
         pin,
         waiting: false,
         refused: false,
+        opened: None,
     };
     Screen::new("Passkey", vec![Box::new(view)]).with_hint("Press to select - Hold: cancel")
 }
