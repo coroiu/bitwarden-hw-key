@@ -20,7 +20,8 @@
 //! straps are not sampled on a deep-sleep wake. The wake is a fresh boot.
 //!
 //! Feature `sleep-test` (never in a default build) ignores external power and
-//! adds a timer wake, so that the sleep can be tried over USB.
+//! adds a timer wake, so that the sleep can be tried over USB. Building it with
+//! `BHK_SLEEP_TEST_NO_TIMER` leaves the timer out, to try the button wake.
 
 use std::time::Duration;
 
@@ -91,10 +92,13 @@ fn arm_wake() -> Result<(), EspError> {
             mask |= 1 << pin;
         }
         EspError::convert(sys::esp_sleep_enable_ext1_wakeup(mask, sys::esp_sleep_ext1_wakeup_mode_t_ESP_EXT1_WAKEUP_ANY_LOW))?;
+        // `BHK_SLEEP_TEST_NO_TIMER` leaves the buttons as the only way back.
         #[cfg(feature = "sleep-test")]
-        EspError::convert(sys::esp_sleep_enable_timer_wakeup(
-            u64::try_from(TEST_WAKE_AFTER.as_micros()).unwrap_or(u64::MAX),
-        ))?;
+        if option_env!("BHK_SLEEP_TEST_NO_TIMER").is_none() {
+            EspError::convert(sys::esp_sleep_enable_timer_wakeup(
+                u64::try_from(TEST_WAKE_AFTER.as_micros()).unwrap_or(u64::MAX),
+            ))?;
+        }
     }
     Ok(())
 }
