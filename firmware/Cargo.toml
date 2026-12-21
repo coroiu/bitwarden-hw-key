@@ -29,7 +29,7 @@ rust-version = "1.77"
 # crate's own opt-in `experimental` alias feature below (mirrors why
 # "esp-idf-svc/native" is already listed directly rather than through an
 # alias).
-default = ["std", "esp-idf-svc/native", "esp-idf-svc/experimental", "usb-otg"]
+default = ["std", "esp-idf-svc/native", "esp-idf-svc/experimental", "usb-otg", "nfc"]
 
 pio = ["esp-idf-svc/pio"]
 std = ["alloc", "esp-idf-svc/binstart", "esp-idf-svc/std"]
@@ -101,16 +101,19 @@ remote-verify = ["fido-test-approve"]
 # or writes the stored vault (a pushed one lives in RAM only) and keeps device
 # passkeys in the `fido-test` NVS namespace. `remote-verify` turns it on.
 fido-test-approve = ["bhk-core/test-banner"]
-# NFC FIDO (M3-40), OFF by default until M3-43: the PN532 as an ISO14443-4A
+# NFC FIDO (M3-40), in `default` (M3-43): the PN532 as an ISO14443-4A
 # card on its own thread, answering CTAP2 through `fido-core`. ISO-DEP is done
-# in firmware. See `src/nfc_task.rs`.
+# in firmware. See `src/nfc_task.rs`. The Settings NFC switch defaults to On.
+# To build without it:
+#   cargo build -p firmware --no-default-features \
+#     --features std,esp-idf-svc/native,esp-idf-svc/experimental,usb-otg
 nfc = ["dep:pn532-frame", "dep:iso-dep"]
 # Composite USB (CDC-ACM + FIDO HID) over USB-OTG, in `default`: links the
 # `components/bhk_usb` C shim, starts the device after board init and runs
 # device-link over its CDC interface. See `board::usb_composite` for safe mode.
 # To build without it (USB stays on USB-Serial-JTAG, no USB FIDO):
 #   cargo build -p firmware --no-default-features \
-#     --features std,esp-idf-svc/native,esp-idf-svc/experimental
+#     --features std,esp-idf-svc/native,esp-idf-svc/experimental,nfc
 usb-otg = []
 # MEASUREMENT ONLY, never part of `default`: twice after boot, take the
 # charger input away for 20 s (BQ25896 EN_HIZ) so the battery current can be
