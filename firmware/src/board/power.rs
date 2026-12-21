@@ -28,7 +28,6 @@ use bhk_core::platform::PowerControl;
 use esp_idf_svc::sys::{self, EspError};
 
 use super::board_config::{ENCODER_BUTTON_PIN, LCD_BACKLIGHT_PIN, PERIPHERAL_POWER_ON_PIN, USER_KEY_PIN};
-#[cfg(not(feature = "sleep-test"))]
 use super::power_state;
 
 const PN532_RESET_PIN: i32 = 45;
@@ -126,10 +125,11 @@ pub struct BoardPowerControl;
 
 impl PowerControl for BoardPowerControl {
     fn on_external_power(&self) -> bool {
-        #[cfg(feature = "sleep-test")]
-        return false;
-        #[cfg(not(feature = "sleep-test"))]
-        return power_state::external_power().unwrap_or(true);
+        // `BHK_SLEEP_TEST_KEEP_VETO` checks the veto itself in a test build.
+        if cfg!(feature = "sleep-test") && option_env!("BHK_SLEEP_TEST_KEEP_VETO").is_none() {
+            return false;
+        }
+        power_state::external_power().unwrap_or(true)
     }
 
     /// Does not return once asleep. Returns, having changed nothing that

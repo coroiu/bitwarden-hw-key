@@ -406,7 +406,7 @@ mod probe {
                         self.open_until = None;
                         return SAMPLE_EVERY;
                     }
-                    until + (SELF_RESTORE_LIMIT - WINDOW)
+                    until + SELF_RESTORE_LIMIT.saturating_sub(WINDOW)
                 } else {
                     until
                 };

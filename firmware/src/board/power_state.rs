@@ -34,6 +34,7 @@ fn set_frequency_scaling(on: bool) {
     }
 }
 
+#[cfg(feature = "nfc")]
 pub fn screen_on() -> bool {
     SCREEN_ON.load(Ordering::Relaxed)
 }
