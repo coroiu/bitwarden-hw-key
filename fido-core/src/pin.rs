@@ -15,9 +15,10 @@
 //!   cooldown restarts that cooldown in full;
 //! - with no retries left the PIN stays locked until [`DevicePin::reset`].
 //!   Nothing is wiped automatically;
-//! - a correct PIN restores all retries and opens a [`UNLOCK_WINDOW_MS`]
-//!   window, which [`DevicePin::lock`] ends early. The window is never
-//!   persisted.
+//! - a correct PIN restores all retries and opens the unlock window (the PIN
+//!   cache), as long as the user's [`PinCache`] setting says. It runs from the
+//!   entry and does not slide. [`DevicePin::lock`] ends it early. The window
+//!   itself is never persisted.
 
 use rand_core::CryptoRngCore;
 use serde::{Deserialize, Serialize};
@@ -29,8 +30,50 @@ pub const MIN_PIN_LEN: usize = 4;
 pub const MAX_PIN_LEN: usize = 8;
 /// Wrong attempts allowed before the PIN locks.
 pub const MAX_RETRIES: u8 = 8;
-/// How long a correct PIN keeps the device unlocked.
+/// How long a correct PIN keeps the device unlocked, unless set otherwise.
 pub const UNLOCK_WINDOW_MS: u64 = 5 * 60 * 1000;
+
+/// The user's "PIN cache" setting: how long a correct PIN is remembered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinCache(u8);
+
+impl PinCache {
+    pub const OFF: Self = Self(0);
+    /// What can be chosen, shortest first.
+    pub const CHOICES: [Self; 6] = [Self::OFF, Self(1), Self(5), Self(10), Self(15), Self(30)];
+
+    /// `None` if `minutes` is not one of [`Self::CHOICES`].
+    #[must_use]
+    pub fn from_minutes(minutes: u8) -> Option<Self> {
+        Self::CHOICES.into_iter().find(|c| c.0 == minutes)
+    }
+
+    /// 0 is off.
+    #[must_use]
+    pub const fn minutes(self) -> u8 {
+        self.0
+    }
+
+    #[must_use]
+    pub fn window_ms(self) -> u64 {
+        u64::from(self.0) * 60 * 1000
+    }
+
+    /// The next longer choice; after the longest, off.
+    #[must_use]
+    pub fn next(self) -> Self {
+        Self::CHOICES
+            .into_iter()
+            .find(|c| c.0 > self.0)
+            .unwrap_or(Self::OFF)
+    }
+}
+
+impl Default for PinCache {
+    fn default() -> Self {
+        Self(5)
+    }
+}
 
 /// Cooldown per stage; stage 0 is no cooldown.
 const COOLDOWN_MS: [u64; 4] = [0, 30 * 1000, 2 * 60 * 1000, 5 * 60 * 1000];
@@ -159,7 +202,9 @@ enum State {
 pub struct DevicePin {
     state: State,
     cooldown_until: u64,
+    unlocked_at: u64,
     unlocked_until: u64,
+    window_ms: u64,
 }
 
 impl DevicePin {
@@ -177,7 +222,9 @@ impl DevicePin {
         Self {
             state,
             cooldown_until: now_ms.saturating_add(cooldown),
+            unlocked_at: 0,
             unlocked_until: 0,
+            window_ms: UNLOCK_WINDOW_MS,
         }
     }
 
@@ -214,14 +261,23 @@ impl DevicePin {
         }
     }
 
-    /// Whether a correct PIN was entered within the last 5 minutes and the
-    /// window was not ended since.
+    /// Whether the unlock window a correct PIN opened is still running.
     #[must_use]
     pub fn is_unlocked(&self, now_ms: u64) -> bool {
         now_ms < self.unlocked_until
     }
 
-    /// Ends the unlock window, for example on sleep.
+    /// How long the windows opened from now on last. A shorter time also
+    /// applies to an open one, counted from its PIN entry; a longer one does
+    /// not extend it.
+    pub fn set_window_ms(&mut self, window_ms: u64) {
+        self.window_ms = window_ms;
+        self.unlocked_until = self
+            .unlocked_until
+            .min(self.unlocked_at.saturating_add(window_ms));
+    }
+
+    /// Ends the unlock window.
     pub fn lock(&mut self) {
         self.unlocked_until = 0;
     }
@@ -295,7 +351,8 @@ impl DevicePin {
         };
         self.write(storage, restored)?;
         self.cooldown_until = 0;
-        self.unlocked_until = now_ms.saturating_add(UNLOCK_WINDOW_MS);
+        self.unlocked_at = now_ms;
+        self.unlocked_until = now_ms.saturating_add(self.window_ms);
         Ok(())
     }
 

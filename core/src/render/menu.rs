@@ -275,13 +275,10 @@ where
 type OnActivateIndex = Box<dyn Fn(usize) -> Action>;
 
 /// A focusable, chip-less vertical menu of [`MenuItem`]s — the restyled
-/// field action menu (bead `ai-bitwarden-hw-key-gty.4`/`gty.13`). No
-/// scrolling: every current caller has at most two rows, well within any
-/// content area this app renders into, so `list::reconcile_top_index`'s
-/// viewport-edge scrolling isn't needed here (unlike `VerticalList`, which
-/// does need it for arbitrarily long credential lists). A row beyond the
-/// viewport is simply not drawn, the same as a `VerticalList` row would be
-/// once clipped — see [`Widget::render`]'s early `break`.
+/// field action menu (bead `ai-bitwarden-hw-key-gty.4`/`gty.13`). A menu
+/// longer than its area scrolls only as far as keeps the selected row whole,
+/// without keeping a scroll position of its own (unlike `VerticalList`, which
+/// has arbitrarily long credential lists to show).
 pub struct MenuList {
     items: Vec<MenuItem>,
     selected: usize,
@@ -389,8 +386,12 @@ impl Widget for MenuList {
         let mut clipped = target.clipped(&area);
         let height = (self.row_padding * 2 + line_height(&font::value())) as u32;
 
-        for (index, item) in self.items.iter().enumerate() {
-            let row_top = area.top_left.y + (index as u32 * height) as i32;
+        // Scrolled just far enough that the selected row is whole.
+        let whole_rows = (area.size.height / height).max(1) as usize;
+        let first = (self.selected + 1).saturating_sub(whole_rows);
+
+        for (index, item) in self.items.iter().enumerate().skip(first) {
+            let row_top = area.top_left.y + ((index - first) as u32 * height) as i32;
             if row_top >= area.top_left.y + area.size.height as i32 {
                 break;
             }

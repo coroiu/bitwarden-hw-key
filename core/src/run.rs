@@ -301,11 +301,14 @@ impl NfcUi {
         self.message = None;
     }
 
-    /// The extra button on the home menu: ask for the PIN, or say why not.
+    /// The extra button on the home menu: start NFC mode if the PIN is
+    /// cached, else ask for the PIN, or say why not.
     fn start(&mut self, fido: &mut impl FidoLink, now: Instant) {
         let status = fido.status();
         if !status.nfc_enabled {
             self.post(NfcMessage::NfcOff, now);
+        } else if status.pin_set && status.pin_unlocked && fido.start_nfc_mode_unlocked().is_ok() {
+            self.clear();
         } else if !status.pin_set || fido.pin_rng().is_none() {
             self.post(NfcMessage::NoPin, now);
         } else {
@@ -684,8 +687,8 @@ pub fn run<P: Platform, S: SyncSource>(
                         Err(error) => power_errors.on_err(&error),
                     }
                     power_state = PowerState::Asleep;
-                    // The PIN unlock window ends with the screen.
-                    platform.fido().lock_pin();
+                    // NFC mode ends with the screen; the PIN cache does not.
+                    platform.fido().end_nfc_mode();
                     app.sleep();
                 }
             }
@@ -704,6 +707,9 @@ pub fn run<P: Platform, S: SyncSource>(
                     && !link_blocks_sleep
                     && !platform.power().on_external_power()
                 {
+                    // The PIN cache ends here, also if the platform turns
+                    // out not to sleep.
+                    platform.fido().lock_pin();
                     platform.power().enter_deep_sleep();
                     deep_sleep_asked = Some(last_input);
                 }

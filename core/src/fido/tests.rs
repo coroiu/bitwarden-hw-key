@@ -214,7 +214,8 @@ fn a_prompt_while_asleep_wakes_the_display_and_is_presented() {
     assert_eq!(shown.power, vec![DisplayPower::Off, DisplayPower::On]);
     assert!(shown.full_flushes > flushes_while_asleep);
     assert_eq!(app.navigator_depth(), 2);
-    assert_eq!(fido.0.borrow().pin_locks, 1, "sleeping ends the PIN window");
+    assert_eq!(fido.0.borrow().nfc_ends, 1, "sleeping ends NFC mode");
+    assert_eq!(fido.0.borrow().pin_locks, 0, "but not the PIN cache");
 }
 
 #[test]
@@ -652,4 +653,77 @@ fn a_host_answer_goes_through_the_same_consent_path_as_a_press() {
     begin(&link, "other.example", false);
     assert_eq!(answer_pending(&mut link, PromptAnswer::Deny), Ok(()));
     assert_eq!(link.list_credentials().len(), 1);
+}
+
+#[test]
+fn deep_sleep_ends_the_pin_cache() {
+    let fido = FakeFido::default();
+    let mut app = App::new(320, 170, Vec::new());
+    let mut platform = TestPlatform::new(fido.clone());
+    platform.power.on_battery = true;
+    let clock = platform.clock.clone();
+    let mut i = 0;
+    run(
+        &mut platform,
+        &mut app,
+        &mut LiveSync::default(),
+        Duration::ZERO,
+        Some(Duration::from_secs(10)),
+        Some(Duration::from_secs(20)),
+        || {
+            i += 1;
+            if i == 2 || i == 4 {
+                clock.advance(Duration::from_secs(11));
+            }
+            if i == 4 {
+                assert_eq!(fido.0.borrow().pin_locks, 0, "screen sleep alone");
+            }
+            i <= 5
+        },
+    );
+    assert_eq!(fido.0.borrow().pin_locks, 1);
+}
+
+#[test]
+fn the_extra_button_skips_the_pin_while_it_is_cached() {
+    for (unlocked, direct) in [(true, 1), (false, 0)] {
+        let fido = FakeFido::default();
+        {
+            let mut state = fido.0.borrow_mut();
+            state.status.nfc_enabled = true;
+            state.status.pin_set = true;
+            state.status.pin_unlocked = unlocked;
+            state.rng = Some(crate::pin_entry::tests::rng(1));
+        }
+        let mut app = App::new(320, 170, Vec::new());
+        let mut platform = TestPlatform::new(fido.clone());
+        let extra = platform.input.2.clone();
+        drive(&mut platform, &mut app, &mut LiveSync::default(), None, 4, |i| {
+            if i == 2 {
+                extra.set(true);
+            }
+        });
+        assert_eq!(app.navigator_depth(), 2, "NFC mode or PIN entry");
+        assert_eq!(fido.0.borrow().nfc_unlocked_starts, direct);
+        assert!(fido.0.borrow().nfc_starts.is_empty());
+        assert_eq!(fido.0.borrow().status.nfc_mode, unlocked);
+    }
+}
+
+#[test]
+fn the_link_caches_the_pin_as_set_and_deletes_with_the_cache_off() {
+    let mut link = real(MemStore::default());
+    link.set_pin("1234").unwrap();
+    assert_eq!(link.status().pin_cache, PinCache::default());
+    assert_eq!(link.start_nfc_mode_unlocked(), Err(FidoError::PinRequired));
+    link.start_nfc_mode("1234").unwrap();
+    link.end_nfc_mode();
+    link.start_nfc_mode_unlocked().unwrap();
+    link.apply_pin(&PinRequest::SetPinCache(PinCache::OFF)).unwrap();
+    assert!(!link.status().pin_unlocked);
+
+    register_device_passkey(&mut link, "a.example");
+    let id = link.list_credentials()[0].credential_id.clone();
+    link.delete_credential(&id, "1234").unwrap();
+    assert!(link.list_credentials().is_empty());
 }

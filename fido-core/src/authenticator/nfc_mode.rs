@@ -2,7 +2,9 @@
 //!
 //! An NFC reader cannot be held waiting for the user, and Android treats a
 //! refusal as final. So consent comes first. The user presses the extra button
-//! and enters the PIN ([`Authenticator::start_nfc_mode`]); for
+//! and enters the PIN ([`Authenticator::start_nfc_mode`]), or, while the PIN is
+//! still cached, only presses it
+//! ([`Authenticator::start_nfc_mode_unlocked`]); for
 //! [`NFC_MODE_TIMEOUT_MS`] the next registration or sign-in over NFC is then
 //! carried out at once, as one verified operation, and ends the mode.
 //!
@@ -68,11 +70,13 @@ pub enum NfcModeError<E> {
     NfcOff,
     /// The PIN was not accepted, or none is set.
     Pin(PinError<E>),
+    /// The PIN is not cached, so it has to be entered.
+    PinRequired,
 }
 
 impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
-    /// Starts NFC mode after verifying `pin` (which counts as an attempt like
-    /// any other). The PIN unlock window that USB uses is not opened by this.
+    /// Starts NFC mode after verifying `pin`, which counts as an attempt like
+    /// any other and opens the unlock window like any other.
     ///
     /// # Errors
     ///
@@ -85,15 +89,32 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         if !self.nfc_enabled {
             return Err(NfcModeError::NfcOff);
         }
-        let was_unlocked = self.pin.is_unlocked(now_ms);
         self.verify_pin(pin, now_ms).map_err(NfcModeError::Pin)?;
-        if !was_unlocked {
-            self.pin.lock();
+        self.enter_nfc_mode(now_ms);
+        Ok(())
+    }
+
+    /// Starts NFC mode inside the unlock window, without the PIN. The window
+    /// is not extended.
+    ///
+    /// # Errors
+    ///
+    /// [`NfcModeError`]; the mode stays as it was.
+    pub fn start_nfc_mode_unlocked(&mut self, now_ms: u64) -> Result<(), NfcModeError<S::Error>> {
+        if !self.nfc_enabled {
+            return Err(NfcModeError::NfcOff);
         }
+        if !self.pin.is_unlocked(now_ms) {
+            return Err(NfcModeError::PinRequired);
+        }
+        self.enter_nfc_mode(now_ms);
+        Ok(())
+    }
+
+    fn enter_nfc_mode(&mut self, now_ms: u64) {
         self.nfc_mode_until = Some(now_ms.saturating_add(NFC_MODE_TIMEOUT_MS));
         self.nfc_notice = None;
         self.last_nfc_notice = None;
-        Ok(())
     }
 
     /// Ends NFC mode without using it.
@@ -171,7 +192,7 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
             _ => NfcOperation::Register,
         };
 
-        // One operation, whatever its outcome. The PIN was verified to start.
+        // One operation, whatever its outcome. The PIN was checked to start.
         self.nfc_mode_until = None;
         let response = self.complete(
             kind,

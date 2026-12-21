@@ -100,10 +100,12 @@ The feature stays behind `usb-otg`, off by default, until the hardware tests pas
 
 Why two-tap failed: after the first tap the user has to take the phone away to press the device, and Android reads that as the end of the request; GMS treats 0x27 and 0x2F as final and never polls (`NFCCTAP_MSG` arrives with P1=00), so a held tap cannot work either. The request had to be started again, and could never reach the second tap.
 
-1. The extra button (GPIO6, the T-Embed CC1101's `BOARD_USER_KEY`, checked against LilyGo `utilities.h`, `pinmap_cn.md` and `factory.cpp`: `INPUT_PULLUP`, active low, independent of the encoder) on the home menu wakes the screen and asks for the PIN. With no PIN set it says so ("NFC mode needs a PIN") and offers nothing.
-2. A correct PIN starts NFC mode: a 60 s countdown screen. The PIN counts as verified, so the response claims UV. The PIN check does not leave the USB unlock window open.
+*PIN cache amendment 2026-12-21 (1za, see section 4): points 1, 2 and 4 changed.*
+
+1. The extra button (GPIO6, the T-Embed CC1101's `BOARD_USER_KEY`, checked against LilyGo `utilities.h`, `pinmap_cn.md` and `factory.cpp`: `INPUT_PULLUP`, active low, independent of the encoder) on the home menu wakes the screen and asks for the PIN, or, while the PIN is cached, starts NFC mode directly. With no PIN set it says so ("NFC mode needs a PIN") and offers nothing.
+2. A correct PIN starts NFC mode: a 60 s countdown screen. The PIN counts as verified, so the response claims UV. The PIN check opens the unlock window like any other.
 3. One tap then performs one registration or sign-in with no confirmation, and ends the mode whatever the outcome (success, already registered, storage full). The screen afterwards shows which site and account it was ("Passkey created", "Passkey replaced", "Signed in", "Already registered", "Passkey storage full").
-4. NFC mode ends on: the button again, long-press, the timeout, screen sleep, NFC switched off, or factory reset.
+4. NFC mode ends on: the button again, long-press, the timeout, screen sleep, NFC switched off, or factory reset. Screen sleep ends NFC mode but not the PIN cache.
 5. A tap that needs the user while not in NFC mode is refused at once (0x27, nothing is left to approve) and the screen says to press the extra button on the home menu.
 6. These do not consume the mode: SELECT, getInfo, `authenticatorSelection`, the zero-length `pinUvAuthParam` touch probe, and `up=false` pre-flight requests (Android sends the pre-flight, unprompted and with UP=0, before the real getAssertion). A request that finds no credential does not either. Losing the field does not end the mode.
 7. USB is unchanged: a prompt on screen, press approves, long-press denies. A USB prompt in flight makes NFC answer CHANNEL_BUSY.
@@ -119,7 +121,11 @@ Test builds (`--fido-test-approve`, `fido-test-approve`) can start and end NFC m
 - Request screens interrupt, wake the screen from sleep, show a 30 s timeout bar and then restore the previous screen.
 - `rp.id` is shown truncated from the left. `rp.name` is never shown.
 - PIN entry is a digit wheel (0-9, Delete, Confirm). Each entry starts at a random digit; after a press the wheel stays where it is (amended 2026-12-20, qqo.51). Someone who counts every detent and its direction can recover a 4-7 digit PIN from the turn to Confirm; hardening is deferred. PINs are 4-8 digits.
-- A correct PIN unlocks for 5 min or until sleep, whichever comes first. Inside that window a press alone approves.
+- A correct PIN entry anywhere, NFC mode included, unlocks for the "PIN cache" time (amended 2026-12-21, 1za): Off, 1, 5, 10, 15 or 30 min, default 5, set on the Settings screen and persisted. The window is fixed from the entry and does not slide. Inside it a press alone approves (a request is still shown and still needs the press) and the extra button starts NFC mode without the PIN.
+  - Screen sleep does not end it. Deep sleep, reboot, factory reset (which also restores the default) and a wrong PIN do.
+  - A shorter setting applies to an open window at once, counted from its entry; a longer one does not extend it.
+  - Deleting a passkey still asks for the PIN every time. With the cache off, the delete confirmation holds that PIN for at most 60 s.
+  - Trade-off: a device picked up inside the window approves with a press and no PIN, for up to 30 min even with the screen off. On battery, deep sleep (10 min idle) usually ends it sooner.
 - 8 retries, persisted. Cooldowns after the 3rd, 4th and 5th wrong attempt are 30 s, 2 min and 5 min (5 min for each one after). At 0 retries the key stays locked until reset, with no auto-wipe.
 - Screens: register confirm (with replaces-existing, excludeList-match and storage-full variants), sign-in confirm, account picker, Passkeys list and detail (PIN needed to delete, not to view), and a Settings "Security key" section (set or change PIN, retries left, NFC on/off, reset with a 2 s hold).
 - Passkeys carry a "Device" or "Vault" badge. Vault passkeys have no Delete on the device.

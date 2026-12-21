@@ -26,7 +26,7 @@ use crate::get_assertion::{GetAssertion, Signing};
 use crate::info::{self, MAX_MSG_SIZE};
 use crate::make_credential::MakeCredential;
 use crate::params;
-use crate::pin::{DevicePin, PinError};
+use crate::pin::{DevicePin, PinError, PinCache};
 use crate::rng;
 use crate::status::Status;
 use crate::store::{DeviceCredentialStore, FidoStore, StoreError};
@@ -60,6 +60,7 @@ fn elapsed_us(since: Instant) -> u64 {
 pub const PROMPT_TIMEOUT_MS: u64 = 30 * 1000;
 
 const NFC_KEY: &str = "nfc";
+const PIN_CACHE_KEY: &str = "pin_cache";
 
 const CMD_MAKE_CREDENTIAL: u8 = 0x01;
 const CMD_GET_ASSERTION: u8 = 0x02;
@@ -216,6 +217,7 @@ pub struct Authenticator<S, R> {
     /// The response of the last resolved prompt, until its transport takes it.
     response: Option<(u32, Vec<u8>)>,
     nfc_enabled: bool,
+    pin_cache: PinCache,
     usb_mounted: bool,
     /// The host asked the user to be shown which device this is.
     wink: bool,
@@ -229,11 +231,21 @@ fn status_response(status: Status) -> Vec<u8> {
 impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
     /// Loads whatever `storage` holds, with no vault passkeys.
     pub fn new(storage: S, rng: R, now_ms: u64) -> Self {
-        let pin = DevicePin::load(&storage, now_ms);
+        let mut pin = DevicePin::load(&storage, now_ms);
+        // Never set is the default; an unreadable value is off.
+        let pin_cache = storage.get(PIN_CACHE_KEY).map_or_else(PinCache::default, |v| {
+            match v[..] {
+                [minutes] => PinCache::from_minutes(minutes),
+                _ => None,
+            }
+            .unwrap_or(PinCache::OFF)
+        });
+        pin.set_window_ms(pin_cache.window_ms());
         // Anything but a stored "on" is off, an unreadable value included.
         let nfc_enabled = storage.get(NFC_KEY).map_or(true, |v| v == [1]);
         Self {
             nfc_enabled,
+            pin_cache,
             usb_mounted: false,
             wink: false,
             timing: None,
@@ -329,6 +341,32 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         Ok(())
     }
 
+    /// The user's "PIN cache" setting.
+    #[must_use]
+    pub fn pin_cache(&self) -> PinCache {
+        self.pin_cache
+    }
+
+    /// Persists the "PIN cache" setting. A shorter one takes effect on an open
+    /// unlock window at once.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure; the setting is then unchanged.
+    pub fn set_pin_cache(&mut self, cache: PinCache) -> Result<(), StoreError<S::Error>> {
+        let storage = self.credentials.device_mut().storage_mut();
+        storage
+            .set(PIN_CACHE_KEY, vec![cache.minutes()])
+            .map_err(StoreError::Storage)?;
+        self.apply_pin_cache(cache);
+        Ok(())
+    }
+
+    fn apply_pin_cache(&mut self, cache: PinCache) {
+        self.pin_cache = cache;
+        self.pin.set_window_ms(cache.window_ms());
+    }
+
     /// Whether the USB transport last reported being mounted by a host.
     #[must_use]
     pub fn usb_mounted(&self) -> bool {
@@ -355,7 +393,8 @@ impl<S: FidoStore, R: CryptoRngCore> Authenticator<S, R> {
         self.timing.take()
     }
 
-    /// Ends the PIN unlock window, for example on sleep, and NFC mode with it.
+    /// Ends the PIN unlock window, for example before deep sleep, and NFC mode
+    /// with it.
     pub fn lock_pin(&mut self) {
         self.pin.lock();
         self.nfc_mode_until = None;

@@ -32,7 +32,8 @@ pub use fido_core::authenticator::{
     NFC_MODE_TIMEOUT_MS,
 };
 pub use fido_core::credential::Source;
-pub use fido_core::pin::{PinError, MAX_PIN_LEN, MIN_PIN_LEN};
+use fido_core::authenticator::DeleteError;
+pub use fido_core::pin::{PinCache, PinError, MAX_PIN_LEN, MIN_PIN_LEN};
 
 /// Randomness for the UI (where a PIN digit wheel starts).
 pub type PinRng = Rc<RefCell<dyn RngCore>>;
@@ -55,6 +56,8 @@ pub struct FidoStatus {
     pub pin_set: bool,
     /// Inside the unlock window a correct PIN opened.
     pub pin_unlocked: bool,
+    /// How long a correct PIN is cached.
+    pub pin_cache: PinCache,
     /// No retries left: only a factory reset helps.
     pub pin_locked: bool,
     pub pin_retries_left: u8,
@@ -117,6 +120,8 @@ pub enum PinRequest {
     Delete { credential_id: Vec<u8>, pin: String },
     /// The NFC switch. No PIN involved; it shares the PIN operations' path.
     SetNfc(bool),
+    /// The "PIN cache" setting. No PIN either.
+    SetPinCache(PinCache),
     /// [`FidoLink::start_nfc_mode`].
     StartNfcMode(String),
     /// [`FidoLink::factory_reset`]. No PIN: it is the way out of a locked one.
@@ -134,6 +139,7 @@ impl std::fmt::Debug for PinRequest {
             Self::SetNfc(true) => "SetNfc(true)",
             Self::SetNfc(false) => "SetNfc(false)",
             Self::FactoryReset => "FactoryReset",
+            Self::SetPinCache(_) => "SetPinCache",
         })
     }
 }
@@ -229,7 +235,8 @@ pub trait FidoLink {
     /// [`FidoError`].
     fn verify_pin(&mut self, pin: &str) -> Result<(), FidoError>;
 
-    /// Ends the unlock window, and NFC mode with it.
+    /// Ends the unlock window, and NFC mode with it. For deep sleep; screen
+    /// sleep only ends NFC mode.
     fn lock_pin(&mut self);
 
     /// Verifies `pin` and turns NFC mode on: for [`NFC_MODE_TIMEOUT_MS`] the
@@ -239,6 +246,13 @@ pub trait FidoLink {
     ///
     /// [`FidoError`]; NFC mode is then as it was.
     fn start_nfc_mode(&mut self, pin: &str) -> Result<(), FidoError>;
+
+    /// Turns NFC mode on without the PIN, inside the unlock window.
+    ///
+    /// # Errors
+    ///
+    /// [`FidoError`]; [`FidoError::PinRequired`] outside the window.
+    fn start_nfc_mode_unlocked(&mut self) -> Result<(), FidoError>;
 
     /// Turns NFC mode off.
     fn end_nfc_mode(&mut self);
@@ -259,6 +273,7 @@ pub trait FidoLink {
             PinRequest::Change { current, new } => self.change_pin(current, new),
             PinRequest::Delete { credential_id, pin } => self.delete_credential(credential_id, pin),
             PinRequest::SetNfc(enabled) => self.set_nfc_enabled(*enabled),
+            PinRequest::SetPinCache(cache) => self.set_pin_cache(*cache),
             PinRequest::StartNfcMode(pin) => self.start_nfc_mode(pin),
             PinRequest::FactoryReset => self.factory_reset(),
         }
@@ -284,6 +299,11 @@ pub trait FidoLink {
     ///
     /// [`FidoError`].
     fn set_nfc_enabled(&mut self, enabled: bool) -> Result<(), FidoError>;
+
+    /// # Errors
+    ///
+    /// [`FidoError`].
+    fn set_pin_cache(&mut self, cache: PinCache) -> Result<(), FidoError>;
 
     /// Replaces the vault passkeys with those of `items` (all of them).
     fn set_vault_passkeys(&mut self, items: &[VaultItem]);
@@ -325,6 +345,9 @@ impl FidoLink for NoFido {
     fn start_nfc_mode(&mut self, _pin: &str) -> Result<(), FidoError> {
         Err(FidoError::Unavailable)
     }
+    fn start_nfc_mode_unlocked(&mut self) -> Result<(), FidoError> {
+        Err(FidoError::Unavailable)
+    }
     fn end_nfc_mode(&mut self) {}
     fn take_nfc_notice(&mut self) -> Option<NfcNotice> {
         None
@@ -333,6 +356,9 @@ impl FidoLink for NoFido {
         None
     }
     fn factory_reset(&mut self) -> Result<(), FidoError> {
+        Err(FidoError::Unavailable)
+    }
+    fn set_pin_cache(&mut self, _cache: PinCache) -> Result<(), FidoError> {
         Err(FidoError::Unavailable)
     }
     fn set_nfc_enabled(&mut self, _enabled: bool) -> Result<(), FidoError> {
@@ -411,6 +437,14 @@ fn pin_error<E>(error: PinError<E>) -> FidoError {
     })
 }
 
+fn nfc_mode_error<E>(error: NfcModeError<E>) -> FidoError {
+    match error {
+        NfcModeError::NfcOff => FidoError::NfcOff,
+        NfcModeError::PinRequired => FidoError::PinRequired,
+        NfcModeError::Pin(error) => pin_error(error),
+    }
+}
+
 fn status_of<S: FidoStore, R: CryptoRngCore>(
     authenticator: &Authenticator<S, R>,
     now: u64,
@@ -421,6 +455,7 @@ fn status_of<S: FidoStore, R: CryptoRngCore>(
         nfc_enabled: authenticator.nfc_enabled(),
         pin_set: pin.is_set(),
         pin_unlocked: pin.is_unlocked(now),
+        pin_cache: authenticator.pin_cache(),
         pin_locked: pin.is_locked(),
         pin_retries_left: pin.retries_left(),
         pin_cooldown: Duration::from_millis(pin.cooldown_remaining_ms(now)),
@@ -539,14 +574,12 @@ impl<S: FidoStore + 'static, R: CryptoRngCore + 'static> FidoLink for fido_core:
     }
 
     fn delete_credential(&mut self, credential_id: &[u8], pin: &str) -> Result<(), FidoError> {
-        let mut authenticator = lock(self);
-        let now = now_ms();
-        authenticator.verify_pin(pin, now).map_err(pin_error)?;
-        authenticator
-            .delete_device_credential(credential_id, now)
+        lock(self)
+            .delete_device_credential_with_pin(credential_id, pin, now_ms())
             .map_err(|error| match error {
-                fido_core::authenticator::DeleteError::PinRequired => FidoError::PinRequired,
-                fido_core::authenticator::DeleteError::Store(e) => store_error(&e),
+                DeleteError::PinRequired => FidoError::PinRequired,
+                DeleteError::Pin(error) => pin_error(error),
+                DeleteError::Store(e) => store_error(&e),
             })
     }
 
@@ -571,10 +604,13 @@ impl<S: FidoStore + 'static, R: CryptoRngCore + 'static> FidoLink for fido_core:
     fn start_nfc_mode(&mut self, pin: &str) -> Result<(), FidoError> {
         lock(self)
             .start_nfc_mode(pin, now_ms())
-            .map_err(|error| match error {
-                NfcModeError::NfcOff => FidoError::NfcOff,
-                NfcModeError::Pin(error) => pin_error(error),
-            })
+            .map_err(nfc_mode_error)
+    }
+
+    fn start_nfc_mode_unlocked(&mut self) -> Result<(), FidoError> {
+        lock(self)
+            .start_nfc_mode_unlocked(now_ms())
+            .map_err(nfc_mode_error)
     }
 
     fn end_nfc_mode(&mut self) {
@@ -601,6 +637,10 @@ impl<S: FidoStore + 'static, R: CryptoRngCore + 'static> FidoLink for fido_core:
         lock(self)
             .set_nfc_enabled(enabled)
             .map_err(|e| store_error(&e))
+    }
+
+    fn set_pin_cache(&mut self, cache: PinCache) -> Result<(), FidoError> {
+        lock(self).set_pin_cache(cache).map_err(|e| store_error(&e))
     }
 
     fn set_vault_passkeys(&mut self, items: &[VaultItem]) {

@@ -111,10 +111,11 @@ fn home_screen(link_state: Rc<Cell<KeyboardIndicator>>, handles: SettingsHandles
 }
 
 /// Builds the Settings screen (bead `ai-bitwarden-hw-key-gty.15`, Uma's
-/// design): a [`SettingsView`] with four fixed rows — "Screen sleep" (index
+/// design): a [`SettingsView`] with five fixed rows — "Screen sleep" (index
 /// 0, a live toggle), "Clear all items" (index 1, a destructive action
 /// pushing [`confirm_clear_screen`]) and "Security key" (index 2, see
-/// `crate::security_view`) and "Battery" (index 3, see [`BatteryView`]).
+/// `crate::security_view`), "PIN cache" (index 3, handled by the view itself)
+/// and "Battery" (index 4, see [`BatteryView`]).
 /// Reached from [`home_screen`]'s
 /// Settings row, replacing the old stub [`placeholder_screen`].
 fn settings_screen(handles: SettingsHandles) -> Screen {
@@ -146,13 +147,14 @@ fn settings_screen(handles: SettingsHandles) -> Screen {
             let button_held = Rc::clone(&button_held);
             Action::PushView(Box::new(move || security_screen(&passkeys, button_held)))
         }
-        3 => {
+        // Row 3, "PIN cache", is the widget's own: it needs the security key.
+        4 => {
             let battery = Rc::clone(&battery);
             Action::PushView(Box::new(move || {
                 Screen::new("Battery", vec![Box::new(BatteryView::new(battery))]).with_hint("Hold: back")
             }))
         }
-        // Unreachable in practice: `SettingsView` always has exactly four
+        // Unreachable in practice: `SettingsView` always has exactly five
         // fixed rows -- see `home_screen`'s identical `_ => Action::None`
         // choice above.
         _ => Action::None,
@@ -885,10 +887,9 @@ mod tests {
     fn voltage_alone_redraws_the_battery_screen() {
         let mut app = App::new(320, 170, Vec::new());
         app.set_battery(battery_reading(1, 50, 3840), false);
-        // Home -> Settings (row 3) -> Battery (row 3).
-        for _ in 0..2 {
-            app.handle_input(vec![NavIntent::Next, NavIntent::Next, NavIntent::Next, NavIntent::Activate]);
-        }
+        // Home -> Settings (row 3) -> Battery (row 4).
+        app.handle_input(vec![NavIntent::Next, NavIntent::Next, NavIntent::Next, NavIntent::Activate]);
+        app.handle_input(vec![NavIntent::NextN(4), NavIntent::Activate]);
         app.render();
         app.set_battery(battery_reading(2, 50, 3840), false);
         assert!(!app.dirty(), "a new sample with the same figures");

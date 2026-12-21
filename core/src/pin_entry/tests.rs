@@ -602,10 +602,11 @@ fn an_approval_with_a_wrong_pin_keeps_the_request_and_says_so() {
 }
 
 #[test]
-fn the_unlock_window_ends_when_the_screen_sleeps() {
+fn the_unlock_window_survives_screen_sleep_but_nfc_mode_does_not() {
     let mut link = real(Some("1234"));
-    link.verify_pin("1234").unwrap();
-    assert!(link.status().pin_unlocked);
+    // Opens the window, and NFC mode.
+    link.start_nfc_mode("1234").unwrap();
+    assert!(link.status().pin_unlocked && link.status().nfc_mode);
 
     let needs_pin = |link: &mut Real, rp: &str| {
         let mut request = MakeCredentialRequest::new(rp, b"user");
@@ -643,9 +644,28 @@ fn the_unlock_window_ends_when_the_screen_sleeps() {
         },
     );
 
-    assert_eq!(shown.0.borrow().power, vec![DisplayPower::Off]);
-    assert!(!link.status().pin_unlocked);
-    assert!(needs_pin(&mut link, "b.example"));
+    // NFC mode holds the screen on until it ends, so end it and sleep again.
+    link.end_nfc_mode();
+    let mut i = 0;
+    run(
+        &mut platform,
+        &mut app,
+        &mut LiveSync::default(),
+        Duration::ZERO,
+        Some(Duration::from_secs(10)),
+        None,
+        || {
+            i += 1;
+            if i == 2 {
+                clock.advance(Duration::from_secs(11));
+            }
+            i <= 3
+        },
+    );
+    assert!(shown.0.borrow().power.contains(&DisplayPower::Off));
+    assert!(link.status().pin_unlocked);
+    assert!(!link.status().nfc_mode);
+    assert!(!needs_pin(&mut link, "b.example"));
 }
 
 #[test]
